@@ -2823,9 +2823,21 @@ static int bcm6856_sys_probe(struct platform_device *pdev)
 		static const char *const unwired[] = {
 			"pcie0", "pcie1", "pcie2", "usb30"
 		};
+		struct device_node *usb_np;
+		bool usb_enabled = false;
+
+		usb_np = of_find_compatible_node(NULL, NULL,
+						 "brcm,bcm4908-usb-phy");
+		if (usb_np) {
+			usb_enabled = of_device_is_available(usb_np);
+			of_node_put(usb_np);
+		}
 		for (i = 0; i < ARRAY_SIZE(unwired); i++) {
-			const struct bcm6856_bpcm_domain *d =
-				bcm6856_find_domain(unwired[i]);
+			const struct bcm6856_bpcm_domain *d;
+
+			if (usb_enabled && !strcmp(unwired[i], "usb30"))
+				continue;
+			d = bcm6856_find_domain(unwired[i]);
 			if (d)
 				(void)bcm6856_bpcm_set_domain_power(priv, d, false);
 		}
@@ -2860,7 +2872,9 @@ static int bcm6856_sys_probe(struct platform_device *pdev)
 	}
 
 	/* 4b. 3-port zero-CPU hardware LAN LED offload (eth1..3) */
-	if (hw_lan_leds)
+	if (hw_lan_leds &&
+	    (of_machine_is_compatible("tianyi,tewa-1108v") ||
+	     of_machine_is_compatible("ty,tewa-1108v")))
 		(void)bcm6856_hw_lan_leds_init(priv);
 
 	/* 5. Dying Gasp (GIC_SPI 29) when DT supplies interrupt */
