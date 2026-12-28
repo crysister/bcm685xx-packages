@@ -33,6 +33,7 @@ var DOS_ALERT_CODE_LABELS = {
 };
 
 var TCAM_PORT_LABELS = {
+	'6': 'pon0 (PON)',
 	'5': 'eth0 (2.5G)',
 	'2': 'eth1 (1G)',
 	'1': 'eth2 (1G)',

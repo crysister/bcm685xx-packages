@@ -4,6 +4,8 @@
 'require ui as luciUi';
 'require bcm685xx-multiwan.common as mw';
 
+var MW_SERVICES_CACHE_KEY = 'bcm685xx_mwan_services_v1';
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave: null,
@@ -11,7 +13,14 @@ return view.extend({
 
 	load: function() {
 		mw.ensureCss();
-		return mw.callStatus();
+		var cached = mw.readViewCache(MW_SERVICES_CACHE_KEY, 300000);
+		if (cached && cached.ok)
+			return Promise.resolve({ status: cached, fromCache: true });
+		return mw.callStatus().then(function(st) {
+			if (st && st.ok)
+				mw.writeViewCache(MW_SERVICES_CACHE_KEY, st);
+			return { status: st, fromCache: false };
+		});
 	},
 
 	openServiceModal: function(existing, presentPorts, defaultUplink, existingWans, onSaved, hasPon) {
@@ -69,7 +78,7 @@ return view.extend({
 			E('option', { 'value': 'internet', 'selected': s.type === 'internet' ? 'selected' : null }, _('Internet')),
 			E('option', { 'value': 'iptv', 'selected': s.type === 'iptv' ? 'selected' : null }, _('IPTV')),
 			E('option', { 'value': 'voip', 'selected': s.type === 'voip' ? 'selected' : null }, _('VOIP')),
-			E('option', { 'value': 'other', 'selected': s.type === 'other' ? 'selected' : null }, _('Other'))
+			E('option', { 'value': 'other', 'selected': s.type === 'other' ? 'selected' : null }, _('Other', 'bcm685xx-multiwan'))
 		]);
 		var fMode = E('select', {}, [
 			E('option', { 'value': 'existing', 'selected': s.mode === 'existing' ? 'selected' : null }, _('Bind Existing OpenWrt Interface (Zero-Drop)')),
@@ -473,8 +482,27 @@ return view.extend({
 		]);
 	},
 
-	render: function(st) {
+	render: function(loaded) {
 		var self = this;
+		var fromCache = !!(loaded && loaded.fromCache);
+		var initialSt = (loaded && loaded.status !== undefined) ? loaded.status : (loaded || {});
+		var outerHost = E('div', {});
+		var viewState = {
+			curMode: mw.getUiMode(initialSt),
+			proTab: null
+		};
+
+		function reload() {
+			mw.clearViewCaches();
+			return mw.callStatus().then(function(nextSt) {
+				if (!outerHost.isConnected || !nextSt || !nextSt.ok)
+					return;
+				mw.writeViewCache(MW_SERVICES_CACHE_KEY, nextSt);
+				mountStatus(nextSt);
+			}).catch(mw.showRpcError);
+		}
+
+		function mountStatus(st) {
 		var cfg = (st && st.config) || {};
 		var g = cfg.global || {};
 		var defaultUplink = g.uplink_dev || 'eth0';
@@ -486,8 +514,6 @@ return view.extend({
 		var presentPorts = (st && st.present_ports) || ['eth0', 'eth1', 'eth2', 'eth3'];
 		var wanOwnersMap = (st && st.wan_uplink_port_owners) || {};
 		var val = (st && st.validation) || {};
-
-		var reload = function() { window.location.reload(); };
 
 		var stateMap = {};
 		svcStates.forEach(function(ss) { stateMap[ss.id] = ss; });
@@ -823,8 +849,8 @@ return view.extend({
 		var encapUsed = (feRes.encap && feRes.encap.used) || (feRes.interface && feRes.interface.used) || 0;
 		var encapMax = (feRes.encap && feRes.encap.max) || (feRes.interface && feRes.interface.max) || 16;
 		var unboundCnt = existingWans.filter(function(ew) { return !ew.bound_service_id; }).length;
-		var curMode = mw.getUiMode(st);
-		var proTab = services.length ? 'services' : (existingWans.length ? 'existing' : 'services');
+		var curMode = viewState.curMode || mw.getUiMode(st);
+		var proTab = viewState.proTab || (services.length ? 'services' : (existingWans.length ? 'existing' : 'services'));
 		var rootSlot = E('div', { 'class': 'bcmmw' });
 
 		function doApplyAction() {
@@ -862,6 +888,7 @@ return view.extend({
 
 		function renderAll(mode) {
 			curMode = (mode === 'pro') ? 'pro' : 'scene';
+			viewState.curMode = curMode;
 			rootSlot.className = 'bcmmw' + (curMode === 'pro' ? ' is-pro' : '');
 			rootSlot.innerHTML = '';
 
@@ -1113,7 +1140,7 @@ return view.extend({
 				E('span', { 'class': 'mw-noc-item' }, [
 					E('span', { 'class': 'mw-led ' + (g.enabled ? 'is-up' : 'is-warn') }),
 					E('span', {}, _('Orchestrator')),
-					E('strong', {}, g.enabled ? _('Active') : _('Standby'))
+					E('strong', {}, g.enabled ? _('Active') : _('Standby', 'bcm685xx-multiwan'))
 				]),
 				E('span', { 'class': 'mw-noc-sep' }),
 				E('span', { 'class': 'mw-noc-item' }, [
@@ -1159,6 +1186,7 @@ return view.extend({
 					'class': 'mw-pro-ws-tab' + (proTab === ws.id ? ' is-active' : ''),
 					'click': function() {
 						proTab = ws.id;
+						viewState.proTab = ws.id;
 						renderAll('pro');
 					}
 				}, [
@@ -1206,6 +1234,24 @@ return view.extend({
 		}
 
 		renderAll(curMode);
-		return rootSlot;
+		outerHost.innerHTML = '';
+		outerHost.appendChild(rootSlot);
+		}
+
+		mountStatus(initialSt);
+		if (fromCache) {
+			mw.callStatus().then(function(nextSt) {
+				if (!outerHost.isConnected || !nextSt || !nextSt.ok)
+					return;
+				mw.writeViewCache(MW_SERVICES_CACHE_KEY, nextSt);
+				if (document.body && document.body.classList.contains('modal-overlay-active'))
+					return;
+				var ae = document.activeElement;
+				if (ae && outerHost.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA'))
+					return;
+				mountStatus(nextSt);
+			}, function() {});
+		}
+		return outerHost;
 	}
 });

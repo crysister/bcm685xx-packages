@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
 #include <linux/log2.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
@@ -455,8 +456,10 @@ void bcm6856_pon_bob_force_laser_off(struct bcm6856_pon_dev *pon)
 		if (!bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00) &&
 		    !bob_i2c_read_u8(pon, GN28L97B_REG_STATUS, &v)) {
 			if (!(v & GN28L97B_STATUS_SOFT_TX_DIS)) {
-				v |= GN28L97B_STATUS_SOFT_TX_DIS;
-				(void)bob_i2c_write_u8(pon, GN28L97B_REG_STATUS, v);
+				u8 nv = v | GN28L97B_STATUS_SOFT_TX_DIS;
+
+				if (!bob_i2c_write_u8(pon, GN28L97B_REG_STATUS, nv))
+					v = nv;
 			}
 			pon->bob.status_reg = v;
 			pon->bob.soft_tx_disable = !!(v & GN28L97B_STATUS_SOFT_TX_DIS);
@@ -465,8 +468,10 @@ void bcm6856_pon_bob_force_laser_off(struct bcm6856_pon_dev *pon)
 		if (!bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80) &&
 		    !bob_i2c_read_u8(pon, GN28L97B_P80_REG_CTRL, &v)) {
 			if (!(v & GN28L97B_P80_ROGUE_INHIBIT)) {
-				v |= GN28L97B_P80_ROGUE_INHIBIT;
-				(void)bob_i2c_write_u8(pon, GN28L97B_P80_REG_CTRL, v);
+				u8 nv = v | GN28L97B_P80_ROGUE_INHIBIT;
+
+				if (!bob_i2c_write_u8(pon, GN28L97B_P80_REG_CTRL, nv))
+					v = nv;
 			}
 			pon->bob.p80_ctrl_reg = v;
 			pon->bob.rogue_latch_inhibit = !!(v & GN28L97B_P80_ROGUE_INHIBIT);
@@ -513,6 +518,7 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
 
 	if (!bob->adap) {
 		bob->present = false;
+		bob->ddm_valid = false;
 		bob->los = true;
 		pon->mac.laser_inhibit_mask |= PON_LASER_INH_BAD_CAL |
 					       PON_LASER_INH_NO_RX_TDMA;
@@ -524,6 +530,7 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
 	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
 	if (ret) {
 		bob->present = false;
+		bob->ddm_valid = false;
 		bob->los = true;
 		pon->mac.laser_inhibit_mask |= PON_LASER_INH_BAD_CAL |
 					       PON_LASER_INH_NO_RX_TDMA;
@@ -534,6 +541,7 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
 	ret = bob_i2c_read(pon, GN28L97B_REG_DDM_START, buf, sizeof(buf));
 	if (ret) {
 		bob->present = false;
+		bob->ddm_valid = false;
 		bob->los = true;
 		pon->mac.laser_inhibit_mask |= PON_LASER_INH_BAD_CAL |
 					       PON_LASER_INH_NO_RX_TDMA;
@@ -589,8 +597,10 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
 
 	bob->rogue_onu = false;
 	if (!pon->laser_tx_allow &&
-	    (bob->tx_power_0p1uw > 100 || bob->tx_bias_ua > 5000U))
+	    (bob->tx_power_0p1uw > 100 || bob->tx_bias_ua > 5000U)) {
 		bob->rogue_onu = true;
+		bob->rogue_latched = true;
+	}
 
 	if (bob->p80_valid && !bob->rogue_latch_inhibit) {
 		u8 cal_p80_sts = bob->cal.valid ?
@@ -599,8 +609,10 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
 				   (GN28L97B_P80_ROGUE_LATCH_BIT |
 				    GN28L97B_P80_TX_FAULT_BIT);
 
-		if (bob->tx_fault || (pon->laser_tx_allow && new_p80_fault))
+		if (bob->tx_fault || (pon->laser_tx_allow && new_p80_fault)) {
 			bob->rogue_onu = true;
+			bob->rogue_latched = true;
+		}
 	}
 
 	bob->critical_alarm =
@@ -608,7 +620,8 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
 		!!((bob->alarm_flags & 0xffU) & GN28L97B_CRIT_ALARM1_MASK) ||
 		!bob_ddm_sane(bob);
 
-	if (bob->tx_fault || bob->rogue_onu || bob->critical_alarm)
+	if (bob->tx_fault || bob->rogue_onu || bob->rogue_latched ||
+	    bob->critical_alarm)
 		pon->mac.laser_inhibit_mask |= PON_LASER_INH_FAULT_ROGUE;
 	if (bob->los)
 		pon->mac.laser_inhibit_mask |= PON_LASER_INH_NO_RX_TDMA;
@@ -617,6 +630,8 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
 				!bob->soft_tx_disable &&
 				bob->laser_oe &&
 				(pon->mac.laser_inhibit_mask == 0U);
+	bob->ddm_valid = true;
+	bob->last_ddm_jiffies = jiffies;
 
 	return 0;
 }
@@ -651,11 +666,17 @@ int bcm6856_pon_bob_check_interlocks(struct bcm6856_pon_dev *pon,
 	}
 	if (pon->mode == BCM6856_PON_MODE_XGSPON ||
 	    pon->active_mode == BCM6856_PON_MODE_XGSPON ||
-	    pon->mode == BCM6856_PON_MODE_OFF) {
+	    pon->mode == BCM6856_PON_MODE_OFF ||
+	    !bcm6856_pon_mode_supported_by_bob(pon, pon->mode) ||
+	    (pon->active_mode != BCM6856_PON_MODE_OFF &&
+	     !bcm6856_pon_mode_supported_by_bob(pon, pon->active_mode))) {
 		hw_mask |= PON_LASER_INH_HW_MODE_BLOCK;
 		if (!reason)
 			reason = (pon->mode == BCM6856_PON_MODE_OFF) ?
-				 "pon_mode_off" : "xgspon_2p5g_hw_limit";
+				 "pon_mode_off" :
+				 (pon->mode == BCM6856_PON_MODE_XGSPON ||
+				  pon->active_mode == BCM6856_PON_MODE_XGSPON) ?
+				 "xgspon_2p5g_hw_limit" : "bob_mode_unsupported";
 	}
 	if (pon->serdes.dig_lpbk || pon->mac.loopback_active) {
 		hw_mask |= PON_LASER_INH_LOOPBACK;
@@ -676,7 +697,7 @@ int bcm6856_pon_bob_check_interlocks(struct bcm6856_pon_dev *pon,
 		if (!reason)
 			reason = "tx_fault";
 	}
-	if (pon->bob.rogue_onu) {
+	if (pon->bob.rogue_onu || pon->bob.rogue_latched) {
 		hw_mask |= PON_LASER_INH_FAULT_ROGUE;
 		if (!reason)
 			reason = "rogue_onu";
@@ -1026,6 +1047,19 @@ static int bob_program_calibration_tables(struct bcm6856_pon_dev *pon)
 	return 0;
 }
 
+static int bob_set_pinmux(struct bcm6856_pon_dev *pon, u32 pin, u32 func)
+{
+	int ret = bcm6856_xrdp_set_pinmux(pin, func);
+
+	if (ret == -ENODEV)
+		return dev_err_probe(pon->dev, -EPROBE_DEFER,
+				     "waiting for xrdp pinmux (pin %u)\n", pin);
+	if (ret)
+		dev_err(pon->dev, "failed to mux pin %u -> func %u: %d\n",
+			pin, func, ret);
+	return ret;
+}
+
 int bcm6856_pon_bob_init(struct bcm6856_pon_dev *pon)
 {
 	struct device_node *i2c_np;
@@ -1033,18 +1067,23 @@ int bcm6856_pon_bob_init(struct bcm6856_pon_dev *pon)
 	int ret;
 
 	/*
-	 * Configure pinmux via spinlock-protected bcm6856_xrdp helper:
-	 *   - GPIO 8  -> func 4 (LOS input)
-	 *   - GPIO 12 -> func 4 (TX power output LOW — NEVER func 0 pon_lbe_n!)
-	 *   - Pin 22  -> func 1 (pon_lbe_p)
-	 *   - Pin 10  -> func 2 (rogue_onu_in)
+	 * Eye-safety init order (P0-PON-5):
+	 *   1. Force WAN_TOP laser_oe=0 & FORCE_LBE=INACTIVE BEFORE touching pinmux.
+	 *   2. Mux GPIO 8 (LOS) & GPIO 12 (TX power) to GPIO (defer if xrdp not ready).
+	 *   3. Acquire tx-power GPIO as GPIOD_OUT_LOW BEFORE muxing LBE pin!
+	 *   4. Mux Pin 22 (pon_lbe_p) & Pin 10 (rogue_onu_in).
 	 */
-	(void)bcm6856_xrdp_set_pinmux(BCM6856_PIN_LOS_GPIO,
-				      BCM6856_PINMUX_FUNC_GPIO);
-	(void)bcm6856_xrdp_set_pinmux(BCM6856_PIN_TX_PWR_GPIO,
-				      BCM6856_PINMUX_FUNC_GPIO);
-	(void)bcm6856_xrdp_set_pinmux(pon->lbe_pin, pon->lbe_func);
-	(void)bcm6856_xrdp_set_pinmux(pon->rogue_pin, pon->rogue_func);
+	bcm6856_pon_serdes_set_laser_oe(pon, false);
+
+	ret = bob_set_pinmux(pon, BCM6856_PIN_LOS_GPIO,
+			     BCM6856_PINMUX_FUNC_GPIO);
+	if (ret)
+		return ret;
+
+	ret = bob_set_pinmux(pon, BCM6856_PIN_TX_PWR_GPIO,
+			     BCM6856_PINMUX_FUNC_GPIO);
+	if (ret)
+		return ret;
 
 	/* Acquire hardware GPIOs: tx-power ALWAYS starts GPIOD_OUT_LOW! */
 	pon->tx_power_gpio = devm_gpiod_get_optional(pon->dev, "tx-power",
@@ -1057,6 +1096,14 @@ int bcm6856_pon_bob_init(struct bcm6856_pon_dev *pon)
 	if (IS_ERR(pon->los_gpio))
 		return dev_err_probe(pon->dev, PTR_ERR(pon->los_gpio),
 				     "failed to acquire los-gpios\n");
+
+	ret = bob_set_pinmux(pon, pon->lbe_pin, pon->lbe_func);
+	if (ret)
+		return ret;
+
+	ret = bob_set_pinmux(pon, pon->rogue_pin, pon->rogue_func);
+	if (ret)
+		return ret;
 
 	/* Locate I2C0 adapter via DT phandle (defers cleanly until i2c0 probes) */
 	of_property_read_u32(pon->dev->of_node, "brcm,bob-addr", &addr);

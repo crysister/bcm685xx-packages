@@ -179,14 +179,27 @@ function downloadText(filename, content, mime) {
 	setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
 }
 
+var IPTV_OV_CACHE_KEY = 'bcm_iptv_ov_v1';
+
 return view.extend({
 	load: function() {
-		return callSafe(callOverview);
+		ui.loadCss();
+		var cached = ui.cacheGet(IPTV_OV_CACHE_KEY, 300000);
+		if (cached && !cached.__rpcError)
+			return Promise.resolve({ data: cached, fromCache: true });
+		return callSafe(callOverview).then(function(res) {
+			if (res && !res.__rpcError)
+				ui.cacheSet(IPTV_OV_CACHE_KEY, res);
+			return { data: res, fromCache: false };
+		});
 	},
 
-	render: function(initial) {
+	render: function(loaded) {
+		var fromCache = !!(loaded && loaded.fromCache);
+		var initial = (loaded && loaded.data !== undefined) ? loaded.data : loaded;
 		var lastData = (initial && !initial.__rpcError) ? initial : null;
 		var formLoaded = false;
+		var formDirty = false;
 		var lastEngines = (lastData && lastData.engines) || {};
 		var lastLanIp = (lastData && lastData.msd && lastData.msd.lan_ip) || window.location.hostname || '192.168.1.1';
 		var lastConverted = null;
@@ -196,6 +209,8 @@ return view.extend({
 		var mounted = false;
 		var root = null;
 		var lastUpdated = lastData ? new Date() : null;
+		var genDebounceTimer = null;
+		var m3uDebounceTimer = null;
 
 		var flags = {
 			enabled: false,
@@ -220,7 +235,12 @@ return view.extend({
 		var previewHost = E('div', {});
 		var formMsg = E('span', { 'class': 'bcm-row' });
 		var plMsg = E('span', { 'class': 'bcm-row' });
-		var updatedBadge = E('span', { 'class': 'bcm-pill bcm-num' }, [_('Waiting')]);
+		var updatedBadge = E('span', { 'class': 'bcm-pill bcm-num' }, [_('Waiting', 'bcm685xx-iptv')]);
+		var headerBadgesHost = E('span', { 'class': 'bcm-row', style: 'gap:6px;flex-wrap:wrap' });
+		var headerMounted = false;
+		var lastHeaderBadgeSig = null;
+		var engCardsMounted = false;
+		var engCardRefs = {};
 
 		var refreshBtn = ui.button(_('Refresh'), { icon: 'refresh', small: true });
 		var saveBtn = ui.button(_('Save and apply'), { kind: 'primary', icon: 'check', disabled: !L.hasViewPermission() });
@@ -266,21 +286,31 @@ return view.extend({
 		function renderHeader() {
 			var msd = (lastData && lastData.msd) || {};
 			var playlistReady = !!msd.playlist_ready;
-			var engSt = lastEngines[inEngine.value || 'bcm685xx-iptv-msd'] || {};
+			var engId = inEngine.value || 'bcm685xx-iptv-msd';
+			var engSt = lastEngines[engId] || {};
 			updatedBadge.textContent = lastUpdated
 				? _('Updated %s · 5s refresh').format(lastUpdated.toLocaleTimeString())
 				: _('Awaiting read');
 
-			dom.content(headerHost, [ui.header(_('Unicast Proxy'), {
-				icon: 'globe',
-				subtitle: _('HTTP multicast relay engine selection, live telemetry, single-channel URL generator, and M3U/TXT studio.'),
-				badges: [
-					ui.pill(inEngine.value || 'bcm685xx-iptv-msd', 'accent', { dot: false }),
+			var badgeSig = engId + '|' + (engSt.running ? '1' : '0') + '|' + (playlistReady ? '1' : '0');
+			if (lastHeaderBadgeSig !== badgeSig) {
+				lastHeaderBadgeSig = badgeSig;
+				dom.content(headerBadgesHost, [
+					ui.pill(engId, 'accent', { dot: false }),
 					ui.pill(engSt.running ? _('Running') : _('Stopped'), engSt.running ? 'ok' : ''),
 					ui.pill(playlistReady ? _('Playlist ready') : _('No playlist'), playlistReady ? 'ok' : '')
-				],
-				actions: [updatedBadge, refreshBtn]
-			})]);
+				]);
+			}
+
+			if (!headerMounted) {
+				headerMounted = true;
+				dom.content(headerHost, [ui.header(_('Unicast Proxy'), {
+					icon: 'globe',
+					subtitle: _('HTTP multicast relay engine selection, live telemetry, single-channel URL generator, and M3U/TXT studio.'),
+					badges: [headerBadgesHost],
+					actions: [updatedBadge, refreshBtn]
+				})]);
+			}
 		}
 
 		function renderLive() {
@@ -304,7 +334,7 @@ return view.extend({
 					sub: rt ? (_('Uptime') + ' ' + (rt.uptime || 0) + ' s') : _('No status.json')
 				}),
 				ui.kpiCard({
-					label: _('Active Clients'),
+					label: _('Active Clients', 'bcm685xx-iptv'),
 					value: cliCount != null ? String(cliCount) : '-',
 					icon: 'network',
 					sub: _('Max') + ' ' + (inMaxCli.value || '32')
@@ -319,7 +349,7 @@ return view.extend({
 
 			var chs = (rt && Array.isArray(rt.channels)) ? rt.channels : [];
 			var chTable = ui.table([
-				{ key: 'group', label: _('Group'), mono: true },
+				{ key: 'group', label: _('Group', 'bcm685xx-iptv'), mono: true },
 				{ key: 'mode', label: _('Mode') },
 				{ key: 'clients', label: _('Clients'), numeric: true },
 				{ key: 'rate', label: _('Stream Bitrate'), numeric: true },
@@ -359,30 +389,46 @@ return view.extend({
 
 		function renderEngines() {
 			var selected = inEngine.value;
-			dom.content(engHost, [E('div', { 'class': 'bcm-grid bcm-grid-4' }, ENGINES.map(function(e) {
+			if (!engCardsMounted) {
+				engCardsMounted = true;
+				dom.content(engHost, [E('div', { 'class': 'bcm-grid bcm-grid-4' }, ENGINES.map(function(e) {
+					var statusSlot = E('span', {});
+					var el = E('div', {
+						'class': 'bcm-choice-card',
+						role: 'button',
+						tabindex: '0'
+					}, [
+						E('div', { 'class': 'bcm-between', style: 'gap:8px' }, [
+							E('strong', { 'class': 'bcm-mono', style: 'font-size:13px' }, e.title),
+							statusSlot
+						]),
+						E('div', { 'class': 'bcm-field-help' }, e.desc)
+					]);
+					el.addEventListener('click', function() {
+						formDirty = true;
+						inEngine.value = e.id;
+						renderHeader();
+						renderEngines();
+						renderGen();
+					});
+					engCardRefs[e.id] = { el: el, statusSlot: statusSlot, lastKey: null };
+					return el;
+				}))]);
+			}
+			ENGINES.forEach(function(e) {
+				var ref = engCardRefs[e.id];
+				if (!ref) return;
 				var st = lastEngines[e.id] || {};
-				var statusNode = st.running
-					? ui.pill(_('Running'), 'ok')
-					: (st.installed ? ui.pill(_('Installed'), 'accent') : ui.pill(_('Missing'), ''));
-				var el = E('div', {
-					'class': 'bcm-choice-card' + (selected === e.id ? ' is-selected' : ''),
-					role: 'button',
-					tabindex: '0'
-				}, [
-					E('div', { 'class': 'bcm-between', style: 'gap:8px' }, [
-						E('strong', { 'class': 'bcm-mono', style: 'font-size:13px' }, e.title),
-						statusNode
-					]),
-					E('div', { 'class': 'bcm-field-help' }, e.desc)
-				]);
-				el.addEventListener('click', function() {
-					inEngine.value = e.id;
-					renderHeader();
-					renderEngines();
-					renderGen();
-				});
-				return el;
-			}))]);
+				ref.el.classList.toggle('is-selected', selected === e.id);
+				var key = st.running ? 'run' : (st.installed ? 'inst' : 'miss');
+				if (ref.lastKey !== key) {
+					ref.lastKey = key;
+					var statusNode = st.running
+						? ui.pill(_('Running'), 'ok')
+						: (st.installed ? ui.pill(_('Installed'), 'accent') : ui.pill(_('Missing'), ''));
+					dom.content(ref.statusSlot, [statusNode]);
+				}
+			});
 		}
 
 		function renderToggles() {
@@ -504,7 +550,7 @@ return view.extend({
 			]);
 		}
 
-		function hydrateForm() {
+		function hydrateForm(isLive) {
 			var msd = (lastData && lastData.msd) || {};
 			var mc = msd.config || {};
 			flags.enabled = !!mc.enabled;
@@ -528,7 +574,10 @@ return view.extend({
 			inToken.value = mc.token || '';
 			inHost.value = lastLanIp;
 			genState.fcc_srv = mc.fcc_addr || '';
-			formLoaded = true;
+			if (isLive) {
+				formLoaded = true;
+				formDirty = false;
+			}
 		}
 
 		function refreshLive() {
@@ -540,15 +589,18 @@ return view.extend({
 				if (disposed || (mounted && root && !root.isConnected))
 					return;
 				if (res && !res.__rpcError) {
+					ui.cacheSet(IPTV_OV_CACHE_KEY, res);
 					lastData = res;
 					lastEngines = res.engines || {};
 					if (res.msd && res.msd.lan_ip)
 						lastLanIp = res.msd.lan_ip;
 					lastUpdated = new Date();
-					if (!formLoaded) {
-						hydrateForm();
+					if (!formLoaded && !formDirty) {
+						hydrateForm(true);
 						renderToggles();
 						renderGen();
+					} else if (!formLoaded) {
+						formLoaded = true;
 					}
 				}
 				renderHeader();
@@ -562,6 +614,10 @@ return view.extend({
 		}
 
 		function runConvert() {
+			if (m3uDebounceTimer) {
+				window.clearTimeout(m3uDebounceTimer);
+				m3uDebounceTimer = null;
+			}
 			lastConverted = convertPlaylist(taIn.value, {
 				host: inHost.value.trim() || lastLanIp,
 				port: parseInt(inPort.value, 10) || 4088,
@@ -576,14 +632,31 @@ return view.extend({
 			return lastConverted;
 		}
 
+		function scheduleGenRender() {
+			if (genDebounceTimer)
+				window.clearTimeout(genDebounceTimer);
+			genDebounceTimer = window.setTimeout(function() {
+				genDebounceTimer = null;
+				if (!disposed)
+					renderGen();
+			}, 150);
+		}
+
 		refreshBtn.addEventListener('click', refreshLive);
-		inEngine.addEventListener('change', function() { renderHeader(); renderEngines(); renderGen(); });
+		inEngine.addEventListener('change', function() { formDirty = true; renderHeader(); renderEngines(); renderGen(); });
+		[inBindIp, inMcastIf, inIgmpIf, inUcastIf, inRing, inPrecache, inRcvbuf, inMaxCli, inRejoin, inFccTimeout, inRtspUa].forEach(function(inp) {
+			inp.addEventListener('input', function() { formDirty = true; });
+		});
 		[inHost, inPort, inToken].forEach(function(inp) {
-			inp.addEventListener('input', renderGen);
+			inp.addEventListener('input', function() {
+				if (inp !== inHost) formDirty = true;
+				scheduleGenRender();
+			});
 		});
 		inFccAddr.addEventListener('input', function() {
+			formDirty = true;
 			genState.fcc_srv = inFccAddr.value.trim();
-			renderGen();
+			scheduleGenRender();
 		});
 		inProto.addEventListener('change', function() {
 			genState.proto = inProto.value;
@@ -643,14 +716,21 @@ return view.extend({
 		});
 
 		taIn.addEventListener('input', function() {
-			if (taIn.value.trim())
-				runConvert();
-			else {
+			if (m3uDebounceTimer)
+				window.clearTimeout(m3uDebounceTimer);
+			if (!taIn.value.trim()) {
+				m3uDebounceTimer = null;
 				lastConverted = null;
 				taOut.value = '';
 				dom.content(plMsg, []);
 				renderPreview(null);
+				return;
 			}
+			m3uDebounceTimer = window.setTimeout(function() {
+				m3uDebounceTimer = null;
+				if (!disposed)
+					runConvert();
+			}, 200);
 		});
 
 		btnConvert.addEventListener('click', runConvert);
@@ -682,12 +762,14 @@ return view.extend({
 		});
 
 		if (lastData)
-			hydrateForm();
+			hydrateForm(!fromCache);
 		renderHeader();
 		renderEngines();
 		renderToggles();
 		renderLive();
 		renderGen();
+		if (fromCache)
+			refreshLive();
 
 		root = ui.page([
 			headerHost,
@@ -739,6 +821,14 @@ return view.extend({
 			if (disposed)
 				return;
 			disposed = true;
+			if (genDebounceTimer) {
+				window.clearTimeout(genDebounceTimer);
+				genDebounceTimer = null;
+			}
+			if (m3uDebounceTimer) {
+				window.clearTimeout(m3uDebounceTimer);
+				m3uDebounceTimer = null;
+			}
 			if (pollFn)
 				poll.remove(pollFn);
 			if (stopVisible)

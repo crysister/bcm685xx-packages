@@ -50,7 +50,7 @@ static bool configure(struct account *c, const char *key, const char *v)
 	STRING("cid_format", cid_format, "")
 	if (!strcmp(key, "immediate") && v[strspn(v, "0123456789*|, ")])
 		return false;
-	STRING("immediate", c->immediate, "|, ")
+	STRING("immediate", c->immediate, "*|, ")
 	STRING("outbound_proxy", c->proxy, "")
 	STRING("domain", c->domain, "")
 	STRING("username", c->user, "+")
@@ -346,8 +346,8 @@ static void write_status(void)
 	char active[INET_ADDRSTRLEN] = "";
 	if (phone.peer.ip)
 		inet_ntop(AF_INET, &phone.peer.ip, active, sizeof(active));
-	fprintf(f, "{\n \"active_ip\":\"%s\",\"active_port\":%u,\"sip_bad_src\":%u,\n",
-		active, (unsigned)phone.peer.port, rejected);
+	fprintf(f, "{\n \"pid\":%d,\"active_ip\":\"%s\",\"active_port\":%u,\"sip_bad_src\":%u,\n",
+		(int)getpid(), active, (unsigned)phone.peer.port, rejected);
 	fprintf(f, " \"registered\":%s,\"reg_state\":\"%s\",\"call_state\":\"%s\",\n",
 		registered ? "true" : "false", registered ? "registered" :
 		!started ? "resolving" : phone.reg.deadline ? "registering" : "unregistered", states[phone.state]);

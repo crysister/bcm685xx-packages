@@ -4,7 +4,10 @@
 'require rpc';
 'require ui as luciUi';
 'require view';
+'require bcm685xx-ui.ui as ui';
 'require bcm685xx-qos.common as qos';
+
+var APPLIMIT_CACHE_KEY = 'bcm_qos_applimit_v1';
 
 /* Resilient RPC fallbacks so a stale browser-cached common.js after sysupgrade never breaks the page. */
 function alDecl(method, params) {
@@ -240,14 +243,21 @@ return view.extend({
 	handleReset: null,
 
 	load: function() {
+		var cached = ui.cacheGet(APPLIMIT_CACHE_KEY, 300000);
 		return Promise.all([
-			callApplimitStatus().catch(function() { return null; }),
+			cached ? Promise.resolve({ data: cached, fromCache: true })
+				: callApplimitStatus().then(function(d) {
+					if (d && d.ok) ui.cacheSetThrottled(APPLIMIT_CACHE_KEY, d, 15000);
+					return { data: d, fromCache: false };
+				}).catch(function() { return { data: null, fromCache: false }; }),
 			qos.fetchAppCatalog().catch(function() { return { categories: [], apps: [] }; })
 		]);
 	},
 
 	render: function(loaded) {
-		var initData = loaded[0] || {};
+		var loadInfo = loaded[0] || {};
+		var initData = loadInfo.data || {};
+		var fromCache = !!loadInfo.fromCache;
 		var catalog = loaded[1] || { categories: [], apps: [] };
 		var categories = catalog.categories || [];
 		var apps = catalog.apps || [];
@@ -276,8 +286,48 @@ return view.extend({
 			busy: false
 		};
 		var canWrite = L.hasViewPermission();
-		var liveMount = E('div');
+		var bannerMount = E('div');
+		var kpiMount = E('div', { class: 'bcm-qos-grid' });
+		var tableMount = E('div');
 		var triggerRefresh = null;
+
+		var guideEl = qos.guideCard(_('How to Use (App & Domain Rate Limiting & Blacklist)'), [
+			_('1. App / Domain Rate Limit: Click a Quick Preset or "+ Add App / Domain Limit" to cap upload/download speed of any domain, single app, multi-app combo, or port range via nftables metering + dnsmasq nftset + Runner Core 2 16-slot HW DPI.'),
+			_('2. App / Domain / Port Blacklist: Click "+ Block App / Domain" (or switch Policy Action to Blacklist in the editor) to block apps or domains via nftables + dnsmasq nftset + Runner Core 2 16-slot HW DPI; single-port blocks automatically offload to Core 0 TCAM hw_drop (0% CPU wire-speed) without consuming custom meter slots.'),
+			_('3. Instant Effect & Reversibility: Enabling a block rule immediately flushes matching offloaded sessions to cut off active connections; toggling it off or deleting it restores access within seconds.'),
+			_('4. Scheduled Windows: Both rate limits and block rules support weekly time schedules (including overnight ranges like 22:00–07:00). Outside the scheduled window, rules pause automatically and free their meter slot.')
+		]);
+
+		var presetCardEl = null;
+		if (canWrite) {
+			var presetBtns = QUICK_PRESETS.map(function(p) {
+				return E('button', {
+					type: 'button',
+					class: 'btn cbi-button bcm-qos-btn-sm',
+					click: function() { openRuleModal(p, false); }
+				}, [qos.icon(p.icon, 13), _(p.btnLabel)]);
+			});
+			var headerActs = E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
+				E('button', {
+					type: 'button',
+					class: 'btn cbi-button cbi-button-remove bcm-qos-btn-sm',
+					click: function() { openRuleModal({ action: 'block', match_type: 'apps', app_ids: [], domains: '', ul_kbps: 0, dl_kbps: 0 }, false); }
+				}, [qos.icon('ban', 13), _('+ Block App / Domain')]),
+				E('button', {
+					type: 'button',
+					class: 'btn cbi-button cbi-button-apply bcm-qos-btn-sm',
+					click: function() { openRuleModal({ action: 'limit', match_type: 'domain', ul_kbps: 2000, dl_kbps: 0 }, false); }
+				}, [_('+ Add App / Domain Limit')])
+			]);
+			presetCardEl = qos.card(_('Quick Rate-Limit & Block Presets'), headerActs, [
+				E('div', { class: 'bcm-qos-applim-presets' }, presetBtns),
+				E('p', { class: 'bcm-qos-note', style: 'margin:8px 0 0' }, [
+					_('Click any preset to pre-fill apps/domains, click "+ Block App / Domain" to blacklist any app or domain immediately, or click "+ Add App / Domain Limit" for custom speed caps.')
+				])
+			]);
+		}
+
+		var liveMount = E('div', {}, [bannerMount, guideEl, kpiMount, presetCardEl, tableMount]);
 
 		function openRuleModal(initial, isEdit) {
 			if (!canWrite) return;
@@ -840,7 +890,7 @@ return view.extend({
 
 			/* KPI Row */
 			var engineTone = !dpiAvail ? 'warn' : (!mib.available ? 'danger' : (mib.enabled ? 'good' : 'warn'));
-			var engineBadge = !dpiAvail ? _('Hardware Only (No DPI)') : (!mib.available ? _('DPI Meter Offline') : (mib.enabled ? _('DPI Meter Active') : _('Standby')));
+			var engineBadge = !dpiAvail ? _('Hardware Only (No DPI)') : (!mib.available ? _('DPI Meter Offline') : (mib.enabled ? _('DPI Meter Active') : _('Engine Standby')));
 			var k1 = qos.card(_('Active App Limits & Blacklist'), qos.badge(engineBadge, engineTone), [
 				E('div', { class: 'bcm-qos-kpi' }, [
 					_('%d limited · %d blocked (%d total)').format(activeLimitedCnt, activeBlockedCnt, rules.length)
@@ -899,34 +949,8 @@ return view.extend({
 				])
 			]);
 
-			/* Quick Scenario Presets + Add / Block Buttons */
-			var presetBtns = QUICK_PRESETS.map(function(p) {
-				return E('button', {
-					type: 'button',
-					class: 'btn cbi-button bcm-qos-btn-sm',
-					click: function() { openRuleModal(p, false); }
-				}, [qos.icon(p.icon, 13), _(p.btnLabel)]);
-			});
-
-			var headerActs = canWrite ? E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
-				E('button', {
-					type: 'button',
-					class: 'btn cbi-button cbi-button-remove bcm-qos-btn-sm',
-					click: function() { openRuleModal({ action: 'block', match_type: 'apps', app_ids: [], domains: '', ul_kbps: 0, dl_kbps: 0 }, false); }
-				}, [qos.icon('ban', 13), _('+ Block App / Domain')]),
-				E('button', {
-					type: 'button',
-					class: 'btn cbi-button cbi-button-apply bcm-qos-btn-sm',
-					click: function() { openRuleModal({ action: 'limit', match_type: 'domain', ul_kbps: 2000, dl_kbps: 0 }, false); }
-				}, [_('+ Add App / Domain Limit')])
-			]) : null;
-
-			var presetCard = (canWrite && dpiAvail) ? qos.card(_('Quick Rate-Limit & Block Presets'), headerActs, [
-				E('div', { class: 'bcm-qos-applim-presets' }, presetBtns),
-				E('p', { class: 'bcm-qos-note', style: 'margin:8px 0 0' }, [
-					_('Click any preset to pre-fill apps/domains, click "+ Block App / Domain" to blacklist any app or domain immediately, or click "+ Add App / Domain Limit" for custom speed caps.')
-				])
-			]) : null;
+			if (presetCardEl)
+				presetCardEl.style.display = dpiAvail ? '' : 'none';
 
 			/* Rules Table */
 			var rows = rules.map(function(r) {
@@ -1143,20 +1167,9 @@ return view.extend({
 					])
 				]);
 
-			dom.content(liveMount, [
-				noDpiBanner,
-				qosPausedBanner,
-				kmodBlockWarnBanner,
-				qos.guideCard(_('How to Use (App & Domain Rate Limiting & Blacklist)'), [
-					_('1. App / Domain Rate Limit: Click a Quick Preset or "+ Add App / Domain Limit" to cap upload/download speed of any domain, single app, multi-app combo, or port range via nftables metering + dnsmasq nftset + Runner Core 2 16-slot HW DPI.'),
-					_('2. App / Domain / Port Blacklist: Click "+ Block App / Domain" (or switch Policy Action to Blacklist in the editor) to block apps or domains via nftables + dnsmasq nftset + Runner Core 2 16-slot HW DPI; single-port blocks automatically offload to Core 0 TCAM hw_drop (0% CPU wire-speed) without consuming custom meter slots.'),
-					_('3. Instant Effect & Reversibility: Enabling a block rule immediately flushes matching offloaded sessions to cut off active connections; toggling it off or deleting it restores access within seconds.'),
-					_('4. Scheduled Windows: Both rate limits and block rules support weekly time schedules (including overnight ranges like 22:00–07:00). Outside the scheduled window, rules pause automatically and free their meter slot.')
-				]),
-				E('div', { class: 'bcm-qos-grid' }, [k1, k2, k3]),
-				presetCard,
-				tableCard
-			]);
+			dom.content(bannerMount, [noDpiBanner, qosPausedBanner, kmodBlockWarnBanner]);
+			dom.content(kpiMount, [k1, k2, k3]);
+			dom.content(tableMount, [tableCard]);
 		}
 
 		renderLive();
@@ -1167,6 +1180,7 @@ return view.extend({
 			liveMount,
 			function(next) {
 				if (next && next.ok) {
+					ui.cacheSetThrottled(APPLIMIT_CACHE_KEY, next, 15000);
 					state.rates = computeRuleRates(next, state.data);
 					state.prevData = state.data;
 					state.data = next;
@@ -1176,7 +1190,7 @@ return view.extend({
 			null,
 			{
 				interval: 4,
-				skipInitialFetch: true,
+				skipInitialFetch: !fromCache,
 				fetcher: function() { return callApplimitStatus(); },
 				extraControls: [
 					function(refresh) {

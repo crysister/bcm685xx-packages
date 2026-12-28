@@ -9,6 +9,8 @@ const SYS_DIR = '/sys/class/fxs/fxs0';
 const RUN_DIR = '/var/run/bcm6856-fxs';
 const H248_STATUS_FILE = RUN_DIR + '/h248_status.json';
 const SIP_STATUS_FILE = RUN_DIR + '/sip_status.json';
+const H248_PID_FILE = RUN_DIR + '/h248.pid';
+const SIP_PID_FILE = RUN_DIR + '/sip.pid';
 
 function read_text(path) {
 	let s = readfile(path);
@@ -67,6 +69,15 @@ function tail_lines(raw, max_lines) {
 	return join('\n', slice(lines, length(lines) - max_lines));
 }
 
+function pid_matches_comm(pid_val, expected_comm) {
+	if (pid_val == null)
+		return false;
+	let s = trim('' + pid_val);
+	if (!match(s, /^[1-9][0-9]*$/))
+		return false;
+	return (read_text('/proc/' + s + '/comm') === expected_comm);
+}
+
 function scan_fxs_daemons() {
 	let found = { h248: false, sip: false };
 	for (let p in (glob('/proc/[0-9]*/comm') || [])) {
@@ -88,10 +99,47 @@ function read_json_file(path) {
 	}
 }
 
+/*
+ * Fast O(1) daemon liveness check for 2s status polling:
+ * 1) procd pidfile (/var/run/bcm6856-fxs/{h248,sip}.pid) verified against /proc/<pid>/comm
+ * 2) pid recorded inside *_status.json verified against /proc/<pid>/comm
+ * 3) Only falls back to scanning /proc/[0-9]*\/comm if a legacy status file has no pid field.
+ */
+function probe_daemon(installed, pid_file, status_file, comm) {
+	if (!installed)
+		return { running: false, live: null, need_scan: false };
+	let pf = read_text(pid_file);
+	if (pf != null && pid_matches_comm(pf, comm))
+		return { running: true, live: read_json_file(status_file), need_scan: false };
+	let live = read_json_file(status_file);
+	if (!live)
+		return { running: false, live: null, need_scan: false };
+	if (live.pid != null) {
+		if (pid_matches_comm(live.pid, comm))
+			return { running: true, live: live, need_scan: false };
+		return { running: false, live: null, need_scan: false };
+	}
+	return { running: false, live: live, need_scan: true };
+}
+
+function file_stat_key(path) {
+	let s = stat(path);
+	if (!s)
+		return 'missing';
+	return s.mtime + ':' + (s.ctime || 0) + ':' + s.size + ':' + (s.inode || 0);
+}
+
+let _h248_cfg_cache = { key: null, val: null };
+let _sip_cfg_cache = { key: null, val: null };
+let _hw_static_cache = null;
+
 function read_h248_cfg() {
+	let key = file_stat_key('/etc/config/bcm6856_h248');
+	if (_h248_cfg_cache.key === key && _h248_cfg_cache.val != null)
+		return _h248_cfg_cache.val;
 	let u = cursor();
 	let sec = u.get_all('bcm6856_h248', 'main') || {};
-	return {
+	let cfg = {
 		enabled: sec.enabled || '0',
 		interface: sec.interface || 'voip',
 		local_ip: sec.local_ip || '',
@@ -118,12 +166,17 @@ function read_h248_cfg() {
 		allow_handoff: sec.allow_handoff || '0',
 		verbose: sec.verbose || '0'
 	};
+	_h248_cfg_cache = { key: key, val: cfg };
+	return cfg;
 }
 
 function read_sip_cfg() {
+	let key = file_stat_key('/etc/config/bcm6856_sip');
+	if (_sip_cfg_cache.key === key && _sip_cfg_cache.val != null)
+		return _sip_cfg_cache.val;
 	let u = cursor();
 	let sec = u.get_all('bcm6856_sip', 'main') || {};
-	return {
+	let cfg = {
 		enabled: sec.enabled || '0',
 		interface: sec.interface || 'voip',
 		local_ip: sec.local_ip || '',
@@ -156,6 +209,8 @@ function read_sip_cfg() {
 		symmetric_rtp: sec.symmetric_rtp || '0',
 		verbose: sec.verbose || '0'
 	};
+	_sip_cfg_cache = { key: key, val: cfg };
+	return cfg;
 }
 
 let _bin_cache = null;
@@ -178,12 +233,29 @@ function get_bins() {
 return {
 	'luci.bcm6856-fxs': {
 		status: {
-			call: function() {
+			args: { live_only: false },
+			call: function(req) {
+				let live_only = !!(req && req.args && req.args.live_only);
 				let present = (stat(SYS_DIR) != null);
 				let st = present ? parse_stats(read_text(SYS_DIR + '/stats')) : {};
-				let chip = present ? (read_text(SYS_DIR + '/chip') || '') : '';
-				let chip_id = present ? (read_text(SYS_DIR + '/chip_id') || '') : '';
-				let bus = present ? (read_text(SYS_DIR + '/bus') || 'ISI-CS7') : '';
+				if (present) {
+					if (_hw_static_cache == null) {
+						let alsa_cards = read_text('/proc/asound/cards') || '';
+						_hw_static_cache = {
+							chip: read_text(SYS_DIR + '/chip') || '',
+							chip_id: read_text(SYS_DIR + '/chip_id') || '',
+							bus: read_text(SYS_DIR + '/bus') || 'ISI-CS7',
+							has_alsa: (index(lc(alsa_cards), 'fxs') >= 0 || index(lc(alsa_cards), 'bcm6856') >= 0)
+						};
+					}
+				} else {
+					_hw_static_cache = null;
+				}
+				let chip = _hw_static_cache ? _hw_static_cache.chip : '';
+				let chip_id = _hw_static_cache ? _hw_static_cache.chip_id : '';
+				let bus = _hw_static_cache ? _hw_static_cache.bus : '';
+				let has_alsa = _hw_static_cache ? _hw_static_cache.has_alsa : false;
+
 				let vbat_mv = present ? int(read_text(SYS_DIR + '/vbat_mv') || '0') : 0;
 				let state = present ? (read_text(SYS_DIR + '/state') || 'standby') : 'absent';
 				let hook = present ? (read_text(SYS_DIR + '/hook') === '1') : false;
@@ -197,19 +269,29 @@ return {
 				let loopback = present ? (read_text(SYS_DIR + '/loopback') === '1') : false;
 				let tx_gain_db = present ? int(read_text(SYS_DIR + '/tx_gain_db') || '0') : 0;
 				let rx_gain_db = present ? int(read_text(SYS_DIR + '/rx_gain_db') || '0') : 0;
-				let alsa_cards = read_text('/proc/asound/cards') || '';
-				let has_alsa = (index(lc(alsa_cards), 'fxs') >= 0 || index(lc(alsa_cards), 'bcm6856') >= 0);
 
 				let bins = get_bins();
-				let procs = scan_fxs_daemons();
+				let h248_p = probe_daemon(bins.h248, H248_PID_FILE, H248_STATUS_FILE, 'fxs-h248d');
+				let sip_p = probe_daemon(bins.sip, SIP_PID_FILE, SIP_STATUS_FILE, 'fxs-sipd');
+				if (h248_p.need_scan || sip_p.need_scan) {
+					let procs = scan_fxs_daemons();
+					if (h248_p.need_scan) {
+						h248_p.running = procs.h248;
+						if (!h248_p.running) h248_p.live = null;
+					}
+					if (sip_p.need_scan) {
+						sip_p.running = procs.sip;
+						if (!sip_p.running) sip_p.live = null;
+					}
+				}
 
-				let h248_running = bins.h248 && procs.h248;
-				let h248_cfg = bins.h248 ? read_h248_cfg() : null;
-				let h248_live = h248_running ? read_json_file(H248_STATUS_FILE) : null;
+				let h248_running = bins.h248 && h248_p.running;
+				let h248_cfg = (bins.h248 && !live_only) ? read_h248_cfg() : null;
+				let h248_live = h248_running ? h248_p.live : null;
 
-				let sip_running = bins.sip && procs.sip;
-				let sip_cfg = bins.sip ? read_sip_cfg() : null;
-				let sip_live = sip_running ? read_json_file(SIP_STATUS_FILE) : null;
+				let sip_running = bins.sip && sip_p.running;
+				let sip_cfg = (bins.sip && !live_only) ? read_sip_cfg() : null;
+				let sip_live = sip_running ? sip_p.live : null;
 
 				return {
 					present: present,
@@ -339,6 +421,7 @@ return {
 				let procs = scan_fxs_daemons();
 				if (act !== 'stop' && procs.sip)
 					return { ok: false, error: 'Stop SIP voice service (fxs-sipd) before starting H.248 voice' };
+				_h248_cfg_cache = { key: null, val: null };
 				return run_cmd(['/etc/init.d/bcm6856-fxs-h248', act]);
 			}
 		},
@@ -367,7 +450,9 @@ return {
 						u.delete(config, 'main', key);
 					}
 				}
-				return { ok: u.commit(config) };
+				let ok = u.commit(config);
+				_sip_cfg_cache = { key: null, val: null };
+				return { ok: ok };
 			}
 		},
 		sip_control: {
@@ -381,6 +466,7 @@ return {
 				let procs = scan_fxs_daemons();
 				if (act !== 'stop' && procs.h248)
 					return { ok: false, error: 'Stop H.248 voice service (fxs-h248d) before starting SIP voice' };
+				_sip_cfg_cache = { key: null, val: null };
 				return run_cmd(['/etc/init.d/bcm6856-fxs-sip', act]);
 			}
 		},

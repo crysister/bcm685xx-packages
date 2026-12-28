@@ -1108,6 +1108,7 @@ msgstr "导出失败"
 msgid "Export for Fine-Tune"
 msgstr "导出微调 (JSON/UCI)"
 
+msgctxt "bcm685xx-multiwan"
 msgid "Fail"
 msgstr "超时/失败"
 
@@ -1180,6 +1181,7 @@ msgstr "已清理该线路的 conntrack 与硬件流："
 msgid "Follow Main Table (Default)"
 msgstr "跟随主路由表（默认）"
 
+msgctxt "bcm685xx-multiwan"
 msgid "Format"
 msgstr "导出格式"
 
@@ -1861,6 +1863,7 @@ msgstr "总控、实时遥测与透明代理协同参数"
 msgid "Order"
 msgstr "顺序"
 
+msgctxt "bcm685xx-multiwan"
 msgid "Other"
 msgstr "其他业务"
 
@@ -1927,6 +1930,7 @@ msgstr "已关闭 · 成绩可导出"
 msgid "Peak burst"
 msgstr "峰值突发"
 
+msgctxt "bcm685xx-multiwan"
 msgid "Pending"
 msgstr "等待采样"
 
@@ -1960,6 +1964,7 @@ msgstr "一键套用消费级多宽带场景方案，或开启智能试跑让系
 msgid "Pick how quickly traffic switches when a line drops, toggle everyday protections, or back up and roll back your network safely."
 msgstr "一键选择宽带掉线时的切换速度、开关常用保护项，或随时备份与安全回滚网络配置。"
 
+msgctxt "bcm685xx-multiwan"
 msgid "Pin"
 msgstr "固化"
 
@@ -2290,6 +2295,7 @@ msgstr "规则名称"
 msgid "Rule counters reset."
 msgstr "分流规则计数器已清零。"
 
+msgctxt "bcm685xx-multiwan"
 msgid "Rules"
 msgstr "规则"
 
@@ -2515,6 +2521,7 @@ msgstr "分流 DNS 查询"
 msgid "Stability"
 msgstr "稳定性"
 
+msgctxt "bcm685xx-multiwan"
 msgid "Standby"
 msgstr "待命备线"
 

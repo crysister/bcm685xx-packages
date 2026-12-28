@@ -63,6 +63,8 @@ function tc_bin() {
 function read_rnr_status() {
 	let en_raw = readfile('/sys/kernel/bcm6856_rnr/enable');
 	let natc_raw = readfile('/sys/kernel/bcm6856_rnr/natc_status');
+	let ctrs_raw = readfile('/sys/kernel/debug/bcm6856_rnr/natc_ctrs');
+	let fp_raw = readfile('/sys/kernel/bcm6856_xrdp/fastpath_stats');
 	let pol_raw = readfile('/sys/kernel/bcm6856_xrdp/fp_policy');
 	if (en_raw == null && natc_raw == null)
 		return { available: false };
@@ -71,6 +73,8 @@ function read_rnr_status() {
 		enabled: trim(en_raw || '0') == '1',
 		active_flows: 0,
 		natc_hits: 0,
+		natc_misses: 0,
+		fp_packets: 0,
 		fakeip_bypass: false,
 		drop_quic: false,
 		ipv6_fastpath: false
@@ -82,14 +86,37 @@ function read_rnr_status() {
 		out.ipv6_fastpath = (pf & 4) != 0;
 	}
 	for (let line in split(natc_raw || '', '\n')) {
-		for (let tok in split(trim(line), /\s+/)) {
+		for (let tok in split(trim(line), ' ')) {
+			if (tok == '') continue;
 			let eq = index(tok, '=');
 			if (eq <= 0) continue;
 			let k = substr(tok, 0, eq), v = substr(tok, eq + 1);
 			if (k == 'active_flows' || k == 'flows') out.active_flows = +v;
 			else if (k == 'hits' || k == 'natc_hits') out.natc_hits = +v;
+			else if (k == 'misses' || k == 'natc_misses') out.natc_misses = +v;
 		}
 	}
+	let fp = {};
+	for (let line in split(fp_raw || '', '\n')) {
+		for (let tok in split(trim(line), ' ')) {
+			if (tok == '') continue;
+			let eq = index(tok, '=');
+			if (eq <= 0) continue;
+			fp[substr(tok, 0, eq)] = +substr(tok, eq + 1);
+		}
+	}
+	let ctrs = qos.parse_natc_ctrs(ctrs_raw);
+	let fp_hits = (fp.hits || 0) + (fp.v6_hits || 0);
+	let fp_miss = (fp.miss || 0) + (fp.v6_miss || 0);
+	if (ctrs.hits > 0)
+		out.natc_hits = ctrs.hits;
+	else if (fp_hits > 0 && out.natc_hits == 0)
+		out.natc_hits = fp_hits;
+	if (ctrs.misses > 0)
+		out.natc_misses = ctrs.misses;
+	else if (fp_miss > 0 && out.natc_misses == 0)
+		out.natc_misses = fp_miss;
+	out.fp_packets = fp_hits > 0 ? fp_hits : (fp.packets || fp.tx_pkts || fp.rx_pkts || 0);
 	return out;
 }
 

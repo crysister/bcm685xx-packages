@@ -4,6 +4,8 @@
 'require ui as luciUi';
 'require bcm685xx-multiwan.common as mw';
 
+var MW_SETTINGS_CACHE_KEY = 'bcm685xx_mwan_settings_v1';
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave: null,
@@ -33,47 +35,74 @@ return view.extend({
 
 	load: function() {
 		mw.ensureCss();
-		return mw.callStatus();
+		var cached = mw.readViewCache(MW_SETTINGS_CACHE_KEY, 300000);
+		if (cached && cached.ok)
+			return Promise.resolve({ status: cached, fromCache: true });
+		return mw.callStatus().then(function(st) {
+			if (st && st.ok)
+				mw.writeViewCache(MW_SETTINGS_CACHE_KEY, st);
+			return { status: st, fromCache: false };
+		});
 	},
 
-	render: function(st) {
+	render: function(loaded) {
 		var self = this;
+		var fromCache = !!(loaded && loaded.fromCache);
+		var st = (loaded && loaded.status !== undefined) ? loaded.status : (loaded || {});
 		var cfg = (st && st.config) || {};
 		var g = cfg.global || {};
-		var reload = function() { window.location.reload(); };
 		var curMode = mw.getUiMode(st);
 		var proTab = 'control';
 		var rootSlot = E('div', { 'class': 'bcmmw' });
-		var proVals = {
-			enabled: !!g.enabled,
-			uplink_dev: g.uplink_dev || 'eth0',
-			manage_firewall: g.manage_firewall !== false,
-			probe_interval: String(g.probe_interval || 5),
-			telemetry_interval: String(g.telemetry_interval || 2),
-			probe_timeout: String(g.probe_timeout || 2),
-			down_threshold: String(g.down_threshold || 3),
-			up_threshold: String(g.up_threshold || 2),
-			flush_hw_on_failover: g.flush_hw_on_failover !== false,
-			recover_failback: g.recover_failback !== false,
-			allow_lan_lockout: !!g.allow_lan_lockout,
-			proxy_compat: g.proxy_compat !== false,
-			proxy_outbound_mark: g.proxy_outbound_mark || '',
-			proxy_outbound_target: g.proxy_outbound_target || '',
-			learn_enabled: g.learn_enabled !== false,
-			learn_dpi_backfill: g.learn_dpi_backfill !== false,
-			learn_slash24_promote: g.learn_slash24_promote !== false,
-			learn_elephant_p2p: g.learn_elephant_p2p !== false,
-			learn_tcn_enabled: g.learn_tcn_enabled !== false,
-			learn_tcn_finetune: g.learn_tcn_finetune !== false,
-			learn_affinity_probe: !!g.learn_affinity_probe,
-			learn_ignore: (g.learn_ignore || []).join('\n'),
-			autopilot_enabled: !!g.autopilot_enabled,
-			autopilot_mode: g.autopilot_mode || 'auto',
-			autopilot_trial_hours: String(g.autopilot_trial_hours != null ? g.autopilot_trial_hours : 72),
-			autopilot_min_samples: String(g.autopilot_min_samples || 6),
-			autopilot_min_adv_ms: String(g.autopilot_min_adv_ms || 15),
-			autopilot_probe_budget: String(g.autopilot_probe_budget || 3),
-			autopilot_max_rules: String(g.autopilot_max_rules || 32)
+		var proVals = {};
+
+		function syncFromStatus(nextSt) {
+			st = nextSt || {};
+			cfg = (st && st.config) || {};
+			g = cfg.global || {};
+			proVals = {
+				enabled: !!g.enabled,
+				uplink_dev: g.uplink_dev || 'eth0',
+				manage_firewall: g.manage_firewall !== false,
+				probe_interval: String(g.probe_interval || 5),
+				telemetry_interval: String(g.telemetry_interval || 2),
+				probe_timeout: String(g.probe_timeout || 2),
+				down_threshold: String(g.down_threshold || 3),
+				up_threshold: String(g.up_threshold || 2),
+				flush_hw_on_failover: g.flush_hw_on_failover !== false,
+				recover_failback: g.recover_failback !== false,
+				allow_lan_lockout: !!g.allow_lan_lockout,
+				proxy_compat: g.proxy_compat !== false,
+				proxy_outbound_mark: g.proxy_outbound_mark || '',
+				proxy_outbound_target: g.proxy_outbound_target || '',
+				learn_enabled: g.learn_enabled !== false,
+				learn_dpi_backfill: g.learn_dpi_backfill !== false,
+				learn_slash24_promote: g.learn_slash24_promote !== false,
+				learn_elephant_p2p: g.learn_elephant_p2p !== false,
+				learn_tcn_enabled: g.learn_tcn_enabled !== false,
+				learn_tcn_finetune: g.learn_tcn_finetune !== false,
+				learn_affinity_probe: !!g.learn_affinity_probe,
+				learn_ignore: (g.learn_ignore || []).join('\n'),
+				autopilot_enabled: !!g.autopilot_enabled,
+				autopilot_mode: g.autopilot_mode || 'auto',
+				autopilot_trial_hours: String(g.autopilot_trial_hours != null ? g.autopilot_trial_hours : 72),
+				autopilot_min_samples: String(g.autopilot_min_samples || 6),
+				autopilot_min_adv_ms: String(g.autopilot_min_adv_ms || 15),
+				autopilot_probe_budget: String(g.autopilot_probe_budget || 3),
+				autopilot_max_rules: String(g.autopilot_max_rules || 32)
+			};
+		}
+		syncFromStatus(st);
+
+		var reload = function() {
+			mw.clearViewCaches();
+			return mw.callStatus().then(function(nextSt) {
+				if (!rootSlot.isConnected || !nextSt || !nextSt.ok)
+					return;
+				mw.writeViewCache(MW_SETTINGS_CACHE_KEY, nextSt);
+				syncFromStatus(nextSt);
+				renderAll(curMode);
+			}).catch(mw.showRpcError);
 		};
 
 		var sensitivityPresets = [
@@ -258,7 +287,7 @@ return view.extend({
 					drawerSlot
 				]);
 
-				var statusBadgeSlot = E('span', {}, mw.badge(g.enabled ? _('Orchestrator Enabled') : _('Standby'), g.enabled ? 'good' : ''));
+				var statusBadgeSlot = E('span', {}, mw.badge(g.enabled ? _('Orchestrator Enabled') : _('Standby', 'bcm685xx-multiwan'), g.enabled ? 'good' : ''));
 
 				function buildSwitchRow(title, desc, checked, key, liveReload) {
 					var sw = mw.buildToggleSwitch(checked, function(on, inp) {
@@ -270,7 +299,7 @@ return view.extend({
 								proVals[key] = on;
 							if (key === 'enabled') {
 								statusBadgeSlot.innerHTML = '';
-								statusBadgeSlot.appendChild(mw.badge(on ? _('Orchestrator Enabled') : _('Standby'), on ? 'good' : ''));
+								statusBadgeSlot.appendChild(mw.badge(on ? _('Orchestrator Enabled') : _('Standby', 'bcm685xx-multiwan'), on ? 'good' : ''));
 							}
 							luciUi.addNotification(null, E('p', liveReload
 								? _('Auto-Pilot updated.')
@@ -778,6 +807,20 @@ return view.extend({
 		}
 
 		renderAll(curMode);
+		if (fromCache) {
+			mw.callStatus().then(function(nextSt) {
+				if (!rootSlot.isConnected || !nextSt || !nextSt.ok)
+					return;
+				mw.writeViewCache(MW_SETTINGS_CACHE_KEY, nextSt);
+				if (document.body && document.body.classList.contains('modal-overlay-active'))
+					return;
+				var ae = document.activeElement;
+				if (ae && rootSlot.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA'))
+					return;
+				syncFromStatus(nextSt);
+				renderAll(curMode);
+			}, function() {});
+		}
 		return rootSlot;
 	}
 });

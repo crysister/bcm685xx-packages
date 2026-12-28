@@ -147,6 +147,7 @@
 .equ WAN_FP_TX_CNT_OFF,     0x1ab0	/* 40B (+8B pad): per-T-CONT fastpath TX seq */
 .equ FP_SCRATCH_TCONT,      0x1ae0	/* 4B: resolved egress tcont_q (0..39) for port 6 */
 .equ FP_SCRATCH_WFLOW,      0x1ae4	/* 4B: resolved egress wan_flow (0..255) for port 6 */
+.equ FP_SCRATCH_L3LEN,      0x1ae8	/* 4B: validated IPv4 tot_len or IPv6 (40+payload_len) */
 
 /* Protocol constants */
 .equ ETH_P_IP,              0x0800
@@ -160,6 +161,8 @@
 .equ IPPROTO_TCP,           6
 .equ IPPROTO_UDP,           17
 .equ MAX_FP_PKT_LEN,        1536
+.equ MTU_STD_L3,            1500
+.equ MTU_PPPOE_L3,          1492
 .equ MIN_FP_PKT_LEN,        54
 .equ MIN_FP_V6_UDP_LEN,     62
 .equ MIN_FP_V6_TCP_LEN,     74
@@ -277,10 +280,9 @@ rx_entry:
 	bset.0	r15, 21, rx_wan_bypass
 	bset.0	r20, 1,  rx_wan_bypass
 
-	/* Check runtime fastpath enable flag (0 = clean host-bridge bypass) */
-	cbnz.0	r8, rx_fp_start
-	st.w	r0,  [FP_TCAM_VERDICT_W2]
-	st.w	r0,  [FP_TCAM_DSCP_DIRTY]
+	/* Check runtime fastpath enable flag (0 = bypass NATC/TCAM, preserve Core 3 RX) */
+	cbz.0	r8, rx_fp_disabled
+	jmp.0	rx_fp_start
 
 /* Slowpath: push untouched packet descriptor to ARM64 RX ring 0x82c00800 */
 rx_slowpath:
@@ -383,6 +385,7 @@ rx_wan_bypass:
 	/* Ensure src_port = 6 (pon0) in r20[7:3] for PLOAM/OMCI even if RX_FLOW was 0 */
 	movi	r12, 6
 	ins	r20, r12, 5, 0, 3		/* r20[7:3] = 6, preserve r20[1] (exception) */
+rx_fp_disabled:
 	st.w	r0,  [FP_TCAM_VERDICT_W2]
 	st.w	r0,  [FP_TCAM_DSCP_DIRTY]
 	ld.w	r10, [FP_DISPATCH_MASK_OFF]
@@ -456,6 +459,7 @@ fp_skip_c4_tap:
 	blo.0	fp_short_slow
 
 	/* Walk ingress L2 headers: optional 802.1Q VLAN (4B) + optional PPPoE (8B) */
+	st.w	r0,  [FP_SCRATCH_INTCI]		/* 0 when untagged (for NATC key & egress) */
 	movi	r21, FP_ETH_IN + 12		/* r21 = EtherType cursor (0x101e) */
 	movi	r26, 0				/* r26 = in_ext (0, 4, 8, 12) */
 	movi	r27, 0				/* r27 = in_flags (bit0=vlan, bit1=pppoe) */
@@ -548,13 +552,28 @@ fp_tcam_done:
  * ========================================================================= */
 fp_ipv4_parse:
 	st.w	r27, [FP_SCRATCH_INFLG]		/* bit2 = 0 (IPv4) */
+	ld.w	r14, [FP_SCRATCH_INEXT]		/* in_ext (0, 4, 8, 12) */
+	addi	r10, r31, 2			/* ip_tot_len ptr */
 	addi	r21, r31, 6			/* flags_frag ptr */
 	addi	r26, r31, 8			/* [ttl, proto] ptr */
 	ld.b	r8,  [r31]			/* ver_ihl */
+	ld.h	r10, [r10]			/* ip_tot_len */
 	ld.h	r12, [r21]			/* IPv4 flags_frag */
 	ld.h	r23, [r26]			/* r23 = (ttl << 8) | proto */
 	cmpi	r8, IP_V4_IHL5
 	bne.0	fp_nonip_slow
+
+	/* Validate 20 <= ip_tot_len <= min(pkt_len - 14 - in_ext, 65533) */
+	cmpi	r10, 20
+	blo.0	fp_nonip_slow
+	subi	r8,  r22, 14
+	sub	r8,  r8,  r14			/* max_l3 = pkt_len - 14 - in_ext */
+	cmp	r8,  r10
+	blo.0	fp_nonip_slow
+	movi	r8,  65533
+	cmp	r8,  r10
+	blo.0	fp_nonip_slow
+	st.w	r10, [FP_SCRATCH_L3LEN]
 
 	/* Reject IPv4 fragments */
 	movi	r13, 0x3fff
@@ -571,10 +590,14 @@ fp_ipv4_parse:
 	beq.0	fp_v4_check_tcp
 	cmpi	r28, IPPROTO_UDP
 	bne.0	fp_nonip_slow
+	cmpi	r10, 28				/* IPv4(20) + UDP(8) */
+	blo.0	fp_nonip_slow
 	jmp.0	fp_v4_proxy_guard
 
 fp_v4_check_tcp:
-	/* Send TCP FIN (0x01), SYN (0x02), RST (0x04) to ARM64 conntrack */
+	/* Require full IPv4(20)+TCP(20) in ip_tot_len; send FIN/SYN/RST to conntrack */
+	cmpi	r10, 40
+	blo.0	fp_nonip_slow
 	addi	r21, r31, 33			/* IP(20) + TCP flags(+13) */
 	nop					/* AGU delay 1 */
 	nop					/* AGU delay 2 */
@@ -631,12 +654,16 @@ fp_v4_fakeip_chk_bypass:
 	jmp.0	fp_fakeip_slow
 
 fp_v4_build_key:
-	/* Stage 20-byte NATC Table 0 request at FP_NATC_IN (0x02c0) */
+	/* Stage 20-byte NATC Table 0 request at FP_NATC_IN (0x02c0):
+	 *   key[0]=0x80, key[1]=proto, key[2..3]=((src_port & 0xf)<<12)|(in_vlan_id & 0xfff) */
+	ld.w	r14, [FP_SCRATCH_INTCI]
 	addi	r21, r31, 14			/* saddr_lo ptr */
 	addi	r29, r31, 18			/* daddr_lo ptr */
 	st.w	r22, [FP_NATC_IN + 0]
 	movi.hi.z r27, 0x8000
 	ins	r27, r28, 8, 0, 16
+	ins	r27, r20, 4, 3, 12		/* [15:12] = src_port & 0xf */
+	ins	r27, r14, 12, 0, 0		/* [11:0]  = in_vlan_id & 0xfff (0 if untagged) */
 	st.w	r27, [FP_NATC_IN + 4]
 
 	st.h	r8,  [FP_NATC_IN + 8]		/* saddr_hi */
@@ -669,6 +696,16 @@ fp_v4_valid_ok:
 	ext	r30, r12, 8, 8, 0		/* r30 = nat_flags */
 	cmpi	r29, 7
 	bhs.0	fp_miss_slow
+
+	/* Egress L3 MTU check: bounce oversized packets to slowpath for frag/PMTU */
+	ld.w	r14, [FP_SCRATCH_L3LEN]
+	movi	r8,  MTU_STD_L3
+	bclr.0	r21, 3, fp_v4_mtu_chk		/* res_flags.bit3 = PPPOE_PUSH */
+	movi	r8,  MTU_PPPOE_L3
+fp_v4_mtu_chk:
+	cmp	r8,  r14
+	blo.0	fp_nonip_slow
+
 	cmpi	r29, 6
 	bne.0	fp_v4_chk_c1
 	call	fp_resolve_pon_egress
@@ -911,16 +948,30 @@ fp_ipv6_parse:
 	addi	r13, r26, MIN_FP_V6_UDP_LEN
 	cmp	r22, r13
 	blo.0	fp_nonip_slow
-	bclr.0	r14, 2, fp_nonip_slow		/* IPV6_FP policy bit2 */
+	bset.0	r14, 2, fp_v6_en_ok		/* IPV6_FP policy bit2 */
+	jmp.0	fp_nonip_slow
+fp_v6_en_ok:
 
-	/* Verify IPv6 version == 6, hop_limit >= 2, nexthdr in {TCP(6), UDP(17)} */
-	addi	r21, r31, 6			/* [nexthdr, hop_limit] ptr */
+	/* Verify IPv6 version == 6, payload_len bounds, hop_limit >= 2, nexthdr in {TCP, UDP} */
+	addi	r21, r31, 4			/* payload_len ptr */
+	addi	r29, r31, 6			/* [nexthdr, hop_limit] ptr */
 	ld.b	r8,  [r31]
-	nop
-	ld.h	r23, [r21]			/* r23 = (nexthdr << 8) | hop_limit */
+	ld.h	r10, [r21]			/* payload_len */
+	ld.h	r23, [r29]			/* r23 = (nexthdr << 8) | hop_limit */
 	ext	r8,  r8, 4, 4, 0
 	cmpi	r8,  6
 	bne.0	fp_nonip_slow
+
+	/* Validate payload_len <= 65493 and 40 + payload_len <= pkt_len - 14 - in_ext */
+	movi	r8,  65493
+	cmp	r8,  r10
+	blo.0	fp_nonip_slow
+	addi	r12, r10, 40			/* l3_len = 40 + payload_len */
+	subi	r8,  r22, 14
+	sub	r8,  r8,  r26			/* max_l3 = pkt_len - 14 - in_ext */
+	cmp	r8,  r12
+	blo.0	fp_nonip_slow
+	st.w	r12, [FP_SCRATCH_L3LEN]
 
 	ext	r28, r23, 8, 8, 0		/* r28 = nexthdr */
 	ext	r8,  r23, 8, 0, 0		/* hop_limit */
@@ -931,9 +982,13 @@ fp_ipv6_parse:
 	beq.0	fp_v6_check_tcp
 	cmpi	r28, IPPROTO_UDP
 	bne.0	fp_nonip_slow
+	cmpi	r10, 8				/* UDP(8) */
+	blo.0	fp_nonip_slow
 	jmp.0	fp_v6_dns_guard
 
 fp_v6_check_tcp:
+	cmpi	r10, 20				/* TCP(20) */
+	blo.0	fp_nonip_slow
 	addi	r13, r26, MIN_FP_V6_TCP_LEN
 	addi	r21, r31, 53			/* IPv6(40) + TCP flags(+13) */
 	cmp	r22, r13
@@ -946,16 +1001,45 @@ fp_v6_check_tcp:
 fp_v6_dns_guard:
 	addi	r21, r31, 40			/* sport ptr */
 	addi	r29, r31, 42			/* dport ptr */
+	addi	r26, r31, 8			/* saddr6[0..3] ptr */
+	addi	r27, r31, 24			/* daddr6[0..3] ptr */
 	ld.w	r8,  [FP_TCAM_DIRECT_FLAG]
 	st.w	r0,  [FP_TCAM_DIRECT_FLAG]
 	ld.h	r10, [r21]			/* sport */
 	ld.h	r12, [r29]			/* dport */
+	ld.w	r26, [r26]			/* saddr6[0..3] */
+	ld.w	r27, [r27]			/* daddr6[0..3] */
 	cbnz.0	r8,  fp_v6_build_key
+
+	/* Check IPv6 Fake-IP fc00::/18: (w0 >> 14) == 0x3f000 */
+	movi.hi.z r21, 0x0003
+	movi.lo   r21, 0xf000
+	ext	r8,  r27, 18, 14, 0		/* daddr6 top 18 bits */
+	cmp	r8,  r21
+	beq.0	fp_v6_hit_fakeip
+	ext	r8,  r26, 18, 14, 0		/* saddr6 top 18 bits */
+	cmp	r8,  r21
+	beq.0	fp_v6_hit_fakeip
+
 	bclr.0	r14, 0, fp_v6_build_key
 	cmpi	r10, PORT_DNS
 	beq.0	fp_fakeip_slow
 	cmpi	r12, PORT_DNS
 	beq.0	fp_fakeip_slow
+	jmp.0	fp_v6_build_key
+
+fp_v6_hit_fakeip:
+	/* Optional wire-speed IPv6 Fake-IP QUIC (UDP/443) drop when policy bit1 == 1 */
+	bclr.0	r14, 1, fp_v6_fakeip_chk_bypass
+	cmpi	r28, IPPROTO_UDP
+	bne.0	fp_v6_fakeip_chk_bypass
+	movi	r21, PORT_HTTPS_QUIC
+	cmp	r12, r21
+	beq.0	fp_quic_hw_drop
+
+fp_v6_fakeip_chk_bypass:
+	bclr.0	r14, 0, fp_v6_build_key
+	jmp.0	fp_fakeip_slow
 
 fp_v6_build_key:
 	/* Header [FP_NATC_IN + 0] = (tbl_idx=1 << 27) | pkt_len */
@@ -965,8 +1049,9 @@ fp_v6_build_key:
 	or	r8, r8, r22
 	st.w	r8, [FP_NATC_IN + 0]
 
-	/* Key W0 (+4): 0x80000000 | (nexthdr << 16) | sport */
+	/* Key W0 (+4): 0x80000000 | ((src_port & 0xf) << 24) | (nexthdr << 16) | sport */
 	movi.hi.z r8, 0x8000
+	ins	r8, r20, 4, 3, 24		/* key[0][3:0] = src_port & 0xf */
 	ins	r8, r28, 8, 0, 16
 	ins	r8, r10, 16, 0, 0
 	st.w	r8, [FP_NATC_IN + 4]
@@ -999,12 +1084,16 @@ fp_v6_build_key:
 	st.w	r13, [FP_NATC_IN + 28]		/* key[24..27] */
 	st.w	r14, [FP_NATC_IN + 32]		/* key[28..31] */
 
-	/* Key W1 (+8): (dport << 16) | x_chk; tmp = s1 ^ ror32(d1, 7) */
+	/* Key W1 (+8): (dport << 16) | (x_chk ^ ingress_tag); tmp = s1 ^ ror32(d1, 7) */
+	ld.w	r14, [FP_SCRATCH_INTCI]
 	rori	r8,  r30, 7
 	xor	r8,  r27, r8
 	ext	r13, r8,  16, 16, 0
 	ext	r8,  r8,  16, 0,  0
 	xor	r8,  r8,  r13			/* x_chk (16b) */
+	ext	r14, r14, 12, 0,  0		/* in_vlan_id & 0xfff (0 if untagged) */
+	ins	r14, r20, 4,  3,  12		/* ingress_tag = ((src_port & 0xf)<<12)|vid */
+	xor	r8,  r8,  r14			/* fold ingress_tag into x_chk */
 	ins	r8,  r12, 16, 0, 16		/* (dport << 16) | x_chk */
 	st.w	r8,  [FP_NATC_IN + 8]		/* key[4..7] */
 
@@ -1023,6 +1112,16 @@ fp_v6_build_key:
 	bclr.0	r21, 0, fp_v6_miss_slow
 	cmpi	r29, 7
 	bhs.0	fp_v6_miss_slow
+
+	/* Egress L3 MTU check: bounce oversized IPv6 packets to slowpath for ICMPv6 PTB */
+	ld.w	r14, [FP_SCRATCH_L3LEN]
+	movi	r8,  MTU_STD_L3
+	bclr.0	r21, 3, fp_v6_mtu_chk		/* res_flags.bit3 = PPPOE_PUSH */
+	movi	r8,  MTU_PPPOE_L3
+fp_v6_mtu_chk:
+	cmp	r8,  r14
+	blo.0	fp_nonip_slow
+
 	cmpi	r29, 6
 	bne.0	fp_v6_chk_c1
 	call	fp_resolve_pon_egress
@@ -1303,10 +1402,12 @@ fp_l2_dma_wb:
 	/* 8. Single 8B-aligned PSRAM Writeback (sop=0, len=88 IPv4 / 56 IPv6) */
 	movi	r8,  FP_BLK0_BUF
 	bset.0	r14, 2, fp_l2_wb_v6
+	.nop	2				/* silicon hazard: separate .0 branch from sync dma_wr */
 	dma_wr.imm r8, r25, mode=2, len=88, flags=0x17
 	nop
 	nop
 	jmp.0	fp_l2_set_sop
+	.nop	2
 fp_l2_wb_v6:
 	dma_wr.imm r8, r25, mode=2, len=56, flags=0x17
 	nop

@@ -4,7 +4,10 @@
 'require dom';
 'require rpc';
 'require ui as luciUi';
+'require bcm685xx-ui.ui as ui';
 'require bcm685xx-qos.common as q';
+
+var HOSTS_CACHE_KEY = 'bcm_qos_hosts_v1';
 
 function hDecl(method, params) {
 	var spec = { object: 'luci.bcm685xx-qos', method: method, expect: { '': {} }, reject: true };
@@ -112,14 +115,21 @@ return view.extend({
 	handleReset: null,
 
 	load: function() {
+		var cached = ui.cacheGet(HOSTS_CACHE_KEY, 300000);
 		return Promise.all([
-			callHostStatus().catch(function() { return null; }),
+			cached ? Promise.resolve({ data: cached, fromCache: true })
+				: callHostStatus().then(function(d) {
+					if (d && d.ok) ui.cacheSetThrottled(HOSTS_CACHE_KEY, d, 15000);
+					return { data: d, fromCache: false };
+				}).catch(function() { return { data: null, fromCache: false }; }),
 			q.callHostHints().catch(function() { return {}; })
 		]);
 	},
 
 	render: function(loaded) {
-		var initData = (loaded && loaded[0]) || {};
+		var loadInfo = (loaded && loaded[0]) || {};
+		var initData = loadInfo.data || {};
+		var fromCache = !!loadInfo.fromCache;
 		var hints = q.normalizeHints(loaded ? loaded[1] : {});
 		var hintMacs = Object.keys(hints).sort();
 
@@ -130,8 +140,47 @@ return view.extend({
 			togglingGlobal: false
 		};
 		var canWrite = L.hasViewPermission();
-		var liveMount = E('div');
+		var bannerMount = E('div');
+		var kpiMount = E('div', { class: 'bcm-qos-grid' });
+		var tableMount = E('div');
 		var triggerRefresh = null;
+
+		var guideEl = q.guideCard(_('How to Use (Per-Device Rate Limiting, Silent Blacklist & Schedules)'), [
+			_('1. Rate Limit / Monitor: Click "+ Add Device Rate Limit" to cap a LAN MAC\'s upload/download speed via Core 0 TCAM proxy_bypass (prevents NATC bypass) + nftables per-MAC metering; set 0/0 for unlimited traffic monitoring only.'),
+			_('2. Silent Packet Blackhole: Click "+ Block Device (Silent Drop)" to enforce Core 0 TCAM hw_drop (0% CPU wire-speed) + nftables prerouting/bridge dropping 100% of bidirectional data packets while keeping Wi-Fi/LAN ARP/DHCP/ND intact with zero TCP RST or ICMP Reject.'),
+			_('3. Scheduled Windows: Both rate limits and silent-block rules support weekly schedules (including overnight ranges like 22:00–07:00). Outside the scheduled window, access/speed is restored automatically.')
+		]);
+
+		var presetCardEl = null;
+		if (canWrite) {
+			var presetBtns = HOST_QUICK_PRESETS.map(function(p) {
+				return E('button', {
+					type: 'button',
+					class: 'btn cbi-button bcm-qos-btn-sm',
+					click: function() { openHostModal(p, false); }
+				}, [q.icon(p.icon, 13), _(p.btnLabel)]);
+			});
+			var headerActs = E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
+				E('button', {
+					type: 'button',
+					class: 'btn cbi-button cbi-button-remove bcm-qos-btn-sm',
+					click: function() { openHostModal({ action: 'block' }, false); }
+				}, [q.icon('ban', 13), _('+ Block Device (Silent Drop)')]),
+				E('button', {
+					type: 'button',
+					class: 'btn cbi-button cbi-button-apply bcm-qos-btn-sm',
+					click: function() { openHostModal({ action: 'limit', ingress_kbps: 20000, egress_kbps: 50000 }, false); }
+				}, [_('+ Add Device Rate Limit')])
+			]);
+			presetCardEl = q.card(_('Quick Per-Device Rate-Limit & Silent-Blackhole Presets'), headerActs, [
+				E('div', { class: 'bcm-qos-applim-presets' }, presetBtns),
+				E('p', { class: 'bcm-qos-note', style: 'margin:8px 0 0' }, [
+					_('Pick a preset or click "+ Block Device (Silent Drop)" to silently drop all packets for a LAN MAC (with optional weekly/overnight schedule) without kicking it off Wi-Fi or sending TCP RST/ICMP Reject.')
+				])
+			]);
+		}
+
+		var liveMount = E('div', {}, [bannerMount, guideEl, kpiMount, presetCardEl, tableMount]);
 
 		function openHostModal(initial, isEdit) {
 			if (!canWrite) return;
@@ -483,35 +532,6 @@ return view.extend({
 				])
 			]);
 
-			/* Quick Presets + Add / Block Card */
-			var presetBtns = HOST_QUICK_PRESETS.map(function(p) {
-				return E('button', {
-					type: 'button',
-					class: 'btn cbi-button bcm-qos-btn-sm',
-					click: function() { openHostModal(p, false); }
-				}, [q.icon(p.icon, 13), _(p.btnLabel)]);
-			});
-
-			var headerActs = canWrite ? E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
-				E('button', {
-					type: 'button',
-					class: 'btn cbi-button cbi-button-remove bcm-qos-btn-sm',
-					click: function() { openHostModal({ action: 'block' }, false); }
-				}, [q.icon('ban', 13), _('+ Block Device (Silent Drop)')]),
-				E('button', {
-					type: 'button',
-					class: 'btn cbi-button cbi-button-apply bcm-qos-btn-sm',
-					click: function() { openHostModal({ action: 'limit', ingress_kbps: 20000, egress_kbps: 50000 }, false); }
-				}, [_('+ Add Device Rate Limit')])
-			]) : null;
-
-			var presetCard = canWrite ? q.card(_('Quick Per-Device Rate-Limit & Silent-Blackhole Presets'), headerActs, [
-				E('div', { class: 'bcm-qos-applim-presets' }, presetBtns),
-				E('p', { class: 'bcm-qos-note', style: 'margin:8px 0 0' }, [
-					_('Pick a preset or click "+ Block Device (Silent Drop)" to silently drop all packets for a LAN MAC (with optional weekly/overnight schedule) without kicking it off Wi-Fi or sending TCP RST/ICMP Reject.')
-				])
-			]) : null;
-
 			/* Rules Table */
 			var rows = rules.map(function(r) {
 				var mac = String(r.mac || '').toLowerCase();
@@ -740,17 +760,9 @@ return view.extend({
 					])
 				]);
 
-			dom.content(liveMount, [
-				qosPausedBanner,
-				q.guideCard(_('How to Use (Per-Device Rate Limiting, Silent Blacklist & Schedules)'), [
-					_('1. Rate Limit / Monitor: Click "+ Add Device Rate Limit" to cap a LAN MAC\'s upload/download speed via Core 0 TCAM proxy_bypass (prevents NATC bypass) + nftables per-MAC metering; set 0/0 for unlimited traffic monitoring only.'),
-					_('2. Silent Packet Blackhole: Click "+ Block Device (Silent Drop)" to enforce Core 0 TCAM hw_drop (0% CPU wire-speed) + nftables prerouting/bridge dropping 100% of bidirectional data packets while keeping Wi-Fi/LAN ARP/DHCP/ND intact with zero TCP RST or ICMP Reject.'),
-					_('3. Scheduled Windows: Both rate limits and silent-block rules support weekly schedules (including overnight ranges like 22:00–07:00). Outside the scheduled window, access/speed is restored automatically.')
-				]),
-				E('div', { class: 'bcm-qos-grid' }, [k1, k2, k3]),
-				presetCard,
-				tableCard
-			]);
+			dom.content(bannerMount, [qosPausedBanner]);
+			dom.content(kpiMount, [k1, k2, k3]);
+			dom.content(tableMount, [tableCard]);
 		}
 
 		renderLive();
@@ -767,6 +779,7 @@ return view.extend({
 			liveMount,
 			function(next) {
 				if (next && next.ok) {
+					ui.cacheSetThrottled(HOSTS_CACHE_KEY, next, 15000);
 					applimitLink.style.display = next.dpi_available ? '' : 'none';
 					state.rates = computeRates(next, state.data);
 					state.prevData = state.data;
@@ -777,7 +790,7 @@ return view.extend({
 			null,
 			{
 				interval: 4,
-				skipInitialFetch: true,
+				skipInitialFetch: !fromCache,
 				fetcher: function() { return callHostStatus(); },
 				extraControls: [
 					function(refresh) {

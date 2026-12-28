@@ -9,7 +9,7 @@ let res;
 
 switch (cmd) {
 case 'status':
-	res = rnr.status();
+	res = rnr.status(ARGV[1] || null);
 	break;
 case 'apply':
 	res = rnr.apply();
@@ -64,7 +64,7 @@ case 'tcam_flush':
 	break;
 case 'tcam_del':
 	if (ARGV[1] == null || !match(trim('' + ARGV[1]), /^[0-9]+$/))
-		res = { ok: false, error: 'Usage: bcm6856-rnr-ctl tcam_del <slot 0..63>' };
+		res = { ok: false, error: 'Usage: bcm6856-rnr-ctl tcam_del <slot 0..23>' };
 	else
 		res = rnr.tcam_del_rule(ARGV[1]);
 	break;
@@ -98,7 +98,7 @@ case 'qos':
 case 'set_qos':
 	if (ARGV[1] == null || !match(trim('' + ARGV[1]), /^[0-9]+$/) ||
 	    ARGV[2] == null || !match(trim('' + ARGV[2]), /^[0-9]+$/))
-		res = { ok: false, error: 'Usage: bcm6856-rnr-ctl set_qos <port 0..5> <cir_kbps> [pir_kbps] [burst_kb]' };
+		res = { ok: false, error: 'Usage: bcm6856-rnr-ctl set_qos <port 0..6> <cir_kbps> [pir_kbps] [burst_kb]' };
 	else
 		res = rnr.set_qos_policer(ARGV[1], ARGV[2], ARGV[3] ?? '0', ARGV[4] ?? '0');
 	break;

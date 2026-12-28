@@ -9,19 +9,16 @@
 
 'use strict';
 
-import { access, mkdir, open, popen, readfile, readlink, rename, unlink } from 'fs';
+import { access, mkdir, open, readfile, readlink, rename, unlink } from 'fs';
 import { connect as ubus_connect } from 'ubus';
 import { cursor } from 'uci';
 import * as iptv from 'bcm685xx.iptv';
 
 const RNR_CLI_PATHS = ['/usr/sbin/bcm6856-rnr-ctl', '/usr/bin/bcm6856-rnr-ctl'];
-const PON_CLI_PATHS = ['/usr/sbin/bcm6856-pon-ctl', '/usr/bin/bcm6856-pon-ctl'];
 const MY_PID = readlink('/proc/self') || ('' + time());
 
 let _rnr_mod_loaded = false;
 let _rnr_mod = null;
-let _pon_mod_loaded = false;
-let _pon_mod = null;
 
 function try_import(modname) {
 	try {
@@ -40,47 +37,11 @@ function get_rnr_mod() {
 	return _rnr_mod;
 }
 
-function get_pon_mod() {
-	if (!_pon_mod_loaded) {
-		_pon_mod_loaded = true;
-		_pon_mod = try_import('bcm6856.pon');
-	}
-	return _pon_mod;
-}
-
 function find_cli(paths) {
 	for (let p in paths)
 		if (access(p, 'x'))
 			return p;
 	return null;
-}
-
-function run_json_cli(bin, args) {
-	if (!bin)
-		return null;
-	let argv = [bin];
-	for (let a in (args || []))
-		push(argv, '' + a);
-	let fd = null, out = '';
-	try {
-		fd = popen(argv, 'r');
-		if (!fd)
-			return null;
-		out = fd.read('all') ?? '';
-	} catch (e) {
-		out = '';
-	}
-	if (fd) {
-		try { fd.close(); } catch (e) {}
-	}
-	if (trim(out) == '')
-		return null;
-	try {
-		let data = json(out);
-		return (type(data) == 'object' && data != null) ? data : null;
-	} catch (e) {
-		return null;
-	}
 }
 
 function write_sysfs_checked(path, payload) {
@@ -411,52 +372,42 @@ function read_msd_state() {
 
 function read_runner_telemetry() {
 	let rnr_cli = find_cli(RNR_CLI_PATHS);
-	let rnr = get_rnr_mod();
+	let driver_loaded = !!access(iptv.SYS_RNR, 'r');
 
-	let m2u_hw = null;
-	let cores_list = [];
+	let m2u_hw = driver_loaded
+		? iptv.parse_m2u_status_raw(readfile(iptv.SYS_RNR + '/m2u_status'))
+		: { ok: true, active: false };
+
+	let cores_raw = null;
+	if (driver_loaded) {
+		cores_raw = readfile(iptv.DBG_RNR + '/cores_detail')
+			|| readfile(iptv.SYS_RNR + '/cores_detail')
+			|| readfile(iptv.SYS_RNR + '/cores_status');
+	}
+	let cores_list = iptv.parse_cores_detail_raw(cores_raw);
+
 	let natc = null;
-	let fastpath = null;
-	let fdb = null;
-	let driver_loaded = access(iptv.SYS_RNR, 'r');
-
-	if (rnr != null) {
-		try {
-			let fp = rnr.fastpath_status();
-			let cs = rnr.core_status(fp, null);
-			let st = rnr.stats();
-			m2u_hw = rnr.m2u_status();
-			fdb = rnr.fdb_status();
-			fastpath = fp;
-			cores_list = (cs && type(cs.cores) == 'array') ? cs.cores : [];
-			natc = st ? {
-				enabled: access(iptv.SYS_RNR + '/enable', 'r') ? (trim(readfile(iptv.SYS_RNR + '/enable') ?? '') == '1') : false,
-				active_flows: (st.natc && st.natc.active_flows) ?? 0,
-				active_v4: (st.natc && st.natc.active_v4) ?? 0,
-				active_v6: (st.natc && st.natc.active_v6) ?? 0,
-				ft_bindings: (st.ft && st.ft.bindings) ?? 0,
-				ft_interfaces: (st.ft && st.ft.interfaces) || [],
-				tbl0_hits: (st.natc_ctrs_tbl0 && st.natc_ctrs_tbl0.cache_hit) ?? 0,
-				tbl0_miss: (st.natc_ctrs_tbl0 && st.natc_ctrs_tbl0.cache_miss) ?? 0,
-				tbl1_hits: (st.natc_ctrs_tbl1 && st.natc_ctrs_tbl1.cache_hit) ?? 0
-			} : null;
-		} catch (e) {}
-	}
-
-	if (m2u_hw == null) {
-		let cli_m2u = run_json_cli(rnr_cli, ['m2u']);
-		m2u_hw = cli_m2u || iptv.parse_m2u_status_raw(readfile(iptv.SYS_RNR + '/m2u_status'));
-	}
-	if (length(cores_list) == 0) {
-		let cli_cores = run_json_cli(rnr_cli, ['cores']);
-		if (cli_cores && type(cli_cores.cores) == 'array')
-			cores_list = cli_cores.cores;
-		else
-			cores_list = iptv.parse_cores_detail_raw(readfile(iptv.SYS_RNR + '/cores_detail'));
-	}
-	if (natc == null) {
+	if (driver_loaded) {
 		natc = iptv.parse_natc_status_raw(readfile(iptv.SYS_RNR + '/natc_status'));
+		let en_raw = readfile(iptv.SYS_RNR + '/enable');
+		if (en_raw != null)
+			natc.enabled = (trim(en_raw) == '1');
+		let ctrs = iptv.parse_natc_ctrs_raw(readfile(iptv.DBG_RNR + '/natc_ctrs'));
+		natc.tbl0_hits = ctrs.tbl0_hits;
+		natc.tbl0_miss = ctrs.tbl0_miss;
+		natc.tbl1_hits = ctrs.tbl1_hits;
+	} else {
+		natc = { mapped: false, enabled: false, active_flows: 0 };
 	}
+
+	let xrdp_avail = !!access(iptv.SYS_XRDP, 'r');
+	let fastpath = xrdp_avail
+		? iptv.parse_fastpath_stats_raw(readfile(iptv.SYS_XRDP + '/fastpath_stats'), true)
+		: { available: false, hits: 0, v6_hits: 0, vlan: 0, pppoe: 0 };
+
+	let fdb = driver_loaded
+		? iptv.parse_fdb_header_raw(readfile(iptv.SYS_RNR + '/fdb_table'))
+		: { ok: true, active: false };
 
 	let core6 = null;
 	let core4 = null;
@@ -466,8 +417,8 @@ function read_runner_telemetry() {
 	}
 
 	return {
-		available: !!(driver_loaded || rnr != null || rnr_cli != null),
-		driver_loaded: !!driver_loaded,
+		available: !!(driver_loaded || rnr_cli != null),
+		driver_loaded: driver_loaded,
 		cli: rnr_cli,
 		core_ctrl_available: !!access(iptv.SYS_RNR + '/core_ctrl', 'w'),
 		m2u_ctrl_available: !!access(iptv.SYS_RNR + '/m2u_status', 'w'),
@@ -483,34 +434,12 @@ function read_runner_telemetry() {
 }
 
 function read_pon_hints() {
-	let pon = get_pon_mod();
-	let st = null;
-	if (pon != null) {
-		try { st = pon.status(); } catch (e) { st = null; }
-	}
-	if (st == null) {
-		let cli = find_cli(PON_CLI_PATHS);
-		st = run_json_cli(cli, ['status', '--json']);
-	}
-	if (st == null) {
-		return {
-			available: !!access(iptv.SYS_PON, 'r'),
-			link_up: false,
-			onu_state: 'unknown',
-			active_mode: 'none',
-			mcast_vlans: []
-		};
-	}
-	let omci = (type(st.omci) == 'object' && st.omci != null) ? st.omci : {};
-	let mcast_vlans = type(omci.mcast_vlans) == 'array' ? omci.mcast_vlans : [];
-	return {
-		available: !!st.driver_loaded,
-		link_up: !!st.link_up,
-		onu_state: st.onu_state || 'O1',
-		active_mode: st.active_mode || 'none',
-		rx_power_dbm: (st.optical && st.optical.rx_power_dbm != null) ? st.optical.rx_power_dbm : null,
-		mcast_vlans: mcast_vlans
-	};
+	let drv_loaded = !!access(iptv.SYS_PON, 'r');
+	let status_raw = drv_loaded ? readfile(iptv.SYS_PON + '/status') : null;
+	let optical_raw = drv_loaded ? readfile(iptv.SYS_PON + '/optical') : null;
+	let active_mode_raw = drv_loaded ? readfile(iptv.SYS_PON + '/active_mode') : null;
+	let omci_raw = readfile(iptv.OMCI_STATUS_PATH);
+	return iptv.parse_pon_hints_raw(status_raw, optical_raw, active_mode_raw, omci_raw, drv_loaded);
 }
 
 function reload_service(enabled, reload_network) {

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Boot-time CPU cpufreq / PL2 Dynamic Turbo Boost & Maestro AVS restoration
-# with HW_WDT anti-bootloop protection and strict 1700 MHz / 1035 mV ceilings.
+# with HW_WDT anti-bootloop protection and strict 1700 MHz / 1034 mV ceilings.
 
 START=96
 STOP=10
@@ -11,6 +11,13 @@ SYS_DIR="/sys/kernel/bcm6856_sys"
 CPUFREQ_DIR="/sys/devices/system/cpu/cpu0/cpufreq"
 BOOST_FILE="/sys/devices/system/cpu/cpufreq/boost"
 TRIP_FILE="/var/run/bcm685xx-oc-wdt-trip"
+
+is_uint() {
+	case "$1" in
+		""|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
 
 valid_mhz() {
 	case "$1" in
@@ -66,23 +73,46 @@ apply_oc() {
 		[ "${max_mhz}" -gt 1500 ] && boost="1" || boost="0"
 	fi
 
-	if [ "${vcore}" != "0" ]; then
-		if [ "${vcore}" -lt 900 ] 2>/dev/null || [ "${vcore}" -gt 1035 ] 2>/dev/null; then
+	if ! is_uint "${vcore}"; then
+		logger -t bcm685xx-oc "clamping non-numeric vcore '${vcore}' to auto (0)"
+		vcore="0"
+	elif [ "${vcore}" != "0" ]; then
+		if [ "${vcore}" -lt 900 ] || [ "${vcore}" -gt 1034 ]; then
 			logger -t bcm685xx-oc "clamping invalid vcore '${vcore}' mV to auto (0)"
 			vcore="0"
 		fi
 	fi
 
+	# Strictly validate all 5 turbo_ctrl fields as pure digits within kernel bounds
+	case "${turbo_auto}" in
+		0|1) ;;
+		*) turbo_auto="1" ;;
+	esac
+	if ! is_uint "${up_pct}" || [ "${up_pct}" -lt 30 ] || [ "${up_pct}" -gt 98 ]; then
+		up_pct="75"
+	fi
+	if ! is_uint "${down_pct}" || [ "${down_pct}" -lt 5 ] || [ "${down_pct}" -gt 80 ]; then
+		down_pct="35"
+	fi
+	[ "${down_pct}" -ge "${up_pct}" ] && down_pct=$((up_pct - 10))
+	if ! is_uint "${engage_ms}" || [ "${engage_ms}" -lt 250 ] || [ "${engage_ms}" -gt 10000 ]; then
+		engage_ms="750"
+	fi
+	if ! is_uint "${cooldown_ms}" || [ "${cooldown_ms}" -lt 1000 ] || [ "${cooldown_ms}" -gt 60000 ]; then
+		cooldown_ms="8000"
+	fi
+
 	# Anti-bootloop guard: if the previous boot ended via hardware watchdog
-	# while overclock/Turbo persistence (> 1500 MHz) is enabled, stay safely
-	# at stock dynamic 500..1500 MHz (boost=0) instead of bootlooping.
-	if [ "${max_mhz}" -gt 1500 ] && [ "${wdt_guard}" = "1" ] && [ -r "${SYS_DIR}/reset_reason" ]; then
+	# while overclock/Turbo (> 1500 MHz) OR manual Vcore override (including
+	# undervolt) persistence is enabled, stay safely at stock dynamic
+	# 500..1500 MHz (boost=0, auto AVS) instead of bootlooping.
+	if { [ "${max_mhz}" -gt 1500 ] || [ "${vcore}" != "0" ]; } && [ "${wdt_guard}" = "1" ] && [ -r "${SYS_DIR}/reset_reason" ]; then
 		local rr
 		rr="$(cat "${SYS_DIR}/reset_reason" 2>/dev/null)"
 		case "${rr}" in
 			*cause=HW_WDT*)
 				printf 'mode=%s max_mhz=%s vcore_mv=%s %s\n' "${mode}" "${max_mhz}" "${vcore}" "${rr}" > "${TRIP_FILE}"
-				logger -t bcm685xx-oc "HW_WDT reset detected; skipping persisted ${max_mhz} MHz Turbo/OC and staying at stock 500..1500 MHz"
+				logger -t bcm685xx-oc "HW_WDT reset detected; skipping persisted ${max_mhz} MHz / vcore=${vcore} mV profile and staying at stock 500..1500 MHz auto AVS"
 				return 0
 				;;
 		esac
@@ -105,6 +135,7 @@ apply_oc() {
 		min_khz=$((min_mhz * 1000))
 		max_khz=$((max_mhz * 1000))
 		cur_max_khz="$(cat "${CPUFREQ_DIR}/scaling_max_freq" 2>/dev/null || echo 1500000)"
+		is_uint "${cur_max_khz}" || cur_max_khz="1500000"
 
 		if [ "${min_khz}" -gt "${cur_max_khz}" ] 2>/dev/null; then
 			echo "${max_khz}" > "${CPUFREQ_DIR}/scaling_max_freq" 2>/dev/null || true

@@ -9,7 +9,7 @@
 'require bcm6856-rnr.ui as rui';
 
 var POLL_SECONDS = 3;
-var CACHE_KEY = 'bcm6856_accel_sys_v1';
+var CACHE_KEY = 'bcm6856_accel_sys_v2';
 
 var DOMAIN_DESC = {
 	periph:      _('UART / GPIO / SPI / NAND / I2C peripherals'),
@@ -33,6 +33,13 @@ var DOMAIN_DESC = {
 	wan:         _('WAN / QEGPHY / SGMIIPLUS2 SerDes (feeds eth0..eth3 — Protected)')
 };
 
+var CPU_PRESETS = [
+	{ mhz: 1500, label: '1500 MHz', sub: _('Full Performance (mdiv 2)') },
+	{ mhz: 1000, label: '1000 MHz', sub: _('Balanced Cool (mdiv 3)') },
+	{ mhz: 750,  label: '750 MHz',  sub: _('Eco Quiet (mdiv 4)') },
+	{ mhz: 500,  label: '500 MHz',  sub: _('Ultra-Cool Idle (mdiv 6)') }
+];
+
 return view.extend({
 	load: function () {
 		rui.loadCss();
@@ -42,15 +49,13 @@ return view.extend({
 	render: function () {
 		rui.loadCss();
 
-		var headerSlot = E('div');
 		var alertSlot = E('div');
 		var msgSlot = E('div');
-		var kpiSlot = E('div');
-		var clkSlot = E('div');
-		var infraSlot = E('div');
-		var bpcmSlot = E('div');
+		var railsTableSlot = E('div');
+		var bpcmTableSlot = E('div');
 
 		var tempHist = [];
+		var lastSys = null;
 		var busy = false;
 		var refreshInFlight = null;
 		var pollFn = null;
@@ -70,6 +75,7 @@ return view.extend({
 			}).then(function (ok) {
 				if (!ok) return;
 				busy = true;
+				syncInteractiveDisabled();
 				flashMsg(_('Updating BPCM domain %s…').format(domRec.name), '');
 				rui.callSafe(function () { return rui.callSetBpcmGate(domRec.name, nextOn); }).then(function (r) {
 					busy = false;
@@ -86,6 +92,7 @@ return view.extend({
 		function toggleSlic(nextHold) {
 			if (busy) return;
 			busy = true;
+			syncInteractiveDisabled();
 			rui.callSafe(function () { return rui.callSetSlicReset(nextHold); }).then(function (r) {
 				busy = false;
 				if (!r || r.__rpcError || r.ok === false) {
@@ -102,6 +109,7 @@ return view.extend({
 		function setCpuFreq(mhz) {
 			if (busy) return;
 			busy = true;
+			syncInteractiveDisabled();
 			flashMsg(_('Switching Brahma-B53 CPU clock to %d MHz…').format(mhz), '');
 			rui.callSafe(function () { return rui.callSetCpuFreq(mhz); }).then(function (r) {
 				busy = false;
@@ -114,30 +122,190 @@ return view.extend({
 			});
 		}
 
-		function renderHeader(sys) {
+		/* Persistent Header */
+		var hdrCpuPill = rui.pill(_('CPU 1500 MHz'), 'accent');
+		var hdrDiePill = rui.pill(_('SoC Die') + ' —', '');
+		var hdrBpcmPill = rui.pill(_('BPCM Off 0/11'), '');
+		var hdrDgPill = rui.pill(_('Dying Gasp Off'), 'warn');
+		var headerEl = rui.header(_('Thermal & Power Gating'), {
+			icon: 'thermometer',
+			subtitle: _('BCM68560_B1 PMC v3.1 / PVT sensor telemetry, BIU_PLL CPU frequency scaling, 19-domain BPCM power gating, CCI-400 S3 & Dying Gasp'),
+			badges: [hdrCpuPill, hdrDiePill, hdrBpcmPill, hdrDgPill],
+			actions: [rui.button(_('Refresh'), { small: true, icon: 'refresh', onClick: refresh })]
+		});
+
+		/* Persistent 4 KPI Cards with reusable in-place sparkline & GPU scaleX bars */
+		var kDieVal = E('span', { 'class': 'rnr-kpi-val' }, ['—']);
+		var kDieBadge = rui.pill('step_wise', '');
+		var kDieSpark = rui.createSparkline({ height: 36, min: 40, max: 95, color: 'var(--rnr-ok)' });
+		var kDieSub = E('span', {}, ['—']);
+
+		var kBosaVal = E('span', { 'class': 'rnr-kpi-val' }, ['—']);
+		var kBosaBadge = rui.pill(_('N/A'), '');
+		var kBosaBarRight = E('span', { 'class': 'rnr-num' }, ['—']);
+		var kBosaBarFill = E('div', { 'class': 'rnr-bar-fill', style: 'transform:scaleX(0);background:var(--rnr-ok)' });
+
+		var kBpcmVal = E('span', { 'class': 'rnr-kpi-val' }, ['0']);
+		var kBpcmUnit = E('span', { 'class': 'rnr-kpi-unit' }, ['/ 11']);
+		var kBpcmBadge = rui.pill(_('Total 19 Domains'), 'accent', { dot: false });
+		var kBpcmBarRight = E('span', { 'class': 'rnr-num' }, ['0%']);
+		var kBpcmBarFill = E('div', { 'class': 'rnr-bar-fill', style: 'transform:scaleX(0);background:var(--rnr-ok)' });
+
+		var kCciVal = E('span', { 'class': 'rnr-kpi-val' }, [_('Off')]);
+		var kCciUnit = E('span', { 'class': 'rnr-kpi-unit' }, ['']);
+		var kCciBadge = rui.pill(_('Reset: —'), 'ok');
+		var kCciSub = E('span', {}, ['—']);
+		var kCciDelta = E('span', { 'class': 'rnr-num' }, ['0x0']);
+
+		var kpiEl = rui.kpiGrid([
+			E('div', { 'class': 'rnr-kpi' }, [
+				E('div', { 'class': 'rnr-kpi-top' }, [E('span', { 'class': 'rnr-kpi-label' }, [_('SoC Die Temperature')]), kDieBadge]),
+				E('div', { 'class': 'rnr-kpi-val-row' }, [kDieVal, E('span', { 'class': 'rnr-kpi-unit' }, ['°C'])]),
+				kDieSpark.el,
+				E('div', { 'class': 'rnr-kpi-sub' }, [kDieSub])
+			]),
+			E('div', { 'class': 'rnr-kpi' }, [
+				E('div', { 'class': 'rnr-kpi-top' }, [E('span', { 'class': 'rnr-kpi-label' }, [_('Optical BOSA (GN28L97B)')]), kBosaBadge]),
+				E('div', { 'class': 'rnr-kpi-val-row' }, [kBosaVal, E('span', { 'class': 'rnr-kpi-unit' }, ['°C'])]),
+				E('div', { 'class': 'rnr-bar-wrap' }, [
+					E('div', { 'class': 'rnr-bar-meta' }, [E('span', {}, ['I2C0 0x51 · SFF-8472']), kBosaBarRight]),
+					E('div', { 'class': 'rnr-bar-track' }, [kBosaBarFill])
+				]),
+				E('div', { 'class': 'rnr-kpi-sub' }, [E('span', {}, [_('Lock-free kernel sysfs telemetry')])])
+			]),
+			E('div', { 'class': 'rnr-kpi' }, [
+				E('div', { 'class': 'rnr-kpi-top' }, [E('span', { 'class': 'rnr-kpi-label' }, [_('BPCM Power-Gated Domains')]), kBpcmBadge]),
+				E('div', { 'class': 'rnr-kpi-val-row' }, [kBpcmVal, kBpcmUnit]),
+				E('div', { 'class': 'rnr-bar-wrap' }, [
+					E('div', { 'class': 'rnr-bar-meta' }, [E('span', {}, [_('Zero-Leakage Power Savings')]), kBpcmBarRight]),
+					E('div', { 'class': 'rnr-bar-track' }, [kBpcmBarFill])
+				]),
+				E('div', { 'class': 'rnr-kpi-sub' }, [E('span', {}, [_('Core & WAN (0x1013) hardware-protected')])])
+			]),
+			E('div', { 'class': 'rnr-kpi' }, [
+				E('div', { 'class': 'rnr-kpi-top' }, [E('span', { 'class': 'rnr-kpi-label' }, [_('Coherency & Power Protection')]), kCciBadge]),
+				E('div', { 'class': 'rnr-kpi-val-row' }, [kCciVal, kCciUnit]),
+				E('div', { 'class': 'rnr-kpi-sub' }, [kCciSub, kCciDelta])
+			])
+		], 4);
+
+		/* Persistent CPU Clock Scaling Card (preset buttons never tear down across polls!) */
+		var clkBadge = rui.pill('BIU_PLL 0x0026 · 1500 MHz', 'ok');
+		var clkMeasEl = E('span', { 'class': 'rnr-mono', style: 'font-weight:600' }, ['—']);
+		var clkCh0El = E('span', { 'class': 'rnr-mono' }, ['—']);
+		var clkCh2El = E('span', { 'class': 'rnr-mono' }, ['—']);
+		var clkMaestroPill = rui.pill('—', 'warn');
+		var clkSwregEl = E('span', { 'class': 'rnr-mono' }, ['—']);
+		var clkThermPill = rui.pill('—', 'ok');
+		var cpuBtns = {};
+		var cpuBtnRow = E('div', { 'class': 'rnr-row', style: 'flex-wrap:wrap;gap:8px;margin-top:4px' }, CPU_PRESETS.map(function (p) {
+			var b = rui.button(p.label + ' · ' + p.sub, {
+				small: true,
+				onClick: function () { setCpuFreq(p.mhz); }
+			});
+			cpuBtns[p.mhz] = b;
+			return b;
+		}));
+		var ocLinkBtn = E('a', {
+			'class': 'rnr-btn rnr-btn-sm',
+			href: L.url('admin/system/bcm685xx_oc'),
+			style: 'text-decoration:none'
+		}, [rui.icon('zap', 13), document.createTextNode(_('CPU Overclocking (Up to 1650 MHz)'))]);
+		var clkCard = rui.card(_('Brahma-B53 CPU Clock Scaling & PMC v3.1 AVS'), [
+			E('div', { 'class': 'rnr-grid rnr-grid-2', style: 'margin-bottom:10px' }, [
+				rui.kvList([
+					[_('Measured CPU Clock (PMCCNTR)'), clkMeasEl],
+					[_('BIU_PLL (0x0026) VCO / Ch0'), clkCh0El],
+					[_('BIU_PLL Ch2 (CCI-400 / BIU Bus)'), clkCh2El]
+				]),
+				rui.kvList([
+					[_('Maestro PMC v3.1 Closed-Loop AVS'), clkMaestroPill],
+					[_('On-Chip SWREG 0 (1.0D Vcore)'), clkSwregEl],
+					[_('Auto Thermal Throttle Guard'), clkThermPill]
+				])
+			]),
+			E('div', { style: 'font-size:12px;color:var(--rnr-text-2);margin-bottom:6px' }, [
+				_('Glitch-free BIU_PLL Ch0 post-divider scaling keeps VCO (3000 MHz), CCI-400 (750 MHz), all 8 Runner cores (1400 MHz RDPPLL), and PMC v3.1 AVS completely untouched — zero packet drop and zero PLL unlock.')
+			]),
+			cpuBtnRow
+		], {
+			compact: true, icon: 'cpu', badge: clkBadge, actions: [ocLinkBtn],
+			subtitle: _('Real-time ARMv8 PMUv3 clock verification, glitch-free Ch0 divider switching, and on-chip 1.0D SWREG AVS telemetry')
+		});
+		clkCard.style.display = 'none';
+
+		/* Persistent Infrastructure Card (Si32192 SLIC switch never tears down!) */
+		var infCciPill = rui.pill(_('Disabled'), 'warn');
+		var infDgPill = rui.pill(_('Unarmed'), 'warn');
+		var infRstEl = E('span', { 'class': 'rnr-mono' }, ['—']);
+		var infLedsPill = rui.pill(_('Disabled'), '');
+		var infPmuPill = rui.pill(_('Disabled'), 'warn');
+		var infCryptoPill = rui.pill(_('Software Fallback'), 'warn');
+		var infWdtPill = rui.pill(_('Disabled'), '');
+		var infRngPill = rui.pill('iproc-rng200', 'ok');
+		var slicStateTxt = E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [_('Released')]);
+		var slicSwitch = rui.toggleSwitch(false, toggleSlic, { disabled: true, label: _('Si32192 SLIC Reset') });
+
+		var railsCard = rui.card(_('PMC v3.1 / PVT Voltage Rails'), [railsTableSlot], {
+			compact: true, icon: 'activity',
+			badge: rui.pill(_('Keyhole kh=2 (0xffb20130)'), '', { dot: false }),
+			subtitle: _('Lock-free hardware ADC telemetry via PROCMON PMB keyhole 2')
+		});
+		var infraCard = rui.card(_('Platform Hardware Infrastructure'), [
+			rui.kvList([
+				[_('ARM CCI-400 S3 Snoop'), infCciPill],
+				[_('Dying Gasp (GIC_SPI 29)'), infDgPill],
+				[_('Last Boot Reset Cause'), infRstEl],
+				[_('3-Port HW LAN LED Offload'), infLedsPill],
+				[_('ARMv8 PMUv3 Counters'), infPmuPill],
+				[_('Kernel Crypto (AES-CE / ChaCha20)'), infCryptoPill],
+				[_('Hardware Watchdogs (WDT0 / WDT1)'), infWdtPill],
+				[_('Hardware Entropy (RNG)'), infRngPill],
+				[_('Si32192 FXS SLIC Power-Down (GPIO 24)'), E('div', { 'class': 'rnr-row', style: 'justify-content:flex-end;gap:8px' }, [
+					slicStateTxt, slicSwitch
+				])]
+			])
+		], {
+			compact: true, icon: 'shield',
+			subtitle: _('Phase A hardware offloads, brownout laser safety, and power-saving controls')
+		});
+		var infraGrid = E('div', { 'class': 'rnr-grid rnr-grid-2' }, [railsCard, infraCard]);
+
+		/* Persistent 19-Domain BPCM Table (switches stay intact across 3s polls!) */
+		var bpcmCard = rui.card(_('19-Domain BPCM Hardware Power Gating'), [bpcmTableSlot], {
+			compact: true, icon: 'power',
+			subtitle: _('Hardware island power-gating via PMC v3.1 PMB; core buses and WAN SerDes/QEGPHY (0x1013) are locked against gating')
+		});
+		var bpcmRowsMap = {};
+		var bpcmSig = '';
+
+		function syncInteractiveDisabled() {
+			var avail = !!(lastSys && lastSys.available);
+			var activeMhz = (lastSys && lastSys.cpu_clock && lastSys.cpu_clock.active_mhz) || 1500;
+			CPU_PRESETS.forEach(function (p) {
+				if (cpuBtns[p.mhz]) cpuBtns[p.mhz].disabled = busy || (activeMhz === p.mhz);
+			});
+			rui.updateToggleSwitch(slicSwitch, slicSwitch._checked, !avail || busy);
+			Object.keys(bpcmRowsMap).forEach(function (name) {
+				var row = bpcmRowsMap[name];
+				if (row.sw) rui.updateToggleSwitch(row.sw, row.sw._checked, busy);
+			});
+		}
+
+		function updateHeader(sys) {
 			var th = (sys && sys.thermals) || {};
 			var bp = (sys && sys.bpcm_summary) || {};
 			var dg = (sys && sys.dying_gasp) || {};
 			var ck = (sys && sys.cpu_clock) || {};
 			var dieStr = th.die_temp_c != null ? (th.die_temp_c.toFixed(1) + ' °C') : '—';
 			var cpuStr = ck.active_mhz ? (ck.active_mhz + ' MHz') : '1500 MHz';
-
-			dom.content(headerSlot, rui.header(_('Thermal & Power Gating'), {
-				icon: 'thermometer',
-				subtitle: _('BCM68560_B1 PMC v3.1 / PVT sensor telemetry, BIU_PLL CPU frequency scaling, 19-domain BPCM power gating, CCI-400 S3 & Dying Gasp'),
-				badges: [
-					rui.pill(_('CPU %s').format(cpuStr), ck.therm_throttled ? 'warn' : 'accent'),
-					rui.pill(_('SoC Die') + ' ' + dieStr, rui.tempTone(th.die_temp_c)),
-					rui.pill(_('BPCM Off %d/%d').format(bp.gateable_off || 0, bp.gateable_total || 11), (bp.gateable_off || 0) > 0 ? 'ok' : ''),
-					rui.pill(dg.armed ? _('Dying Gasp Armed') : _('Dying Gasp Off'), dg.armed ? 'ok' : 'warn')
-				],
-				actions: [
-					rui.button(_('Refresh'), { small: true, icon: 'refresh', onClick: refresh })
-				]
-			}));
+			rui.updatePill(hdrCpuPill, _('CPU %s').format(cpuStr), ck.therm_throttled ? 'warn' : 'accent');
+			rui.updatePill(hdrDiePill, _('SoC Die') + ' ' + dieStr, rui.tempTone(th.die_temp_c));
+			rui.updatePill(hdrBpcmPill, _('BPCM Off %d/%d').format(bp.gateable_off || 0, bp.gateable_total || 11), (bp.gateable_off || 0) > 0 ? 'ok' : '');
+			rui.updatePill(hdrDgPill, dg.armed ? _('Dying Gasp Armed') : _('Dying Gasp Off'), dg.armed ? 'ok' : 'warn');
 		}
 
-		function renderKpis(sys) {
+		function updateKpis(sys) {
 			var th = (sys && sys.thermals) || {};
 			var bp = (sys && sys.bpcm_summary) || {};
 			var cci = (sys && sys.cci) || {};
@@ -150,62 +318,42 @@ return view.extend({
 				if (tempHist.length > 24) tempHist.shift();
 			}
 			var dieTone = rui.tempTone(dieC);
+			var dieColor = dieTone === 'err' ? 'var(--rnr-err)' : (dieTone === 'warn' ? 'var(--rnr-warn)' : 'var(--rnr-ok)');
+			kDieVal.textContent = dieC != null ? dieC.toFixed(1) : '—';
+			rui.updatePill(kDieBadge, th.governor || 'step_wise', dieTone);
+			kDieSpark.update(tempHist.length >= 2 ? tempHist : [dieC || 60, dieC || 60], dieColor);
+			kDieSub.textContent = _('ADC %s · HOT 105°C · CRIT 130°C').format(th.die_adc != null ? String(th.die_adc) : '—');
+
 			var bosaC = th.bosa_temp_c;
 			var bosaTone = rui.tempTone(bosaC);
+			kBosaVal.textContent = bosaC != null ? bosaC.toFixed(1) : '—';
+			rui.updatePill(kBosaBadge, bosaC != null ? _('Online') : _('N/A'), bosaC != null ? bosaTone : '');
+			kBosaBarRight.textContent = bosaC != null ? (bosaC.toFixed(1) + ' °C') : '—';
+			kBosaBarFill.style.transform = 'scaleX(' + (bosaC != null ? Math.max(0, Math.min(1, bosaC / 100)).toFixed(4) : '0') + ')';
+			kBosaBarFill.style.background = 'var(--rnr-' + (bosaTone || 'ok') + ')';
 
-			dom.content(kpiSlot, rui.kpiGrid([
-				rui.kpiCard({
-					label: _('SoC Die Temperature'),
-					value: dieC != null ? dieC.toFixed(1) : '—',
-					unit: '°C',
-					badge: rui.pill(th.governor || 'step_wise', dieTone),
-					sparkline: rui.sparkline(tempHist.length >= 2 ? tempHist : [dieC || 60, dieC || 60], {
-						height: 36, min: 40, max: 95,
-						color: dieTone === 'err' ? 'var(--rnr-err)' : (dieTone === 'warn' ? 'var(--rnr-warn)' : 'var(--rnr-ok)')
-					}),
-					sub: _('ADC %s · HOT 105°C · CRIT 130°C').format(th.die_adc != null ? String(th.die_adc) : '—')
-				}),
-				rui.kpiCard({
-					label: _('Optical BOSA (GN28L97B)'),
-					value: bosaC != null ? bosaC.toFixed(1) : '—',
-					unit: '°C',
-					badge: rui.pill(bosaC != null ? _('Online') : _('N/A'), bosaC != null ? bosaTone : ''),
-					bar: rui.capacityBar(bosaC != null ? Math.min(100, Math.max(0, bosaC)) : 0, 100, {
-						tone: bosaTone || 'ok',
-						label: 'I2C0 0x51 · SFF-8472',
-						rightText: bosaC != null ? (bosaC.toFixed(1) + ' °C') : '—'
-					}),
-					sub: _('Lock-free kernel sysfs telemetry')
-				}),
-				rui.kpiCard({
-					label: _('BPCM Power-Gated Domains'),
-					value: String(bp.gateable_off || 0),
-					unit: '/ ' + String(bp.gateable_total || 11),
-					badge: rui.pill(_('Total %d Domains').format(bp.total || 19), 'accent', { dot: false }),
-					bar: rui.capacityBar(bp.gateable_off || 0, Math.max(1, bp.gateable_total || 11), {
-						tone: 'ok',
-						label: _('Zero-Leakage Power Savings'),
-						rightText: Math.round(((bp.gateable_off || 0) * 100) / Math.max(1, bp.gateable_total || 11)) + '%'
-					}),
-					sub: _('Core & WAN (0x1013) hardware-protected')
-				}),
-				rui.kpiCard({
-					label: _('Coherency & Power Protection'),
-					value: cci.s3_snoop ? 'CCI-400' : _('Off'),
-					unit: cci.s3_snoop ? 'S3' : '',
-					badge: rui.pill(_('Reset: %s').format(rst.cause || '—'), rst.cause === 'HW_WDT' ? 'warn' : 'ok'),
-					sub: _('Dying Gasp IRQ %s · Triggers %s').format(String(dg.irq || '—'), String(dg.count || 0)),
-					delta: cci.s3_ctrl || '0x0'
-				})
-			], 4));
+			var offCnt = bp.gateable_off || 0;
+			var totGate = Math.max(1, bp.gateable_total || 11);
+			kBpcmVal.textContent = String(offCnt);
+			kBpcmUnit.textContent = '/ ' + String(bp.gateable_total || 11);
+			rui.updatePill(kBpcmBadge, _('Total %d Domains').format(bp.total || 19), 'accent');
+			kBpcmBarRight.textContent = Math.round((offCnt * 100) / totGate) + '%';
+			kBpcmBarFill.style.transform = 'scaleX(' + Math.max(0, Math.min(1, offCnt / totGate)).toFixed(4) + ')';
+
+			kCciVal.textContent = cci.s3_snoop ? 'CCI-400' : _('Off');
+			kCciUnit.textContent = cci.s3_snoop ? 'S3' : '';
+			rui.updatePill(kCciBadge, _('Reset: %s').format(rst.cause || '—'), rst.cause === 'HW_WDT' ? 'warn' : 'ok');
+			kCciSub.textContent = _('Dying Gasp IRQ %s · Triggers %s').format(String(dg.irq || '—'), String(dg.count || 0));
+			kCciDelta.textContent = cci.s3_ctrl || '0x0';
 		}
 
-		function renderCpuClock(sys) {
+		function updateCpuClock(sys) {
 			var ck = (sys && sys.cpu_clock) || {};
 			if (!ck.available) {
-				dom.content(clkSlot, '');
+				clkCard.style.display = 'none';
 				return;
 			}
+			clkCard.style.display = '';
 			var activeMhz = ck.active_mhz || 1500;
 			var measMhz = ck.measured_khz != null ? (ck.measured_khz / 1000).toFixed(2) + ' MHz' : '—';
 			var vcoMhz = ck.vco_khz != null ? Math.round(ck.vco_khz / 1000) + ' MHz' : '3000 MHz';
@@ -213,58 +361,26 @@ return view.extend({
 			var dacHex = ck.swreg_1p0d_dac != null ? ('0x' + ck.swreg_1p0d_dac.toString(16).padStart(2, '0')) : '—';
 			var dacMv = ck.swreg_1p0d_mv != null ? (ck.swreg_1p0d_mv.toFixed(1) + ' mV') : '—';
 
-			var presets = [
-				{ mhz: 1500, label: '1500 MHz', sub: _('Full Performance (mdiv 2)') },
-				{ mhz: 1000, label: '1000 MHz', sub: _('Balanced Cool (mdiv 3)') },
-				{ mhz: 750,  label: '750 MHz',  sub: _('Eco Quiet (mdiv 4)') },
-				{ mhz: 500,  label: '500 MHz',  sub: _('Ultra-Cool Idle (mdiv 6)') }
-			];
+			rui.updatePill(clkBadge,
+				ck.therm_throttled ? _('Thermal Throttled · %d MHz').format(activeMhz) : _('BIU_PLL 0x0026 · %d MHz').format(activeMhz),
+				ck.therm_throttled ? 'warn' : (activeMhz > 1500 ? 'accent' : 'ok'));
+			clkMeasEl.textContent = measMhz;
+			clkCh0El.textContent = '%s / %d MHz (mdiv0=%s · %s)'.format(vcoMhz, activeMhz, ck.ch0_mdiv != null ? String(ck.ch0_mdiv) : '2', ck.lock ? _('Locked') : _('Unlocked'));
+			clkCh2El.textContent = '%s (mdiv2=%s · %s)'.format(ch2Mhz, ck.ch2_mdiv != null ? String(ck.ch2_mdiv) : '4', _('Isolated'));
+			rui.updatePill(clkMaestroPill, ck.maestro_alive ? _('Active (Main Loop · State 6)') : _('Inactive (State %d)').format(ck.maestro_state || 0), ck.maestro_alive ? 'ok' : 'warn');
+			clkSwregEl.textContent = 'DAC %s (%s) · %s'.format(dacHex, dacMv, _('AVS Auto-Undervolted'));
+			rui.updatePill(clkThermPill, ck.therm_throttled ? _('Throttled Active') : _('Armed (88°C OC Exit · 95°C -> 750 · 102°C -> 500 MHz)'), ck.therm_throttled ? 'warn' : 'ok');
 
-			var btnRow = E('div', { 'class': 'rnr-row', style: 'flex-wrap:wrap;gap:8px;margin-top:4px' }, presets.map(function (p) {
+			CPU_PRESETS.forEach(function (p) {
+				var b = cpuBtns[p.mhz];
+				if (!b) return;
 				var isCur = activeMhz === p.mhz;
-				return rui.button(p.label + ' · ' + p.sub, {
-					kind: isCur ? 'primary' : 'secondary',
-					small: true,
-					disabled: busy || isCur,
-					onClick: function () { setCpuFreq(p.mhz); }
-				});
-			}));
-
-			var detailGrid = E('div', { 'class': 'rnr-grid rnr-grid-2', style: 'margin-bottom:10px' }, [
-				rui.kvList([
-					[_('Measured CPU Clock (PMCCNTR)'), E('span', { 'class': 'rnr-mono', style: 'font-weight:600' }, [measMhz])],
-					[_('BIU_PLL (0x0026) VCO / Ch0'), E('span', { 'class': 'rnr-mono' }, ['%s / %d MHz (mdiv0=%s · %s)'.format(vcoMhz, activeMhz, ck.ch0_mdiv != null ? String(ck.ch0_mdiv) : '2', ck.lock ? _('Locked') : _('Unlocked'))])],
-					[_('BIU_PLL Ch2 (CCI-400 / BIU Bus)'), E('span', { 'class': 'rnr-mono' }, ['%s (mdiv2=%s · %s)'.format(ch2Mhz, ck.ch2_mdiv != null ? String(ck.ch2_mdiv) : '4', _('Isolated'))])]
-				]),
-				rui.kvList([
-					[_('Maestro PMC v3.1 Closed-Loop AVS'), rui.pill(ck.maestro_alive ? _('Active (Main Loop · State 6)') : _('Inactive (State %d)').format(ck.maestro_state || 0), ck.maestro_alive ? 'ok' : 'warn')],
-					[_('On-Chip SWREG 0 (1.0D Vcore)'), E('span', { 'class': 'rnr-mono' }, ['DAC %s (%s) · %s'.format(dacHex, dacMv, _('AVS Auto-Undervolted'))])],
-					[_('Auto Thermal Throttle Guard'), rui.pill(ck.therm_throttled ? _('Throttled Active') : _('Armed (88°C OC Exit · 95°C -> 750 · 102°C -> 500 MHz)'), ck.therm_throttled ? 'warn' : 'ok')]
-				])
-			]);
-
-			var ocLinkBtn = E('a', {
-				'class': 'rnr-btn rnr-btn-sm',
-				href: L.url('admin/system/bcm685xx_oc'),
-				style: 'text-decoration:none'
-			}, [rui.icon('zap', 13), document.createTextNode(_('CPU Overclocking (Up to 1650 MHz)'))]);
-
-			dom.content(clkSlot, rui.card(_('Brahma-B53 CPU Clock Scaling & PMC v3.1 AVS'), [
-				detailGrid,
-				E('div', { style: 'font-size:12px;color:var(--rnr-text-2);margin-bottom:6px' }, [
-					_('Glitch-free BIU_PLL Ch0 post-divider scaling keeps VCO (3000 MHz), CCI-400 (750 MHz), all 8 Runner cores (1400 MHz RDPPLL), and PMC v3.1 AVS completely untouched — zero packet drop and zero PLL unlock.')
-				]),
-				btnRow
-			], {
-				compact: true,
-				icon: 'cpu',
-				badge: rui.pill(ck.therm_throttled ? _('Thermal Throttled · %d MHz').format(activeMhz) : _('BIU_PLL 0x0026 · %d MHz').format(activeMhz), ck.therm_throttled ? 'warn' : (activeMhz > 1500 ? 'accent' : 'ok')),
-				actions: [ocLinkBtn],
-				subtitle: _('Real-time ARMv8 PMUv3 clock verification, glitch-free Ch0 divider switching, and on-chip 1.0D SWREG AVS telemetry')
-			}));
+				b.disabled = busy || isCur;
+				if (b.classList) b.classList.toggle('rnr-btn-primary', isCur);
+			});
 		}
 
-		function renderInfra(sys) {
+		function updateInfra(sys) {
 			var th = (sys && sys.thermals) || {};
 			var rails = Array.isArray(th.rails) ? th.rails : [];
 			var cci = (sys && sys.cci) || {};
@@ -286,116 +402,116 @@ return view.extend({
 					rui.capacityBar(r.mv, maxMv, { tone: 'accent' })
 				];
 			});
-
-			var railsCard = rui.card(_('PMC v3.1 / PVT Voltage Rails'), [
-				rui.table([
-					{ label: _('Rail') },
-					{ label: _('Measured'), numeric: true, mono: true },
-					{ label: _('ADC'), numeric: true, mono: true },
-					{ label: _('Level') }
-				], railRows, { emptyText: _('No active PVT voltage rails detected.') })
-			], {
-				compact: true,
-				icon: 'activity',
-				badge: rui.pill(_('Keyhole kh=2 (0xffb20130)'), '', { dot: false }),
-				subtitle: _('Lock-free hardware ADC telemetry via PROCMON PMB keyhole 2')
-			});
+			dom.content(railsTableSlot, rui.table([
+				{ label: _('Rail') },
+				{ label: _('Measured'), numeric: true, mono: true },
+				{ label: _('ADC'), numeric: true, mono: true },
+				{ label: _('Level') }
+			], railRows, { emptyText: _('No active PVT voltage rails detected.') }));
 
 			var slicHeld = slic.held_reset === true;
-			var infraCard = rui.card(_('Platform Hardware Infrastructure'), [
-				rui.kvList([
-					[_('ARM CCI-400 S3 Snoop'), rui.pill(cci.s3_snoop ? _('Active') : _('Disabled'), cci.s3_snoop ? 'ok' : 'warn')],
-					[_('Dying Gasp (GIC_SPI 29)'), rui.pill(dg.armed ? _('Armed · IRQ %d · cnt=%d').format(dg.irq || 19, dg.count || 0) : _('Unarmed'), dg.armed ? 'ok' : 'warn')],
-					[_('Last Boot Reset Cause'), E('span', { 'class': 'rnr-mono' }, [(rst.cause || '—') + ' (' + (rst.reset_status || '0x0') + ')'])],
-					[_('3-Port HW LAN LED Offload'), rui.pill(leds.enabled ? _('Active (eth1..3 · 0x148)') : _('Disabled'), leds.enabled ? 'ok' : '')],
-					[_('ARMv8 PMUv3 Counters'), rui.pill(pmu.available ? _('%d HW Counters (%s)').format(pmu.counters || 7, pmu.device || 'a53') : _('Disabled'), pmu.available ? 'ok' : 'warn')],
-					[_('Kernel Crypto (AES-CE / ChaCha20)'), rui.pill((crypto.aes_ce && crypto.chacha20poly1305) ? _('AES-CE + ChaCha20-Poly1305 Ready') : (crypto.aes_ce ? _('AES-CE Only') : _('Software Fallback')), (crypto.aes_ce && crypto.chacha20poly1305) ? 'ok' : 'warn')],
-					[_('Hardware Watchdogs (WDT0 / WDT1)'), rui.pill(wdt.count >= 2 ? _('Dual Watchdog (WDT0 + WDT1)') : (wdt.wdt0 ? _('WDT0 Only') : _('Disabled')), wdt.count >= 2 ? 'ok' : '')],
-					[_('Hardware Entropy (RNG)'), rui.pill(rng.urngd_installed ? _('%s (+urngd)').format(rng.current || 'iproc-rng200') : _('%s (urngd removed)').format(rng.current || 'iproc-rng200'), rng.urngd_installed ? 'warn' : 'ok')],
-					[_('Si32192 FXS SLIC Power-Down (GPIO 24)'), E('div', { 'class': 'rnr-row', style: 'justify-content:flex-end;gap:8px' }, [
-						E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [slicHeld ? _('Reset Held (-100V Off)') : _('Released')]),
-						rui.toggleSwitch(slicHeld, toggleSlic, { disabled: !sys.available || busy, label: _('Si32192 SLIC Reset') })
-					])]
-				])
-			], {
-				compact: true,
-				icon: 'shield',
-				subtitle: _('Phase A hardware offloads, brownout laser safety, and power-saving controls')
-			});
-
-			dom.content(infraSlot, E('div', { 'class': 'rnr-grid rnr-grid-2' }, [railsCard, infraCard]));
+			rui.updatePill(infCciPill, cci.s3_snoop ? _('Active') : _('Disabled'), cci.s3_snoop ? 'ok' : 'warn');
+			rui.updatePill(infDgPill, dg.armed ? _('Armed · IRQ %d · cnt=%d').format(dg.irq || 19, dg.count || 0) : _('Unarmed'), dg.armed ? 'ok' : 'warn');
+			infRstEl.textContent = (rst.cause || '—') + ' (' + (rst.reset_status || '0x0') + ')';
+			rui.updatePill(infLedsPill, leds.enabled ? _('Active (eth1..3 · 0x148)') : _('Disabled'), leds.enabled ? 'ok' : '');
+			rui.updatePill(infPmuPill, pmu.available ? _('%d HW Counters (%s)').format(pmu.counters || 7, pmu.device || 'a53') : _('Disabled'), pmu.available ? 'ok' : 'warn');
+			rui.updatePill(infCryptoPill, (crypto.aes_ce && crypto.chacha20poly1305) ? _('AES-CE + ChaCha20-Poly1305 Ready') : (crypto.aes_ce ? _('AES-CE Only') : _('Software Fallback')),
+				(crypto.aes_ce && crypto.chacha20poly1305) ? 'ok' : 'warn');
+			rui.updatePill(infWdtPill, wdt.count >= 2 ? _('Dual Watchdog (WDT0 + WDT1)') : (wdt.wdt0 ? _('WDT0 Only') : _('Disabled')), wdt.count >= 2 ? 'ok' : '');
+			rui.updatePill(infRngPill, rng.urngd_installed ? _('%s (+urngd)').format(rng.current || 'iproc-rng200') : _('%s (urngd removed)').format(rng.current || 'iproc-rng200'),
+				rng.urngd_installed ? 'warn' : 'ok');
+			slicStateTxt.textContent = slicHeld ? _('Reset Held (-100V Off)') : _('Released');
+			rui.updateToggleSwitch(slicSwitch, slicHeld, !sys.available || busy);
 		}
 
-		function renderBpcm(sys) {
+		function updateBpcm(sys) {
 			var list = (sys && sys.bpcm) || [];
-			var rows = list.map(function (d) {
-				var statePill = d.zones === 0
-					? rui.pill(_('Always On'), '', { dot: false })
-					: rui.pill(d.on ? _('ON (%d/%d)').format(d.on_zones, d.zones) : _('POWER-GATED OFF'), d.on ? 'ok' : 'accent');
-				var ctlCell;
-				if (!d.gateable) {
-					ctlCell = rui.pill(_('Protected'), '', { dot: false, icon: 'lock' });
-				} else if (d.rnr_en === true) {
-					ctlCell = rui.pill(_('Runner Active'), 'warn');
-				} else {
-					ctlCell = rui.toggleSwitch(!!d.on, function (v) { toggleDomain(d, v); }, {
-						disabled: busy, label: d.name
-					});
-				}
-				return [
-					E('span', { 'class': 'rnr-mono', style: 'font-weight:600' }, [d.name]),
-					d.dev,
-					statePill,
-					d.z0,
-					E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [DOMAIN_DESC[d.name] || '—']),
-					ctlCell
-				];
-			});
+			var sig = list.map(function (d) { return d.name + ':' + (d.gateable ? 1 : 0) + ':' + (d.rnr_en === true ? 1 : 0); }).join(',');
 
-			dom.content(bpcmSlot, rui.card(_('19-Domain BPCM Hardware Power Gating'), [
-				rui.table([
+			if (sig !== bpcmSig) {
+				bpcmSig = sig;
+				bpcmRowsMap = {};
+				var rows = list.map(function (d) {
+					var statePill = d.zones === 0
+						? rui.pill(_('Always On'), '', { dot: false })
+						: rui.pill(d.on ? _('ON (%d/%d)').format(d.on_zones, d.zones) : _('POWER-GATED OFF'), d.on ? 'ok' : 'accent');
+					var z0El = E('span', { 'class': 'rnr-mono' }, [d.z0 || '—']);
+					var ctlCell, sw = null;
+					var recHolder = { d: d };
+					if (!d.gateable) {
+						ctlCell = rui.pill(_('Protected'), '', { dot: false, icon: 'lock' });
+					} else if (d.rnr_en === true) {
+						ctlCell = rui.pill(_('Runner Active'), 'warn');
+					} else {
+						sw = rui.toggleSwitch(!!d.on, function (v) { toggleDomain(recHolder.d, v); }, {
+							disabled: busy, label: d.name
+						});
+						ctlCell = sw;
+					}
+					bpcmRowsMap[d.name] = { statePill: statePill, z0El: z0El, sw: sw, recHolder: recHolder };
+					return [
+						E('span', { 'class': 'rnr-mono', style: 'font-weight:600' }, [d.name]),
+						d.dev,
+						statePill,
+						z0El,
+						E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [DOMAIN_DESC[d.name] || '—']),
+						ctlCell
+					];
+				});
+
+				dom.content(bpcmTableSlot, rui.table([
 					{ label: _('Power Domain') },
 					{ label: _('PMB Addr'), mono: true },
 					{ label: _('Power State') },
 					{ label: _('Zone 0 Reg'), mono: true },
 					{ label: _('Hardware Function') },
 					{ label: _('Power Control') }
-				], rows, { emptyText: _('BPCM domain table unavailable (bcm6856_sys not loaded).') })
-			], {
-				compact: true,
-				icon: 'power',
-				subtitle: _('Hardware island power-gating via PMC v3.1 PMB; core buses and WAN SerDes/QEGPHY (0x1013) are locked against gating')
-			}));
+				], rows, { emptyText: _('BPCM domain table unavailable (bcm6856_sys not loaded).') }));
+			} else {
+				list.forEach(function (d) {
+					var row = bpcmRowsMap[d.name];
+					if (!row) return;
+					row.recHolder.d = d;
+					if (d.zones > 0) {
+						rui.updatePill(row.statePill,
+							d.on ? _('ON (%d/%d)').format(d.on_zones, d.zones) : _('POWER-GATED OFF'),
+							d.on ? 'ok' : 'accent');
+					}
+					row.z0El.textContent = d.z0 || '—';
+					if (row.sw) rui.updateToggleSwitch(row.sw, !!d.on, busy);
+				});
+			}
 		}
 
 		function apply(sys) {
 			if (!sys || sys.__rpcError) {
-				renderHeader({});
+				updateHeader({});
 				dom.content(alertSlot, rui.notice(_('Unable to query luci.bcm6856-rnr.sys_status'), 'err'));
 				return;
 			}
+			lastSys = sys;
 			dom.content(alertSlot, sys.available ? '' : rui.notice(_('bcm6856_sys kernel module is not loaded. Install kmod-bcm6856-sys to enable PVT/BPCM/CCI/Dying Gasp.'), 'warn'));
-			renderHeader(sys);
-			renderKpis(sys);
-			renderCpuClock(sys);
-			renderInfra(sys);
-			renderBpcm(sys);
+			updateHeader(sys);
+			updateKpis(sys);
+			updateCpuClock(sys);
+			updateInfra(sys);
+			updateBpcm(sys);
 		}
 
 		function refresh() {
 			if (refreshInFlight) return refreshInFlight;
 			refreshInFlight = rui.callSafe(rui.callSysStatus).then(function (sys) {
-				if (sys && !sys.__rpcError) rui.cacheSet(CACHE_KEY, sys);
+				if (sys && !sys.__rpcError) rui.cacheSetThrottled(CACHE_KEY, sys, 15000);
 				apply(sys);
 			}).finally(function () { refreshInFlight = null; });
 			return refreshInFlight;
 		}
 
 		var pageRoot = E('div', { 'class': 'bcm-rnr-page' }, [
-			headerSlot, alertSlot, msgSlot, kpiSlot, clkSlot, infraSlot, bpcmSlot
+			headerEl, alertSlot, msgSlot, kpiEl, clkCard, infraGrid, bpcmCard
 		]);
 
-		renderHeader({});
+		updateHeader({});
 		var cached = rui.cacheGet(CACHE_KEY, 300000);
 		if (cached) { try { apply(cached); } catch (e) {} }
 		refresh();

@@ -146,11 +146,6 @@ function renderLiveVpn(container, data, canWrite, onToggleCore6) {
 	var entropyBits = Number(crypto.entropy_avail || 0);
 
 	dom.content(container, [
-		q.guideCard(_('BCM6856 ARMv8 Crypto Extensions, TRNG & Runner Core 6 Tunnels'), [
-			_('1. Broadcom Brahma-B53 (2× 1.50 GHz ARMv8-A) provides hardware ARMv8 AES-CE, PMULL, SHA2-CE, SHA1-CE, CRC32, and ASIMD / NEON ChaCha20-Poly1305 acceleration for WireGuard, IPsec, OpenVPN, and kTLS.'),
-			_('2. Broadcom iproc-rng200 hardware TRNG feeds /dev/hwrng directly into the Linux kernel entropy pool; userspace urngd is optional/redundant while iproc-rng200 is active.'),
-			_('3. Runner Core 6 (m2u_tunnel) accelerates VXLAN, GRE, MAP-T/6in4, and IPv4/IPv6 multicast-to-unicast offload counters and can be armed or slept directly below.')
-		]),
 		E('div', { class: 'bcm-qos-grid' }, [
 			q.card(
 				_('ARMv8 Crypto Extensions · Broadcom Brahma-B53 (2× 1.50 GHz ARMv8-A)'),
@@ -276,10 +271,15 @@ return view.extend({
 	handleReset: null,
 
 	render: function() {
+		var guideEl = q.guideCard(_('BCM6856 ARMv8 Crypto Extensions, TRNG & Runner Core 6 Tunnels'), [
+			_('1. Broadcom Brahma-B53 (2× 1.50 GHz ARMv8-A) provides hardware ARMv8 AES-CE, PMULL, SHA2-CE, SHA1-CE, CRC32, and ASIMD / NEON ChaCha20-Poly1305 acceleration for WireGuard, IPsec, OpenVPN, and kTLS.'),
+			_('2. Broadcom iproc-rng200 hardware TRNG feeds /dev/hwrng directly into the Linux kernel entropy pool; userspace urngd is optional/redundant while iproc-rng200 is active.'),
+			_('3. Runner Core 6 (m2u_tunnel) accelerates VXLAN, GRE, MAP-T/6in4, and IPv4/IPv6 multicast-to-unicast offload counters and can be armed or slept directly below.')
+		]);
 		var liveMount = E('div');
 		var rnrMount = E('div');
 		var refreshRnr = rnrHook.mount(rnrMount, ['m2u', 'natc'], _('BCM6856 Runner Core 6 Tunnel & Multicast Offload'), false);
-		var combinedLive = E('div', {}, [liveMount, rnrMount]);
+		var combinedLive = E('div', {}, [guideEl, liveMount, rnrMount]);
 		var lastRefresh = null;
 		var canWrite = L.hasViewPermission();
 

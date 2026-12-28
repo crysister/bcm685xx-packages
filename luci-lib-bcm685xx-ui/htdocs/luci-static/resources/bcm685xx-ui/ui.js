@@ -5,7 +5,7 @@
 'require baseclass';
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
-var CSS_VER = '20261227a';
+var CSS_VER = '20261227b';
 var cssLoaded = false;
 var svgIdSeq = 0;
 
@@ -79,6 +79,31 @@ function loadCss() {
 	cssLoaded = true;
 }
 
+/* Preload shared design system CSS immediately on module load to avoid FOUC/CLS. */
+loadCss();
+
+function debounce(fn, ms) {
+	var timer = null;
+	var wait = Math.max(0, Number(ms) || 0);
+	function wrapped() {
+		var ctx = this;
+		var args = arguments;
+		if (timer)
+			clearTimeout(timer);
+		timer = setTimeout(function () {
+			timer = null;
+			fn.apply(ctx, args);
+		}, wait);
+	}
+	wrapped.cancel = function () {
+		if (timer) {
+			clearTimeout(timer);
+			timer = null;
+		}
+	};
+	return wrapped;
+}
+
 function cacheGet(key, maxAgeMs) {
 	if (!key || typeof window === 'undefined' || !window.sessionStorage)
 		return null;
@@ -102,6 +127,78 @@ function cacheSet(key, data) {
 	try {
 		window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), d: data }));
 	} catch (e) {}
+}
+
+var _throttledCacheState = {};
+var _throttledFlushBound = false;
+
+function _flushAllThrottledCache() {
+	var keys = Object.keys(_throttledCacheState);
+	for (var i = 0; i < keys.length; i++) {
+		var k = keys[i];
+		var entry = _throttledCacheState[k];
+		if (!entry)
+			continue;
+		if (entry.timer) {
+			clearTimeout(entry.timer);
+			entry.timer = null;
+		}
+		if (entry.dirty) {
+			entry.dirty = false;
+			entry.lastWrite = Date.now();
+			cacheSet(k, entry.val);
+		}
+	}
+}
+
+function _ensureThrottledFlushHooks() {
+	if (_throttledFlushBound || typeof window === 'undefined')
+		return;
+	_throttledFlushBound = true;
+	if (window.addEventListener)
+		window.addEventListener('pagehide', _flushAllThrottledCache);
+	if (typeof document !== 'undefined' && document.addEventListener) {
+		document.addEventListener('visibilitychange', function () {
+			if (document.hidden)
+				_flushAllThrottledCache();
+		});
+	}
+}
+
+function cacheSetThrottled(key, val, intervalMs) {
+	if (!key || val == null || typeof window === 'undefined' || !window.sessionStorage)
+		return;
+	_ensureThrottledFlushHooks();
+	var interval = Math.max(1000, Number(intervalMs) || 15000);
+	var now = Date.now();
+	var entry = _throttledCacheState[key];
+	if (!entry) {
+		entry = { lastWrite: 0, timer: null, val: val, dirty: false };
+		_throttledCacheState[key] = entry;
+	}
+	entry.val = val;
+	var elapsed = now - entry.lastWrite;
+	if (entry.lastWrite === 0 || elapsed >= interval) {
+		if (entry.timer) {
+			clearTimeout(entry.timer);
+			entry.timer = null;
+		}
+		entry.dirty = false;
+		entry.lastWrite = now;
+		cacheSet(key, val);
+		return;
+	}
+	entry.dirty = true;
+	if (!entry.timer) {
+		entry.timer = setTimeout(function () {
+			entry.timer = null;
+			if (entry.dirty) {
+				entry.dirty = false;
+				entry.lastWrite = Date.now();
+				cacheSet(key, entry.val);
+			}
+		}, interval - elapsed);
+	}
 }
 
 var _visibilityWatchers = [];
@@ -336,13 +433,11 @@ function card(title, body, opts) {
 	return E('section', attrs, kids);
 }
 
-/* Smooth cubic Bezier SVG sparkline with non-scaling strokes and crisp circular focus dot. */
-function sparkline(values, opts) {
+/* Compute sparkline geometry (shared between sparkline() and updateSparkline()). */
+function _sparklineGeometry(values, w, h, opts) {
 	opts = opts || {};
 	var pts = Array.isArray(values) ? values.filter(function (v) { return isFinite(Number(v)); }).map(Number) : [];
 	if (pts.length < 2) pts = [0, 0];
-	var w = 1000;
-	var h = Math.max(16, Number(opts.height) || 44);
 	var padY = Math.min(6, Math.max(4, Math.round(h * 0.12)));
 	var minV = opts.min != null ? opts.min : Math.min.apply(null, pts);
 	var maxV = opts.max != null ? opts.max : Math.max.apply(null, pts);
@@ -372,9 +467,24 @@ function sparkline(values, opts) {
 	var areaD = pathD + ' L' + coords[coords.length - 1][0].toFixed(1) + ',' + (h - 1) +
 		' L' + coords[0][0].toFixed(1) + ',' + (h - 1) + ' Z';
 	var last = coords[coords.length - 1];
-	var lastXPct = ((last[0] / w) * 100).toFixed(3) + '%';
-	var lastYPct = ((last[1] / h) * 100).toFixed(3) + '%';
-	var padYPct = ((padY / h) * 100).toFixed(2) + '%';
+	return {
+		coords: coords,
+		pathD: pathD,
+		areaD: areaD,
+		padY: padY,
+		last: last,
+		lastXPct: ((last[0] / w) * 100).toFixed(3) + '%',
+		lastYPct: ((last[1] / h) * 100).toFixed(3) + '%',
+		padYPct: ((padY / h) * 100).toFixed(2) + '%'
+	};
+}
+
+/* Smooth cubic Bezier SVG sparkline with non-scaling strokes and crisp circular focus dot. */
+function sparkline(values, opts) {
+	opts = opts || {};
+	var w = 1000;
+	var h = Math.max(16, Number(opts.height) || 44);
+	var geom = _sparklineGeometry(values, w, h, opts);
 	var gradId = 'bcm-grad-' + (++svgIdSeq);
 	var strokeColor = opts.color || 'var(--bcm-accent)';
 
@@ -392,15 +502,16 @@ function sparkline(values, opts) {
 		'aria-hidden': 'true'
 	}, [
 		defs,
-		svgEl('path', { d: areaD, fill: 'url(#' + gradId + ')' }),
+		svgEl('path', { d: geom.areaD, fill: 'url(#' + gradId + ')', 'data-bcm-role': 'area' }),
 		svgEl('path', {
-			d: pathD,
+			d: geom.pathD,
 			fill: 'none',
 			stroke: strokeColor,
 			'stroke-width': '1.75',
 			'stroke-linecap': 'round',
 			'stroke-linejoin': 'round',
-			'vector-effect': 'non-scaling-stroke'
+			'vector-effect': 'non-scaling-stroke',
+			'data-bcm-role': 'line'
 		})
 	]);
 
@@ -413,14 +524,75 @@ function sparkline(values, opts) {
 			svg,
 			E('span', {
 				'class': 'bcm-sparkline-guide',
-				style: 'left:' + lastXPct + ';top:' + padYPct + ';border-left-color:' + strokeColor
+				style: 'left:' + geom.lastXPct + ';top:' + geom.padYPct + ';border-left-color:' + strokeColor
 			}),
 			E('span', {
 				'class': 'bcm-sparkline-dot',
-				style: 'left:' + lastXPct + ';top:' + lastYPct + ';border-color:' + strokeColor
+				style: 'left:' + geom.lastXPct + ';top:' + geom.lastYPct + ';border-color:' + strokeColor
 			})
 		])
 	]);
+}
+
+/* Update an existing sparkline (<svg> with polyline/polygon or ui.sparkline() node) in place. */
+function updateSparkline(targetEl, pts, opts) {
+	if (!targetEl)
+		return false;
+	var isSvg = targetEl.tagName && String(targetEl.tagName).toLowerCase() === 'svg';
+	var svg = isSvg ? targetEl : (targetEl.querySelector ? targetEl.querySelector('svg') : null);
+	if (!svg)
+		return false;
+
+	var vb = String(svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/);
+	var w = (vb.length >= 4 && Number(vb[2]) > 0) ? Number(vb[2]) : 1000;
+	var h = (vb.length >= 4 && Number(vb[3]) > 0) ? Number(vb[3]) : 44;
+	var geom = _sparklineGeometry(pts, w, h, opts);
+	var updated = false;
+
+	var poly = svg.querySelector('polyline');
+	var areaPoly = svg.querySelector('polygon');
+	if (poly || areaPoly) {
+		var ptsStr = geom.coords.map(function (c) {
+			return c[0].toFixed(1) + ',' + c[1].toFixed(1);
+		}).join(' ');
+		if (poly) {
+			poly.setAttribute('points', ptsStr);
+			updated = true;
+		}
+		if (areaPoly) {
+			var first = geom.coords[0];
+			var last = geom.last;
+			areaPoly.setAttribute('points',
+				ptsStr + ' ' + last[0].toFixed(1) + ',' + (h - 1) + ' ' + first[0].toFixed(1) + ',' + (h - 1));
+			updated = true;
+		}
+	}
+
+	var linePath = svg.querySelector('path[data-bcm-role="line"]');
+	var areaPath = svg.querySelector('path[data-bcm-role="area"]');
+	if (linePath) {
+		linePath.setAttribute('d', geom.pathD);
+		updated = true;
+	}
+	if (areaPath) {
+		areaPath.setAttribute('d', geom.areaD);
+		updated = true;
+	}
+
+	var wrap = isSvg ? targetEl.parentNode : targetEl;
+	if (wrap && wrap.querySelector) {
+		var guide = wrap.querySelector('.bcm-sparkline-guide');
+		var dotEl = wrap.querySelector('.bcm-sparkline-dot');
+		if (guide) {
+			guide.style.left = geom.lastXPct;
+			guide.style.top = geom.padYPct;
+		}
+		if (dotEl) {
+			dotEl.style.left = geom.lastXPct;
+			dotEl.style.top = geom.lastYPct;
+		}
+	}
+	return updated;
 }
 
 /* Capacity / progress bar with true 45-degree diagonal hatch on remaining track. */
@@ -855,8 +1027,10 @@ function dualChart(seriesA, seriesB, opts) {
 
 return baseclass.extend({
 	loadCss: loadCss,
+	debounce: debounce,
 	cacheGet: cacheGet,
 	cacheSet: cacheSet,
+	cacheSetThrottled: cacheSetThrottled,
 	onVisible: onVisible,
 	icon: icon,
 	dot: dot,
@@ -866,6 +1040,7 @@ return baseclass.extend({
 	header: header,
 	card: card,
 	sparkline: sparkline,
+	updateSparkline: updateSparkline,
 	capacityBar: capacityBar,
 	stackedBar: stackedBar,
 	dualChart: dualChart,

@@ -110,11 +110,116 @@ function write_str(path, val) {
 	return n != null && n > 0;
 }
 
+function is_uint_str(s) {
+	let n = length(s);
+	if (n == 0)
+		return false;
+	for (let i = 0; i < n; i++) {
+		let c = ord(s, i);
+		if (c < 48 || c > 57)
+			return false;
+	}
+	return true;
+}
+
+function is_int_str(s) {
+	let n = length(s);
+	if (n == 0)
+		return false;
+	let i = 0;
+	if (ord(s, 0) == 45) {
+		if (n == 1)
+			return false;
+		i = 1;
+	}
+	for (; i < n; i++) {
+		let c = ord(s, i);
+		if (c < 48 || c > 57)
+			return false;
+	}
+	return true;
+}
+
+function split_ws(line) {
+	let out = [];
+	if (!line)
+		return out;
+	let n = length(line);
+	let i = 0;
+	while (i < n) {
+		while (i < n) {
+			let c = ord(line, i);
+			if (c != 32 && c != 9 && c != 13 && c != 10)
+				break;
+			i++;
+		}
+		if (i >= n)
+			break;
+		let start = i;
+		while (i < n) {
+			let c = ord(line, i);
+			if (c == 32 || c == 9 || c == 13 || c == 10)
+				break;
+			i++;
+		}
+		push(out, substr(line, start, i - start));
+	}
+	return out;
+}
+
+let static_caps_cache = null;
+function get_static_caps() {
+	if (static_caps_cache)
+		return static_caps_cache;
+	let cpuinfo = read_str('/proc/cpuinfo') || '';
+	let crypto = read_str('/proc/crypto') || '';
+	let krel = read_str('/proc/sys/kernel/osrelease') || '';
+	let mod_dir = length(krel) ? ('/lib/modules/' + krel) : null;
+	let has_aes_ce = index(cpuinfo, 'aes') >= 0 && index(cpuinfo, 'pmull') >= 0;
+	let has_chacha = index(crypto, 'chacha20poly1305') >= 0 ||
+		index(crypto, 'chacha20') >= 0 ||
+		!!fs.stat('/sys/module/libchacha20poly1305');
+	let pmu_avail = !!fs.stat('/sys/bus/event_source/devices/armv8_cortex_a53');
+	let urngd_present = !!fs.stat('/sbin/urngd');
+	let mihomo_bin = !!fs.stat('/usr/bin/mihomo') || !!fs.stat('/usr/sbin/mihomo');
+	let dt_present = is_dir(VOICE_DT_PATH);
+	let compat = dt_present ? fs.readfile(VOICE_DT_PATH + '/compatible') : null;
+	if (compat) {
+		let parts = filter(split(compat, '\x00'), x => length(x) > 0);
+		compat = join(', ', parts);
+	}
+	let dt_status = dt_present ? read_str(VOICE_DT_PATH + '/status') : null;
+	if (dt_status) {
+		let zpos = index(dt_status, '\x00');
+		if (zpos >= 0)
+			dt_status = substr(dt_status, 0, zpos);
+	}
+	let spi_ctrl = is_dir('/sys/bus/platform/devices/ff801000.spi') || is_dir('/sys/class/spi_master/spi0');
+	let cal_present = !!fs.stat(BOB_CAL_PATH);
+	static_caps_cache = {
+		has_aes_ce,
+		has_chacha,
+		pmu_avail,
+		urngd_present,
+		mihomo_bin,
+		mod_dir,
+		dt_present,
+		compat: compat || 'brcm,bcm6856-fxs, silabs,si32192',
+		dt_status: dt_status || 'absent',
+		spi_ctrl: spi_ctrl ? 'ff801000.spi (HSSPI)' : 'unavailable',
+		cal_present,
+		fw_size_cache: {}
+	};
+	return static_caps_cache;
+}
+
 function parse_num(s) {
 	if (s == null)
 		return 0;
+	if (type(s) == 'int')
+		return s;
 	let str = trim('' + s);
-	if (match(str, /^0[xX][0-9a-fA-F]+$/))
+	if (length(str) > 2 && ord(str, 0) == 48 && (ord(str, 1) == 120 || ord(str, 1) == 88))
 		return hex(str);
 	return int(str) || 0;
 }
@@ -127,7 +232,7 @@ export function parse_int_range(v, min_v, max_v) {
 		n = v;
 	} else {
 		let s = trim('' + v);
-		if (!match(s, /^-?[0-9]+$/))
+		if (!is_int_str(s))
 			return null;
 		n = int(s);
 	}
@@ -144,16 +249,32 @@ function parse_kv(text) {
 	let out = {};
 	if (!text)
 		return out;
-	for (let tok in split(replace(text, /[\r\n]+/g, ' '), /\s+/)) {
-		let idx = index(tok, '=');
-		if (idx <= 0)
+	let n = length(text);
+	let i = 0;
+	while (i < n) {
+		while (i < n) {
+			let c = ord(text, i);
+			if (c != 32 && c != 9 && c != 13 && c != 10)
+				break;
+			i++;
+		}
+		if (i >= n)
+			break;
+		let start = i;
+		let eq = -1;
+		while (i < n) {
+			let c = ord(text, i);
+			if (c == 32 || c == 9 || c == 13 || c == 10)
+				break;
+			if (c == 61 && eq < 0)
+				eq = i;
+			i++;
+		}
+		if (eq <= start)
 			continue;
-		let k = substr(tok, 0, idx);
-		let v = substr(tok, idx + 1);
-		if (match(v, /^[0-9]+$/))
-			out[k] = int(v);
-		else
-			out[k] = v;
+		let k = substr(text, start, eq - start);
+		let v = substr(text, eq + 1, i - eq - 1);
+		out[k] = is_uint_str(v) ? int(v) : v;
 	}
 	return out;
 }
@@ -178,7 +299,8 @@ function read_net_ports() {
 		return ports;
 
 	for (let name in sort(dirs)) {
-		if (!match(name, /^(eth|lan|wan|pon)/))
+		let pfx = substr(name, 0, 3);
+		if (pfx != 'eth' && pfx != 'lan' && pfx != 'wan' && pfx != 'pon')
 			continue;
 		let p = SYS_NET + '/' + name;
 		let oper = read_str(p + '/operstate');
@@ -195,7 +317,7 @@ function read_net_ports() {
 			name,
 			operstate: oper || 'unknown',
 			carrier: carrier == '1',
-			speed_mbps: speed != null && match(speed, /^[0-9]+$/) ? int(speed) : null,
+			speed_mbps: speed != null && is_uint_str(speed) ? int(speed) : null,
 			duplex: duplex || null,
 			rx_bytes: rx_bytes != null ? int(rx_bytes) : 0,
 			tx_bytes: tx_bytes != null ? int(tx_bytes) : 0,
@@ -260,7 +382,7 @@ function mw_to_dbm(mw) {
 	return sign * int(sign * dbm * 100.0 + 0.5) / 100.0;
 }
 
-export function fastpath_status() {
+export function fastpath_status(include_raw) {
 	let avail = is_dir(SYS_XRDP);
 	let fw_source = avail ? (read_str(SYS_XRDP + '/fw_source') || 'none') : 'unavailable';
 	let offload_en = avail ? (read_str(SYS_XRDP + '/offload_enabled') == '1') : false;
@@ -268,13 +390,12 @@ export function fastpath_status() {
 	let stats_kv = parse_kv(stats_raw);
 	let policy_raw = avail ? read_str(SYS_XRDP + '/fp_policy') : null;
 	let policy = policy_raw != null ? parse_num(policy_raw) : parse_num(stats_kv.policy || '0x5');
-	return {
+	let out = {
 		available: avail,
 		enabled: offload_en,
 		fw_source,
 		core0_ctrl: avail ? read_str(SYS_XRDP + '/core0_ctrl') : null,
 		core0_pc: avail ? read_str(SYS_XRDP + '/core0_pc') : null,
-		raw: stats_raw,
 		enable: stats_kv.enable ?? 0,
 		init_done: stats_kv.init_done ?? 0,
 		policy,
@@ -299,37 +420,42 @@ export function fastpath_status() {
 		tcam_direct: stats_kv.tcam_direct ?? 0,
 		tcam_qos: stats_kv.tcam_qos ?? 0
 	};
+	if (include_raw !== false)
+		out.raw = stats_raw;
+	return out;
 };
 
 function find_xrdp_irq_affinity() {
 	let intr = read_str('/proc/interrupts');
 	if (intr) {
-		for (let line in split(intr, /\n/)) {
-			let m = match(line, /^[ \t]*([0-9]+):.*(bcm6856[_-]xrdp|xrdp)/);
-			if (m) {
-				let aff = read_str('/proc/irq/' + m[1] + '/smp_affinity_list');
-				if (aff)
-					return aff;
+		for (let line in split(intr, '\n')) {
+			if (index(line, 'xrdp') < 0)
+				continue;
+			let colon = index(line, ':');
+			if (colon > 0) {
+				let irq = trim(substr(line, 0, colon));
+				if (is_uint_str(irq)) {
+					let aff = read_str('/proc/irq/' + irq + '/smp_affinity_list');
+					if (aff)
+						return aff;
+				}
 			}
 		}
 	}
 	return '0-1';
 }
 
-export function proxy_status(fp_in, natc_kv_in, cpuinfo_in) {
-	let fp = fp_in || fastpath_status();
+export function proxy_status(fp_in, natc_kv_in) {
+	let fp = fp_in || fastpath_status(false);
 	let natc_kv = natc_kv_in || (is_dir(SYS_ROOT) ? parse_kv(read_str(SYS_ROOT + '/natc_status')) : {});
+	let caps = get_static_caps();
 	let mods = read_str('/proc/modules') || '';
-	let cpuinfo = (cpuinfo_in != null) ? cpuinfo_in : (read_str('/proc/cpuinfo') || '');
 	let cc = read_str('/proc/sys/net/ipv4/tcp_congestion_control') || 'cubic';
 	let rmem = int(read_str('/proc/sys/net/core/rmem_max') || 0);
 	let irq_aff = find_xrdp_irq_affinity();
-	let krel = read_str('/proc/sys/kernel/osrelease') || '';
-	let mod_dir = length(krel) ? ('/lib/modules/' + krel) : null;
+	let mod_dir = caps.mod_dir;
 	let tproxy_ready = index(mods, 'nft_tproxy') >= 0 || (mod_dir != null && !!fs.stat(mod_dir + '/nft_tproxy.ko'));
 	let socket_ready = index(mods, 'nft_socket') >= 0 || (mod_dir != null && !!fs.stat(mod_dir + '/nft_socket.ko'));
-	let aes_ce = index(cpuinfo, 'aes') >= 0 && index(cpuinfo, 'pmull') >= 0;
-	let mihomo_bin = !!fs.stat('/usr/bin/mihomo') || !!fs.stat('/usr/sbin/mihomo');
 	let direct_pkts = (fp.hits || 0) + (fp.v6_hits || 0);
 	let proxy_pkts = (fp.fakeip || 0) + (fp.quic_drop || 0);
 	let total_cls = direct_pkts + proxy_pkts;
@@ -348,29 +474,20 @@ export function proxy_status(fp_in, natc_kv_in, cpuinfo_in) {
 		tcp_cc: cc,
 		rmem_max: rmem,
 		rx_irq_affinity: irq_aff,
-		arm_aes_ce: aes_ce,
-		mihomo_installed: mihomo_bin
+		arm_aes_ce: caps.has_aes_ce,
+		mihomo_installed: caps.mihomo_bin
 	};
 };
 
 export function voice_status() {
-	let dt_present = is_dir(VOICE_DT_PATH);
-	let compat = dt_present ? fs.readfile(VOICE_DT_PATH + '/compatible') : null;
-	let dt_status = dt_present ? read_str(VOICE_DT_PATH + '/status') : null;
-	if (compat) {
-		let parts = filter(split(compat, '\x00'), x => length(x) > 0);
-		compat = join(', ', parts);
-	}
-	if (dt_status)
-		dt_status = replace(dt_status, /\0+$/, '');
-	let spi_ctrl = is_dir('/sys/bus/platform/devices/ff801000.spi') || is_dir('/sys/class/spi_master/spi0');
+	let caps = get_static_caps();
 	let bound = is_dir(SYS_FXS);
 	return {
 		part: 'Si32192-FM1 (1-ch FXS ProSLIC)',
-		dt_present,
-		dt_compatible: compat || 'brcm,bcm6856-fxs, silabs,si32192',
-		dt_status: dt_status || 'absent',
-		spi_controller: spi_ctrl ? 'ff801000.spi (HSSPI)' : 'unavailable',
+		dt_present: caps.dt_present,
+		dt_compatible: caps.compat,
+		dt_status: caps.dt_status,
+		spi_controller: caps.spi_ctrl,
 		hsspi_cs: 'CS7 (ISI)',
 		reset_gpio: 24,
 		pcm_isi_gpios: [ 45, 46, 47, 75 ],
@@ -388,6 +505,7 @@ let i2c_optical_cache = null;
 let i2c_optical_ts = 0;
 
 export function optical_status(pon_opt_in, allow_i2c_fallback) {
+	let caps = get_static_caps();
 	let bob = {
 		part: 'GN28L97B (28L97B_XXPON)',
 		i2c_bus: 'i2c0 (0xff802100)',
@@ -397,7 +515,7 @@ export function optical_status(pon_opt_in, allow_i2c_fallback) {
 		pon_led_gpio: 17,
 		alarm_led_gpio: 13,
 		present: false,
-		calibration_present: !!fs.stat(BOB_CAL_PATH),
+		calibration_present: caps.cal_present,
 		temperature_c: null,
 		vcc_v: null,
 		bias_ma: null,
@@ -543,13 +661,15 @@ export function optical_status(pon_opt_in, allow_i2c_fallback) {
 	return bob;
 };
 
-export function block_status(name) {
+export function block_status(name, include_raw) {
 	let raw = read_debug(name);
-	return {
+	let out = {
 		available: raw != null,
-		raw: raw,
 		parsed: raw != null ? parse_kv(raw) : {}
 	};
+	if (include_raw !== false)
+		out.raw = raw;
+	return out;
 };
 
 function ensure_run_dir() {
@@ -611,43 +731,63 @@ function compute_core0_util(en, total_pkts) {
 function parse_cores_detail() {
 	let det = read_debug('cores_detail') || read_str(SYS_ROOT + '/cores_detail');
 	let map = {};
-	if (!det || match(det, /^mapped=0/))
+	if (!det || substr(det, 0, 8) == 'mapped=0')
 		return map;
-	for (let line in split(det, /\n/)) {
-		let m = match(line, /^core([0-9]+)\s+(.*)$/);
-		if (m) {
-			let kv = parse_kv(m[2]);
-			kv.id = int(m[1]);
-			map['' + kv.id] = kv;
-		}
+	for (let line in split(det, '\n')) {
+		if (substr(line, 0, 4) != 'core')
+			continue;
+		let sp = index(line, ' ');
+		if (sp <= 4)
+			continue;
+		let cid = substr(line, 4, sp - 4);
+		if (!is_uint_str(cid))
+			continue;
+		let kv = parse_kv(substr(line, sp + 1));
+		kv.id = int(cid);
+		map[cid] = kv;
 	}
 	return map;
 }
 
 export function core_status(fp_in, natc_en_in) {
 	let det_map = parse_cores_detail();
-	let raw = read_str(SYS_ROOT + '/cores_status');
-	let dbg = read_debug('rnr_cores');
-	let fp = fp_in || fastpath_status();
+	let fp = fp_in || fastpath_status(false);
 	let natc_en = (natc_en_in != null) ? natc_en_in : (read_str(SYS_ROOT + '/enable') == '1');
 	let base_map = {};
 
-	if (dbg) {
-		for (let line in split(dbg, /\n/)) {
-			let m = match(line, /^core([0-9]+):\s*(.*)$/);
-			if (m) {
-				let kv = parse_kv(m[2]);
-				kv.id = int(m[1]);
-				base_map['' + kv.id] = kv;
+	/* Skip redundant cores_status/rnr_cores reads when cores_detail is available */
+	if (length(keys(det_map)) == 0) {
+		let dbg = read_debug('rnr_cores');
+		if (dbg) {
+			for (let line in split(dbg, '\n')) {
+				if (substr(line, 0, 4) != 'core')
+					continue;
+				let colon = index(line, ':');
+				if (colon <= 4)
+					continue;
+				let cid = substr(line, 4, colon - 4);
+				if (!is_uint_str(cid))
+					continue;
+				let kv = parse_kv(substr(line, colon + 1));
+				kv.id = int(cid);
+				base_map[cid] = kv;
 			}
-		}
-	} else if (raw && !match(raw, /^mapped=0/)) {
-		for (let line in split(raw, /\n/)) {
-			let m = match(line, /^core([0-9]+)\s+(.*)$/);
-			if (m) {
-				let kv = parse_kv(m[2]);
-				kv.id = int(m[1]);
-				base_map['' + kv.id] = kv;
+		} else {
+			let raw = read_str(SYS_ROOT + '/cores_status');
+			if (raw && substr(raw, 0, 8) != 'mapped=0') {
+				for (let line in split(raw, '\n')) {
+					if (substr(line, 0, 4) != 'core')
+						continue;
+					let sp = index(line, ' ');
+					if (sp <= 4)
+						continue;
+					let cid = substr(line, 4, sp - 4);
+					if (!is_uint_str(cid))
+						continue;
+					let kv = parse_kv(substr(line, sp + 1));
+					kv.id = int(cid);
+					base_map[cid] = kv;
+				}
 			}
 		}
 	}
@@ -886,7 +1026,8 @@ export function unimac_status() {
 			{ port: 0, label: 'eth3', phy: 'EGPHY:1', mode: 'gmii-direct' },
 			{ port: 1, label: 'eth2', phy: 'EGPHY:2', mode: 'gmii-direct' },
 			{ port: 2, label: 'eth1', phy: 'EGPHY:3', mode: 'gmii-direct' },
-			{ port: 5, label: 'eth0', phy: 'SGMII:6 -> YT8821C:7', mode: 'hsgmii' }
+			{ port: 5, label: 'eth0', phy: 'SGMII:6 -> YT8821C:7', mode: 'hsgmii' },
+			{ port: 6, label: 'pon0', phy: 'PON MAC/SerDes', mode: 'pon' }
 		],
 		interfaces: ports
 	};
@@ -896,16 +1037,17 @@ const PORT_TO_IFACE = {
 	'0': 'eth3',
 	'1': 'eth2',
 	'2': 'eth1',
-	'5': 'eth0'
+	'5': 'eth0',
+	'6': 'pon0'
 };
 
 function parse_natc_ctrs(raw) {
 	let tables = [];
 	if (!raw)
 		return tables;
-	for (let line in split(raw, /\n/)) {
-		let cols = split(trim(line), /\s+/);
-		if (length(cols) < 6 || !match(cols[0], /^[0-9]+$/))
+	for (let line in split(raw, '\n')) {
+		let cols = split_ws(line);
+		if (length(cols) < 6 || !is_uint_str(cols[0]))
 			continue;
 		push(tables, {
 			tbl: int(cols[0]),
@@ -923,12 +1065,12 @@ function parse_flows(raw) {
 	let list = [];
 	if (!raw)
 		return list;
-	for (let line in split(raw, /\n/)) {
+	for (let line in split(raw, '\n')) {
 		line = trim(line);
 		if (!line)
 			continue;
 		let kv = parse_kv(line);
-		for (let tok in split(line, /\s+/)) {
+		for (let tok in split_ws(line)) {
 			if (index(tok, '->') > 0 && index(tok, '=') < 0) {
 				kv.tuple = tok;
 				break;
@@ -946,7 +1088,7 @@ function parse_ft_status(natc_kv) {
 	let mask_raw = natc_kv.ft_bound_mask != null ? natc_kv.ft_bound_mask : '0x0';
 	let mask = parse_num(mask_raw);
 	let ifaces = [];
-	for (let p in [ 5, 2, 1, 0 ]) {
+	for (let p in [ 6, 5, 2, 1, 0 ]) {
 		if (mask & (1 << p))
 			push(ifaces, PORT_TO_IFACE['' + p]);
 	}
@@ -968,45 +1110,27 @@ export function flows() {
 	};
 };
 
-export function stats() {
-	let sys_present = is_dir(SYS_ROOT);
-	let natc_kv = sys_present ? parse_kv(read_str(SYS_ROOT + '/natc_status')) : {};
-	let ctrs_raw = read_debug('natc_ctrs');
-	let ctrs = parse_natc_ctrs(ctrs_raw);
-	return {
-		ok: true,
-		natc: natc_kv,
-		ft: parse_ft_status(natc_kv),
-		natc_ctrs: ctrs_raw,
-		natc_ctrs_parsed: ctrs,
-		natc_ctrs_tbl0: length(ctrs) ? ctrs[0] : null,
-		natc_ctrs_tbl1: length(ctrs) > 1 ? ctrs[1] : null,
-		proxy: proxy_status(null, natc_kv),
-		qm: block_status('qm_status'),
-		fpm: block_status('fpm_status'),
-		cnpl: block_status('cnpl_status'),
-		qos: qos_status(),
-		hash: hash_status(),
-		sbpm: block_status('sbpm_status'),
-		tcam: block_status('tcam_status')
-	};
-};
-
 export function qos_status() {
 	let raw = is_dir(SYS_ROOT) ? read_str(SYS_ROOT + '/qos_policer') : null;
 	if (!raw)
 		return { ok: true, ready: false, ports: [] };
-	let lines = split(raw, /\n/);
+	let lines = split(raw, '\n');
 	let hdr = parse_kv(lines[0] || '');
 	let ports = [];
 	for (let i = 1; i < length(lines); i++) {
-		let m = match(lines[i], /^port([0-9]+)\s+(.*)$/);
-		if (!m)
+		let ln = lines[i];
+		if (substr(ln, 0, 4) != 'port')
 			continue;
-		let kv = parse_kv(m[2]);
+		let sp = index(ln, ' ');
+		if (sp <= 4)
+			continue;
+		let pid_s = substr(ln, 4, sp - 4);
+		if (!is_uint_str(pid_s))
+			continue;
+		let kv = parse_kv(substr(ln, sp + 1));
 		push(ports, {
-			port: int(m[1]),
-			ifname: kv.ifname || ('port' + m[1]),
+			port: int(pid_s),
+			ifname: kv.ifname || ('port' + pid_s),
 			enabled: int(kv.en || 0) == 1,
 			cir_kbps: int(kv.cir_kbps || 0),
 			pir_kbps: int(kv.pir_kbps || 0),
@@ -1039,9 +1163,9 @@ export function qos_status() {
 };
 
 export function set_qos_policer(port, cir_kbps, pir_kbps, burst_kb) {
-	let pid = parse_int_range(port, 0, 5);
+	let pid = parse_int_range(port, 0, 6);
 	if (pid == null)
-		return { ok: false, error: 'port out of range (0..5)' };
+		return { ok: false, error: 'port out of range (0..6)' };
 	let cir = (cir_kbps == null || cir_kbps === '') ? 0 : parse_int_range(cir_kbps, 0, 10000000);
 	if (cir == null)
 		return { ok: false, error: 'cir_kbps out of range (0..10000000)' };
@@ -1073,7 +1197,7 @@ export function cnpl_selftest() {
 	let raw = read_debug('cnpl_selftest');
 	if (raw == null)
 		return { ok: false, passed: false, output: 'cnpl_selftest debugfs unavailable' };
-	let passed = !!match(raw, /^PASS\b/);
+	let passed = substr(raw, 0, 4) == 'PASS';
 	return { ok: passed, passed, output: raw };
 };
 
@@ -1107,8 +1231,32 @@ export function hash_selftest() {
 	let raw = read_debug('hash_selftest');
 	if (raw == null)
 		return { ok: false, passed: false, output: 'hash_selftest debugfs unavailable' };
-	let passed = !!match(raw, /^PASS\b/);
+	let passed = substr(raw, 0, 4) == 'PASS';
 	return { ok: passed, passed, output: raw };
+};
+
+export function stats() {
+	let sys_present = is_dir(SYS_ROOT);
+	let natc_kv = sys_present ? parse_kv(read_str(SYS_ROOT + '/natc_status')) : {};
+	let ctrs_raw = read_debug('natc_ctrs');
+	let ctrs = parse_natc_ctrs(ctrs_raw);
+	return {
+		ok: true,
+		natc: natc_kv,
+		ft: parse_ft_status(natc_kv),
+		natc_ctrs: ctrs_raw,
+		natc_ctrs_parsed: ctrs,
+		natc_ctrs_tbl0: length(ctrs) ? ctrs[0] : null,
+		natc_ctrs_tbl1: length(ctrs) > 1 ? ctrs[1] : null,
+		proxy: proxy_status(null, natc_kv),
+		qm: block_status('qm_status'),
+		fpm: block_status('fpm_status'),
+		cnpl: block_status('cnpl_status'),
+		qos: qos_status(),
+		hash: hash_status(),
+		sbpm: block_status('sbpm_status'),
+		tcam: block_status('tcam_status')
+	};
 };
 
 export function selftest() {
@@ -1166,7 +1314,7 @@ export function host_path_status(fpm_raw_in) {
 		sbpm_gl_bac: '0x0'
 	};
 
-	for (let line in split(ports_raw, /\n/)) {
+	for (let line in split(ports_raw, '\n')) {
 		if (index(line, 'use_rx_irq=') >= 0) {
 			let kv = parse_kv(line);
 			hp.use_rx_irq = int(kv.use_rx_irq || 0) == 1;
@@ -1190,10 +1338,13 @@ export function host_path_status(fpm_raw_in) {
 		}
 	}
 
-	let m_ubus = match(rnr_raw, /UBUS_SLV\s+ISR=(0x[0-9a-fA-F]+)\s+ISM=(0x[0-9a-fA-F]+)\s+IER=(0x[0-9a-fA-F]+)/);
-	if (m_ubus) {
-		hp.ubus_slv_isr = m_ubus[1];
-		hp.ubus_slv_ier = m_ubus[3];
+	let u_idx = index(rnr_raw, 'UBUS_SLV');
+	if (u_idx >= 0) {
+		let u_end = index(rnr_raw, '\n', u_idx);
+		let u_line = u_end >= 0 ? substr(rnr_raw, u_idx, u_end - u_idx) : substr(rnr_raw, u_idx);
+		let ukv = parse_kv(u_line);
+		if (ukv.ISR) hp.ubus_slv_isr = '' + ukv.ISR;
+		if (ukv.IER) hp.ubus_slv_ier = '' + ukv.IER;
 	}
 
 	if (length(fpm_raw) > 0) {
@@ -1204,15 +1355,26 @@ export function host_path_status(fpm_raw_in) {
 			int(fkv.invalid_free || 0) + int(fkv.invalid_multi || 0);
 	}
 
-	let m_bac = match(sbpm_raw, /GL_BAC:\s*(0x[0-9a-fA-F]+)/);
-	if (m_bac)
-		hp.sbpm_gl_bac = m_bac[1];
+	let b_idx = index(sbpm_raw, 'GL_BAC:');
+	if (b_idx >= 0) {
+		let b_toks = split_ws(substr(sbpm_raw, b_idx + 7, 24));
+		if (length(b_toks) > 0)
+			hp.sbpm_gl_bac = b_toks[0];
+	}
 
 	return hp;
 };
 
-export function sys_status(cpuinfo_in, pon_opt_in) {
+function read_die_temp_c() {
+	let tz_temp = read_str('/sys/class/thermal/thermal_zone0/temp');
+	if (tz_temp != null && is_int_str(tz_temp))
+		return int(int(tz_temp) / 100.0 + 0.5) / 10.0;
+	return null;
+}
+
+export function sys_status(pon_opt_in) {
 	let sys_ok = is_dir(SYS_PLAT);
+	let caps = get_static_caps();
 	let pvt_raw = sys_ok ? (read_str(SYS_PLAT + '/pvt_status') || '') : '';
 	let bpcm_raw = sys_ok ? (read_str(SYS_PLAT + '/bpcm_status') || '') : '';
 	let cci_raw = sys_ok ? (read_str(SYS_PLAT + '/cci_status') || '') : '';
@@ -1222,7 +1384,7 @@ export function sys_status(cpuinfo_in, pon_opt_in) {
 	let led_raw = sys_ok ? (read_str(SYS_PLAT + '/hw_lan_leds') || '') : '';
 	let clk_raw = sys_ok ? (read_str(SYS_PLAT + '/cpu_clk_status') || '') : '';
 
-	/* 1. Thermals & voltage rails */
+	/* 1. Thermals & voltage rails (zero-regex fast parser) */
 	let die_mc = null;
 	let die_adc = null;
 	let rails = [];
@@ -1231,27 +1393,40 @@ export function sys_status(cpuinfo_in, pon_opt_in) {
 	let tz_temp = read_str('/sys/class/thermal/thermal_zone0/temp');
 	let tz_type = read_str('/sys/class/thermal/thermal_zone0/type');
 	let tz_gov = read_str('/sys/class/thermal/thermal_zone0/policy');
-	if (tz_temp != null && match(tz_temp, /^-?[0-9]+$/))
+	if (tz_temp != null && is_int_str(tz_temp))
 		die_mc = int(tz_temp);
 
-	for (let line in split(pvt_raw, /\n/)) {
-		let m_t = match(line, /^DieTemp:\s*(-?[0-9]+)\.([0-9]+)\s*C\s*\(adc=([0-9]+)\)/);
-		if (m_t) {
-			let sgn = substr(m_t[1], 0, 1) == '-' ? -1 : 1;
-			let w = int(m_t[1]);
-			let frac = int(substr(m_t[2] + '000', 0, 3));
-			die_mc = w * 1000 + sgn * frac;
-			die_adc = int(m_t[3]);
+	for (let line in split(pvt_raw, '\n')) {
+		let toks = split_ws(line);
+		let nt = length(toks);
+		if (nt < 3)
 			continue;
-		}
-		let m_v = match(line, /^([A-Za-z0-9_.]+)\s+([0-9]+)\s*mV\s*\(adc=([0-9]+)\)/);
-		if (m_v) {
-			let adc = int(m_v[3]);
+		let adc_pos = index(line, 'adc=');
+		if (adc_pos < 0)
+			continue;
+		let adc_end = index(line, ')', adc_pos + 4);
+		let adc_s = adc_end > adc_pos ? substr(line, adc_pos + 4, adc_end - adc_pos - 4) : substr(line, adc_pos + 4);
+		let adc = is_uint_str(adc_s) ? int(adc_s) : 0;
+		if (toks[0] == 'DieTemp:') {
+			let tval = toks[1];
+			let dot = index(tval, '.');
+			if (dot > 0) {
+				let whole_s = substr(tval, 0, dot);
+				let frac_s = substr(tval, dot + 1);
+				if (is_int_str(whole_s) && is_uint_str(frac_s)) {
+					let sgn = ord(whole_s, 0) == 45 ? -1 : 1;
+					let frac = int(substr(frac_s + '000', 0, 3));
+					die_mc = int(whole_s) * 1000 + sgn * frac;
+					die_adc = adc;
+				}
+			}
+		} else if (is_uint_str(toks[1]) && (toks[2] == 'mV' || substr(toks[2], 0, 2) == 'mV')) {
 			if (adc >= 32) {
+				let mv = int(toks[1]);
 				push(rails, {
-					name: m_v[1],
-					mv: int(m_v[2]),
-					v: int(int(m_v[2]) / 10.0 + 0.5) / 100.0,
+					name: toks[0],
+					mv,
+					v: int(mv / 10.0 + 0.5) / 100.0,
 					adc
 				});
 			}
@@ -1287,20 +1462,24 @@ export function sys_status(cpuinfo_in, pon_opt_in) {
 	if (bosa_mc != null && (max_mc == null || bosa_mc > max_mc))
 		max_mc = bosa_mc;
 
-	/* 2. 19-Domain BPCM Power Gating Table */
+	/* 2. 19-Domain BPCM Power Gating Table (zero-regex fast parser) */
 	let bpcm = [];
 	let dom_off = 0;
 	let gateable_total = 0;
 	let gateable_off = 0;
 
-	for (let line in split(bpcm_raw, /\n/)) {
-		let m = match(line, /^([a-z0-9_]+)\s+(0x[0-9a-fA-F]+)\s+zones=([0-9]+)\s+on=([0-9]+)\/([0-9]+)\s+z0=(0x[0-9a-fA-F]+)\s+gateable=([01])/);
-		if (!m)
+	for (let line in split(bpcm_raw, '\n')) {
+		let toks = split_ws(line);
+		if (length(toks) < 6 || substr(toks[1], 0, 2) != '0x')
 			continue;
-		let m_rnr = match(line, /rnr_en=([01])/);
-		let z_cnt = int(m[3]);
-		let on_cnt = int(m[4]);
-		let gateable = int(m[7]) == 1;
+		let kv = parse_kv(line);
+		if (kv.zones == null || kv.on == null || kv.gateable == null)
+			continue;
+		let z_cnt = int(kv.zones);
+		let on_s = '' + kv.on;
+		let sl = index(on_s, '/');
+		let on_cnt = sl > 0 ? int(substr(on_s, 0, sl)) : int(on_s);
+		let gateable = int(kv.gateable) == 1;
 		let is_on = (z_cnt == 0) ? true : (on_cnt > 0);
 		if (!is_on)
 			dom_off++;
@@ -1310,14 +1489,14 @@ export function sys_status(cpuinfo_in, pon_opt_in) {
 				gateable_off++;
 		}
 		push(bpcm, {
-			name: m[1],
-			dev: m[2],
+			name: toks[0],
+			dev: toks[1],
 			zones: z_cnt,
 			on_zones: on_cnt,
 			on: is_on,
-			z0: m[6],
+			z0: '' + (kv.z0 || '0x0'),
 			gateable,
-			rnr_en: m_rnr ? (int(m_rnr[1]) == 1) : null
+			rnr_en: kv.rnr_en != null ? (int(kv.rnr_en) == 1) : null
 		});
 	}
 
@@ -1327,15 +1506,7 @@ export function sys_status(cpuinfo_in, pon_opt_in) {
 	let dg_kv = parse_kv(dg_raw);
 	let led_kv = parse_kv(led_raw);
 
-	let pmu_avail = !!fs.stat('/sys/bus/event_source/devices/armv8_cortex_a53');
 	let hwrng_name = read_str('/sys/class/misc/hw_random/rng_current') || '';
-	let urngd_present = !!fs.stat('/sbin/urngd');
-	let crypto_raw = read_str('/proc/crypto') || '';
-	let cpu_raw = (cpuinfo_in != null) ? cpuinfo_in : (read_str('/proc/cpuinfo') || '');
-	let has_chacha = index(crypto_raw, 'chacha20poly1305') >= 0 ||
-		index(crypto_raw, 'chacha20') >= 0 ||
-		!!fs.stat('/sys/module/libchacha20poly1305');
-	let has_aes_ce = index(cpu_raw, 'aes') >= 0 && index(cpu_raw, 'pmull') >= 0;
 	let has_wdt0 = !!fs.stat('/dev/watchdog0');
 	let has_wdt1 = !!fs.stat('/dev/watchdog1');
 
@@ -1363,36 +1534,46 @@ export function sys_status(cpuinfo_in, pon_opt_in) {
 	};
 	if (length(clk_raw) > 0) {
 		cpu_clock.available = true;
-		for (let line in split(clk_raw, /\n/)) {
-			let m;
-			if ((m = match(line, /^measured_cpu_khz=([0-9]+)/))) {
-				cpu_clock.measured_khz = int(m[1]);
-			} else if ((m = match(line, /^biu_pll id=.*lock=([01])\s+byp=([01])/))) {
-				cpu_clock.lock = (m[1] == '1');
-				cpu_clock.bypass = (m[2] == '1');
-			} else if ((m = match(line, /^biu_pll vco_khz=([0-9]+)/))) {
-				cpu_clock.vco_khz = int(m[1]);
-			} else if ((m = match(line, /^biu_pll_ch0 en=[01]\s+mdiv=([0-9]+)\s+freq_khz=([0-9]+)/))) {
-				cpu_clock.ch0_mdiv = int(m[1]);
-				cpu_clock.ch0_khz = int(m[2]);
-				cpu_clock.active_mhz = int(int(m[2]) / 1000);
-			} else if ((m = match(line, /^biu_pll_ch2 en=[01]\s+mdiv=([0-9]+)\s+freq_khz=([0-9]+)/))) {
-				cpu_clock.ch2_mdiv = int(m[1]);
-				cpu_clock.ch2_khz = int(m[2]);
-			} else if ((m = match(line, /^biucfg_aux perm=(0x[0-9a-fA-F]+)/))) {
-				cpu_clock.biucfg_perm = m[1];
-			} else if ((m = match(line, /^pmc_maestro core_en=(0x[0-9a-fA-F]+).*state=([0-9]+)/))) {
-				cpu_clock.maestro_enabled = (parse_num(m[1]) != 0);
-				cpu_clock.maestro_state = int(m[2]);
+		for (let line in split(clk_raw, '\n')) {
+			if (!length(line))
+				continue;
+			let kv = parse_kv(line);
+			if (substr(line, 0, 17) == 'measured_cpu_khz=') {
+				cpu_clock.measured_khz = int(kv.measured_cpu_khz || 0);
+			} else if (substr(line, 0, 11) == 'biu_pll id=') {
+				cpu_clock.lock = (int(kv.lock || 0) == 1);
+				cpu_clock.bypass = (int(kv.byp || 0) == 1);
+			} else if (substr(line, 0, 16) == 'biu_pll vco_khz=') {
+				cpu_clock.vco_khz = int(kv.vco_khz || 0);
+			} else if (substr(line, 0, 12) == 'biu_pll_ch0 ') {
+				cpu_clock.ch0_mdiv = int(kv.mdiv || 0);
+				cpu_clock.ch0_khz = int(kv.freq_khz || 0);
+				cpu_clock.active_mhz = int(cpu_clock.ch0_khz / 1000);
+			} else if (substr(line, 0, 12) == 'biu_pll_ch2 ') {
+				cpu_clock.ch2_mdiv = int(kv.mdiv || 0);
+				cpu_clock.ch2_khz = int(kv.freq_khz || 0);
+			} else if (substr(line, 0, 11) == 'biucfg_aux ') {
+				cpu_clock.biucfg_perm = kv.perm ? ('' + kv.perm) : null;
+			} else if (substr(line, 0, 12) == 'pmc_maestro ') {
+				cpu_clock.maestro_enabled = (parse_num(kv.core_en) != 0);
+				cpu_clock.maestro_state = int(kv.state || 0);
 				cpu_clock.maestro_alive = cpu_clock.maestro_enabled && (cpu_clock.maestro_state == 6);
-			} else if ((m = match(line, /^swreg0_1\.0D .*dac=([0-9]+)\s+\(0x[0-9a-fA-F]+\)\s+target_mv=([0-9]+)\.([0-9]+)/))) {
-				cpu_clock.swreg_1p0d_dac = int(m[1]);
-				cpu_clock.swreg_1p0d_mv = int(m[2]) + int(substr(m[3] + '000', 0, 3)) / 1000.0;
-			} else if ((m = match(line, /^cpu_freq_ctrl user_mdiv0=([0-9]+)\s+active_mdiv0=([0-9]+)\s+therm_throttled=([01])/))) {
-				let um = int(m[1]);
+			} else if (substr(line, 0, 12) == 'swreg0_1.0D ') {
+				if (kv.dac != null)
+					cpu_clock.swreg_1p0d_dac = int(kv.dac);
+				if (kv.target_mv != null) {
+					let tm = '' + kv.target_mv;
+					let dot = index(tm, '.');
+					if (dot > 0)
+						cpu_clock.swreg_1p0d_mv = int(substr(tm, 0, dot)) + int(substr(substr(tm, dot + 1) + '000', 0, 3)) / 1000.0;
+					else
+						cpu_clock.swreg_1p0d_mv = int(tm);
+				}
+			} else if (substr(line, 0, 14) == 'cpu_freq_ctrl ') {
+				let um = int(kv.user_mdiv0 || 0);
 				if (um > 0 && cpu_clock.vco_khz)
 					cpu_clock.user_mhz = int(cpu_clock.vco_khz / (um * 1000));
-				cpu_clock.therm_throttled = (m[3] == '1');
+				cpu_clock.therm_throttled = (int(kv.therm_throttled || 0) == 1);
 			}
 		}
 	}
@@ -1451,17 +1632,17 @@ export function sys_status(cpuinfo_in, pon_opt_in) {
 			gpios: [ 53, 51, 48 ]
 		},
 		pmu: {
-			available: pmu_avail,
-			device: pmu_avail ? 'armv8_cortex_a53' : null,
-			counters: pmu_avail ? 7 : 0
+			available: caps.pmu_avail,
+			device: caps.pmu_avail ? 'armv8_cortex_a53' : null,
+			counters: caps.pmu_avail ? 7 : 0
 		},
 		rng: {
 			current: hwrng_name || 'iproc-rng200',
-			urngd_installed: urngd_present
+			urngd_installed: caps.urngd_present
 		},
 		crypto: {
-			aes_ce: has_aes_ce,
-			chacha20poly1305: has_chacha
+			aes_ce: caps.has_aes_ce,
+			chacha20poly1305: caps.has_chacha
 		},
 		watchdogs: {
 			wdt0: has_wdt0,
@@ -1791,7 +1972,7 @@ export function set_m2u_ctrl(cmd) {
 	if (!fs.stat(SYS_ROOT + '/m2u_status'))
 		return { ok: false, error: 'm2u_status sysfs unavailable' };
 	if (c != 'clear') {
-		let m = match(c, /^add[ \t]+([0-5])[ \t]+([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})[ \t]+([0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2})$/);
+		let m = match(c, /^add[ \t]+([0-6])[ \t]+([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})[ \t]+([0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2})$/);
 		if (!m)
 			return { ok: false, error: 'invalid M2U command' };
 		for (let i = 2; i <= 5; i++) {
@@ -1816,9 +1997,9 @@ function is_managed_tcam_rule(r) {
 		return false;
 	let slot = parse_int_range(r.slot, 0, 63);
 	let name = '' + (r.name || '');
-	if (slot != null && slot >= 32 && slot <= 63 && match(name, /^qos_/))
+	if (slot != null && slot >= 24 && slot <= 63)
 		return true;
-	if (slot != null && slot >= 24 && slot <= 31 && match(name, /^mwan_/))
+	if (substr(name, 0, 4) == 'qos_' || substr(name, 0, 5) == 'mwan_')
 		return true;
 	return false;
 }
@@ -1943,9 +2124,9 @@ export function tcam_add_rule(rule) {
 	let slot = -1;
 	let slot_omitted = (rule.slot == null || rule.slot === '' || rule.slot === -1 || trim('' + rule.slot) == '-1');
 	if (!slot_omitted) {
-		slot = parse_int_range(rule.slot, 0, 63);
+		slot = parse_int_range(rule.slot, 0, 23);
 		if (slot == null)
-			return { ok: false, error: 'slot out of range (0..63)' };
+			return { ok: false, error: 'slot out of range (manual slots 0..23; 24..63 reserved for Multi-WAN/QoS)' };
 	}
 	let before = tcam_status();
 	let used = {};
@@ -2009,9 +2190,9 @@ export function tcam_add_rule(rule) {
 export function tcam_del_rule(slot) {
 	if (!fs.stat(SYS_ROOT + '/tcam_rules'))
 		return { ok: false, error: 'tcam_rules sysfs unavailable' };
-	let s = parse_int_range(slot, 0, 63);
+	let s = parse_int_range(slot, 0, 23);
 	if (s == null)
-		return { ok: false, error: 'slot out of range (0..63)' };
+		return { ok: false, error: 'slot out of range (manual slots 0..23; 24..63 managed by Multi-WAN/QoS)' };
 	let ok = write_str(SYS_ROOT + '/tcam_rules', 'del ' + s);
 	let cur = uci.cursor();
 	cur.delete('bcm6856_rnr', 'tcam_s' + s);
@@ -2022,9 +2203,9 @@ export function tcam_del_rule(slot) {
 export function tcam_toggle_rule(slot, enabled) {
 	if (!fs.stat(SYS_ROOT + '/tcam_rules'))
 		return { ok: false, error: 'tcam_rules sysfs unavailable' };
-	let s = parse_int_range(slot, 0, 63);
+	let s = parse_int_range(slot, 0, 23);
 	if (s == null)
-		return { ok: false, error: 'slot out of range (0..63)' };
+		return { ok: false, error: 'slot out of range (manual slots 0..23; 24..63 managed by Multi-WAN/QoS)' };
 	let on = (enabled === true || enabled == '1' || enabled == 'true');
 	let ok = write_str(SYS_ROOT + '/tcam_rules', sprintf('toggle %d %d', s, on ? 1 : 0));
 	let cur = uci.cursor();
@@ -2091,10 +2272,13 @@ const CLUSTER_PROFILES = {
 	}
 };
 
-function bpcm_gate_core(cid, power_on) {
-	if (cid < 1 || cid >= 8 || !fs.stat(SYS_PLAT + '/bpcm_gate'))
+/* Detach datapath-coupled worker cores (7 RX RSS -> 3 RX DMA -> 1 TX QoS)
+ * BEFORE disabling offload_enabled / NATC enable so Core 0 host_bridge RX never bricks. */
+function detach_datapath_workers() {
+	if (!fs.stat(SYS_ROOT + '/core_ctrl'))
 		return;
-	write_str(SYS_PLAT + '/bpcm_gate', sprintf('xrdp_rc%d %s', cid, power_on ? 'on' : 'off'));
+	for (let cid in [ 7, 3, 1 ])
+		write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d idle', cid));
 }
 
 export function set_profile(name) {
@@ -2120,14 +2304,14 @@ export function set_profile(name) {
 	cur.set('bcm6856_rnr', 'proxy', 'drop_quic', spec.drop_quic ? '1' : '0');
 	cur.commit('bcm6856_rnr');
 
+	/* Kernel manages BPCM power under rnr->lock; idle in reverse (7..1) then start (1..7) */
+	for (let i = 6; i >= 0; i--) {
+		if (spec.cores[i] == 'idle')
+			write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d idle', i + 1));
+	}
 	for (let i = 0; i < 7; i++) {
-		let cid = i + 1;
-		let r = spec.cores[i];
-		if (r != 'idle')
-			bpcm_gate_core(cid, true);
-		write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d %s', cid, r));
-		if (r == 'idle')
-			bpcm_gate_core(cid, false);
+		if (spec.cores[i] != 'idle')
+			write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d %s', i + 1, spec.cores[i]));
 	}
 
 	if (is_dir(SYS_XRDP) && fs.stat(SYS_XRDP + '/fp_policy')) {
@@ -2140,34 +2324,7 @@ export function set_profile(name) {
 	return { ok: true, profile: p, cores: spec.cores, drop_quic: spec.drop_quic };
 };
 
-export function status() {
-	let sys_present = is_dir(SYS_ROOT);
-	let en = sys_present ? (read_str(SYS_ROOT + '/enable') == '1') : false;
-	let feat_str = sys_present ? read_str(SYS_ROOT + '/features') : '0x0';
-	let feat_mask = parse_num(feat_str);
-	let natc_raw = sys_present ? read_str(SYS_ROOT + '/natc_status') : null;
-	let natc_kv = parse_kv(natc_raw);
-	let ctrs_raw = read_debug('natc_ctrs');
-	let ctrs = parse_natc_ctrs(ctrs_raw);
-	let flows_raw = read_debug('flows');
-
-	let feats = [];
-	for (let f in FEATURES) {
-		push(feats, {
-			id: f.id,
-			bit: f.bit,
-			name: f.name,
-			desc: f.desc,
-			enabled: !!(feat_mask & (1 << f.bit))
-		});
-	}
-
-	let cur = uci.cursor();
-	let mode = cur.get('bcm6856_rnr', 'global', 'mode') || 'natc_fastpath';
-	let profile = cur.get('bcm6856_rnr', 'global', 'profile') || 'balanced';
-	let fp = fastpath_status();
-	let rnr_st = core_status(fp, en);
-
+function build_cluster_summary(rnr_st, fp) {
 	let online_cnt = 0;
 	let util_sum = 0.0;
 	let clock_mhz = 1400;
@@ -2197,18 +2354,181 @@ export function status() {
 	let avg_util = online_cnt > 0 ? (int((util_sum / online_cnt) * 10.0 + 0.5) / 10.0) : 0.0;
 
 	let fw_name = 'rnr_natc_fastpath.bin';
-	if (fp.fw_source && match(fp.fw_source, /([^\/]+\.bin)$/)) {
-		let m_fw = match(fp.fw_source, /([^\/]+\.bin)$/);
-		if (m_fw)
-			fw_name = m_fw[1];
+	if (fp.fw_source && index(fp.fw_source, '.bin') > 0)
+		fw_name = base_name(fp.fw_source);
+	let caps = get_static_caps();
+	let fw_bytes = caps.fw_size_cache[fw_name];
+	if (fw_bytes == null) {
+		let fw_stat = fs.stat('/lib/firmware/bcm6856/' + fw_name);
+		fw_bytes = (fw_stat && fw_stat.size) ? fw_stat.size : 4976;
+		caps.fw_size_cache[fw_name] = fw_bytes;
 	}
-	let fw_stat = fs.stat('/lib/firmware/bcm6856/' + fw_name);
-	let fw_bytes = (fw_stat && fw_stat.size) ? fw_stat.size : 4976;
 
-	/* Deduplicate shared reads across status sub-collectors */
-	let cpuinfo_shared = read_str('/proc/cpuinfo') || '';
+	return {
+		soc: 'BCM68560_B1',
+		arch: 'Runner GEN4 v41',
+		quads_total: 2,
+		cores_total: length(rnr_st.cores) || 8,
+		cores_online: online_cnt,
+		threads_per_core: 16,
+		threads_total: (length(rnr_st.cores) || 8) * 16,
+		threads_bound,
+		threads_ready,
+		threads_gated,
+		quads: [
+			{ id: 0, base: '0x82d08400', cores_online: q0_online, cores_total: 4, threads_bound: q0_bound, threads_total: 64, sram_kb: 202 },
+			{ id: 1, base: '0x82d09400', cores_online: q1_online, cores_total: 4, threads_bound: q1_bound, threads_total: 64, sram_kb: 202 }
+		],
+		clock_mhz,
+		fw_name,
+		fw_bytes,
+		fw_words: int(fw_bytes / 4),
+		sram_psram_kb: 256,
+		sram_imem_kb: 256,
+		sram_dmem_kb: 128,
+		sram_ctx_kb: 20,
+		sram_total_kb: 660,
+		ddr_fpm_mb: 32,
+		avg_util_pct: avg_util,
+		worker_ctrl_available: !!fs.stat(SYS_ROOT + '/core_ctrl')
+	};
+}
+
+export function status(scope) {
+	let sc = (scope != null && trim('' + scope) != '') ? trim('' + scope) : 'all';
+	let sys_present = is_dir(SYS_ROOT);
+
+	if (sc == 'sys') {
+		return {
+			ok: true,
+			driver_loaded: sys_present,
+			sys: sys_status()
+		};
+	}
+
+	if (sc == 'tcam') {
+		return {
+			ok: true,
+			driver_loaded: sys_present,
+			tcam: tcam_status()
+		};
+	}
+
+	let en = sys_present ? (read_str(SYS_ROOT + '/enable') == '1') : false;
+	let natc_raw = sys_present ? read_str(SYS_ROOT + '/natc_status') : null;
+	let natc_kv = parse_kv(natc_raw);
+	let ctrs_raw = read_debug('natc_ctrs');
+	let ctrs = parse_natc_ctrs(ctrs_raw);
+
+	if (sc == 'dashboard') {
+		let cur = uci.cursor();
+		let mode = cur.get('bcm6856_rnr', 'global', 'mode') || 'natc_fastpath';
+		let profile = cur.get('bcm6856_rnr', 'global', 'profile') || 'balanced';
+		let fp = fastpath_status(false);
+		let rnr_st = core_status(fp, en);
+		let die_c = read_die_temp_c();
+		return {
+			ok: true,
+			driver_loaded: sys_present,
+			enabled: en,
+			mode,
+			profile,
+			bench: bench_status(),
+			cluster: build_cluster_summary(rnr_st, fp),
+			fastpath: fp,
+			natc: natc_kv,
+			natc_ctrs_tbl0: length(ctrs) ? ctrs[0] : null,
+			runner: rnr_st,
+			qm: block_status('qm_status', false),
+			sbpm: block_status('sbpm_status', false),
+			unimac: { interfaces: read_net_ports() },
+			sys: { thermals: { die_temp_c: die_c } }
+		};
+	}
+
+	if (sc == 'offload') {
+		let feat_str = sys_present ? read_str(SYS_ROOT + '/features') : '0x0';
+		let feat_mask = parse_num(feat_str);
+		let feats = [];
+		for (let f in FEATURES) {
+			push(feats, {
+				id: f.id,
+				bit: f.bit,
+				name: f.name,
+				desc: f.desc,
+				enabled: !!(feat_mask & (1 << f.bit))
+			});
+		}
+		let fp = fastpath_status(false);
+		let flows_raw = read_debug('flows');
+		return {
+			ok: true,
+			driver_loaded: sys_present,
+			enabled: en,
+			feature_mask: sprintf('0x%08x', feat_mask),
+			features: feats,
+			fastpath: fp,
+			natc: natc_kv,
+			ft: parse_ft_status(natc_kv),
+			natc_ctrs_tbl0: length(ctrs) ? ctrs[0] : null,
+			natc_ctrs_tbl1: length(ctrs) > 1 ? ctrs[1] : null,
+			proxy: proxy_status(fp, natc_kv),
+			flows_parsed: parse_flows(flows_raw),
+			host_path: host_path_status()
+		};
+	}
+
+	if (sc == 'pipeline') {
+		let fpm_raw = read_debug('fpm_status');
+		let fpm_st = {
+			available: fpm_raw != null,
+			parsed: fpm_raw != null ? parse_kv(fpm_raw) : {}
+		};
+		let pon_opt_shared = read_str(SYS_PON + '/optical');
+		return {
+			ok: true,
+			driver_loaded: sys_present,
+			enabled: en,
+			natc: natc_kv,
+			ft: parse_ft_status(natc_kv),
+			natc_ctrs_tbl0: length(ctrs) ? ctrs[0] : null,
+			natc_ctrs_tbl1: length(ctrs) > 1 ? ctrs[1] : null,
+			qm: block_status('qm_status', false),
+			fpm: fpm_st,
+			cnpl: block_status('cnpl_status', false),
+			qos: qos_status(),
+			hash: hash_status(),
+			sbpm: block_status('sbpm_status', false),
+			tcam: block_status('tcam_status', false),
+			unimac: unimac_status(),
+			optical: optical_status(pon_opt_shared, pon_opt_shared == null),
+			voice: voice_status(),
+			host_path: host_path_status(fpm_raw || '')
+		};
+	}
+
+	/* Full status payload ('all' or unspecified) */
+	let feat_str = sys_present ? read_str(SYS_ROOT + '/features') : '0x0';
+	let feat_mask = parse_num(feat_str);
+	let flows_raw = read_debug('flows');
+	let feats = [];
+	for (let f in FEATURES) {
+		push(feats, {
+			id: f.id,
+			bit: f.bit,
+			name: f.name,
+			desc: f.desc,
+			enabled: !!(feat_mask & (1 << f.bit))
+		});
+	}
+
+	let cur = uci.cursor();
+	let mode = cur.get('bcm6856_rnr', 'global', 'mode') || 'natc_fastpath';
+	let profile = cur.get('bcm6856_rnr', 'global', 'profile') || 'balanced';
+	let fp = fastpath_status(true);
+	let rnr_st = core_status(fp, en);
 	let pon_opt_shared = read_str(SYS_PON + '/optical');
-	let fpm_st = block_status('fpm_status');
+	let fpm_st = block_status('fpm_status', true);
 
 	return {
 		ok: true,
@@ -2223,34 +2543,7 @@ export function status() {
 		m2u: m2u_status(),
 		feature_mask: sprintf('0x%08x', feat_mask),
 		features: feats,
-		cluster: {
-			soc: 'BCM68560_B1',
-			arch: 'Runner GEN4 v41',
-			quads_total: 2,
-			cores_total: length(rnr_st.cores) || 8,
-			cores_online: online_cnt,
-			threads_per_core: 16,
-			threads_total: (length(rnr_st.cores) || 8) * 16,
-			threads_bound,
-			threads_ready,
-			threads_gated,
-			quads: [
-				{ id: 0, base: '0x82d08400', cores_online: q0_online, cores_total: 4, threads_bound: q0_bound, threads_total: 64, sram_kb: 202 },
-				{ id: 1, base: '0x82d09400', cores_online: q1_online, cores_total: 4, threads_bound: q1_bound, threads_total: 64, sram_kb: 202 }
-			],
-			clock_mhz,
-			fw_name,
-			fw_bytes,
-			fw_words: int(fw_bytes / 4),
-			sram_psram_kb: 256,
-			sram_imem_kb: 256,
-			sram_dmem_kb: 128,
-			sram_ctx_kb: 20,
-			sram_total_kb: 660,
-			ddr_fpm_mb: 32,
-			avg_util_pct: avg_util,
-			worker_ctrl_available: !!fs.stat(SYS_ROOT + '/core_ctrl')
-		},
+		cluster: build_cluster_summary(rnr_st, fp),
 		fastpath: fp,
 		natc: natc_kv,
 		ft: parse_ft_status(natc_kv),
@@ -2258,23 +2551,23 @@ export function status() {
 		natc_ctrs_parsed: ctrs,
 		natc_ctrs_tbl0: length(ctrs) ? ctrs[0] : null,
 		natc_ctrs_tbl1: length(ctrs) > 1 ? ctrs[1] : null,
-		proxy: proxy_status(fp, natc_kv, cpuinfo_shared),
+		proxy: proxy_status(fp, natc_kv),
 		runner: rnr_st,
-		qm: block_status('qm_status'),
+		qm: block_status('qm_status', true),
 		fpm: fpm_st,
-		cnpl: block_status('cnpl_status'),
+		cnpl: block_status('cnpl_status', true),
 		qos: qos_status(),
 		hash: hash_status(),
-		sbpm: block_status('sbpm_status'),
-		tcam: block_status('tcam_status'),
+		sbpm: block_status('sbpm_status', true),
+		tcam: block_status('tcam_status', true),
 		flows: flows_raw,
 		flows_parsed: parse_flows(flows_raw),
 		unimac: unimac_status(),
 		phy: phy_status(),
-		optical: optical_status(pon_opt_shared, pon_opt_shared != null),
+		optical: optical_status(pon_opt_shared, pon_opt_shared == null),
 		voice: voice_status(),
 		host_path: host_path_status(fpm_st.raw),
-		sys: sys_status(cpuinfo_shared, pon_opt_shared)
+		sys: sys_status(pon_opt_shared)
 	};
 };
 
@@ -2293,10 +2586,22 @@ export function apply() {
 	}
 
 	write_str(SYS_ROOT + '/features', sprintf('0x%08x', mask));
-	write_str(SYS_ROOT + '/enable', en ? '1' : '0');
 
 	let fp_want = en && (mode != 'telemetry') && (mode != 'bridge') && (mode != 'host_bridge');
-	let fp_ok = is_dir(SYS_XRDP) ? write_str(SYS_XRDP + '/offload_enabled', fp_want ? '1' : '0') : false;
+	let fp_ok = false;
+
+	if (!fp_want) {
+		/* Safe disable order: detach workers (7->3->1) -> offload_enabled=0 -> enable */
+		detach_datapath_workers();
+		if (is_dir(SYS_XRDP))
+			fp_ok = write_str(SYS_XRDP + '/offload_enabled', '0');
+		write_str(SYS_ROOT + '/enable', en ? '1' : '0');
+	} else {
+		/* Safe enable order: enable=1 -> offload_enabled=1 */
+		write_str(SYS_ROOT + '/enable', '1');
+		if (is_dir(SYS_XRDP))
+			fp_ok = write_str(SYS_XRDP + '/offload_enabled', '1');
+	}
 
 	/* Apply Phase B Core 0 proxy/IPv6 policy flags */
 	if (is_dir(SYS_XRDP) && fs.stat(SYS_XRDP + '/fp_policy')) {
@@ -2310,8 +2615,9 @@ export function apply() {
 		write_str(SYS_XRDP + '/fp_policy', sprintf('0x%x', pval));
 	}
 
-	/* Restore persisted worker roles for isolated Cores 1..7 & BPCM-gate idle cores */
+	/* Restore persisted worker roles (kernel manages BPCM under rnr->lock) */
 	if (fs.stat(SYS_ROOT + '/core_ctrl')) {
+		let desired = {};
 		for (let c = 1; c < 8; c++) {
 			let r = cur.get('bcm6856_rnr', 'cores', 'core' + c) || 'idle';
 			let bound = CORE_BOUND_ROLE['' + c] || 'idle';
@@ -2319,19 +2625,24 @@ export function apply() {
 				if (LEGACY_ROLE_MAP[r] || r != bound)
 					r = bound;
 			}
-			if (r == 'idle') {
+			/* Keep datapath-coupled cores (1, 3, 7) idle when Core 0 fastpath is off */
+			if (!fp_want && (c == 1 || c == 3 || c == 7))
+				r = 'idle';
+			desired['' + c] = r;
+		}
+		for (let c = 7; c >= 1; c--) {
+			if (desired['' + c] == 'idle')
 				write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d idle', c));
-				bpcm_gate_core(c, false);
-			} else {
-				bpcm_gate_core(c, true);
-				write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d %s', c, r));
-			}
+		}
+		for (let c = 1; c < 8; c++) {
+			if (desired['' + c] != 'idle')
+				write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d %s', c, desired['' + c]));
 		}
 	}
 
-	/* Restore persisted CNPL hardware QoS port policers */
+	/* Restore persisted CNPL hardware QoS port policers (ports 0..6 including pon0) */
 	if (fs.stat(SYS_ROOT + '/qos_policer')) {
-		for (let p = 0; p < 6; p++) {
+		for (let p = 0; p < 7; p++) {
 			let cir = int(cur.get('bcm6856_rnr', 'qos', 'port' + p + '_cir') || 0);
 			let pir = int(cur.get('bcm6856_rnr', 'qos', 'port' + p + '_pir') || 0);
 			let burst = int(cur.get('bcm6856_rnr', 'qos', 'port' + p + '_burst') || 0);
@@ -2407,9 +2718,16 @@ export function set_core_role(core, role) {
 		let fp_en = (rstr == 'natc_fastpath');
 		cur.set('bcm6856_rnr', 'global', 'enabled', natc_en ? '1' : '0');
 		cur.commit('bcm6856_rnr');
-		write_str(SYS_ROOT + '/enable', natc_en ? '1' : '0');
-		if (is_dir(SYS_XRDP))
-			write_str(SYS_XRDP + '/offload_enabled', fp_en ? '1' : '0');
+		if (!fp_en) {
+			detach_datapath_workers();
+			if (is_dir(SYS_XRDP))
+				write_str(SYS_XRDP + '/offload_enabled', '0');
+			write_str(SYS_ROOT + '/enable', natc_en ? '1' : '0');
+		} else {
+			write_str(SYS_ROOT + '/enable', '1');
+			if (is_dir(SYS_XRDP))
+				write_str(SYS_XRDP + '/offload_enabled', '1');
+		}
 		return { ok: true, core: 0, role: rstr, message: 'Core 0 mode switched to ' + rstr };
 	}
 
@@ -2422,13 +2740,9 @@ export function set_core_role(core, role) {
 	if (!fs.stat(SYS_ROOT + '/core_ctrl'))
 		return { ok: false, error: 'core_ctrl sysfs unavailable' };
 
-	if (rstr != 'idle')
-		bpcm_gate_core(cid, true);
 	let ok = write_str(SYS_ROOT + '/core_ctrl', sprintf('role %d %s', cid, rstr));
 	if (!ok)
 		return { ok: false, core: cid, role: rstr, error: 'kernel rejected role assignment on Core ' + cid };
-	if (rstr == 'idle')
-		bpcm_gate_core(cid, false);
 
 	if (!cur.get('bcm6856_rnr', 'cores'))
 		cur.set('bcm6856_rnr', 'cores', 'cores');
@@ -2449,11 +2763,7 @@ export function core_action(core, action) {
 	if (!fs.stat(SYS_ROOT + '/core_ctrl'))
 		return { ok: false, core: cid, action: act, error: 'core_ctrl sysfs unavailable' };
 
-	if (act != 'halt')
-		bpcm_gate_core(cid, true);
 	let ok = write_str(SYS_ROOT + '/core_ctrl', sprintf('%s %d', act, cid));
-	if (act == 'halt' && ok)
-		bpcm_gate_core(cid, false);
 	if (act == 'selftest') {
 		let det = parse_cores_detail()['' + cid];
 		let passed = ok && det && int(det.test_pass || 0) == 1;
@@ -2496,14 +2806,11 @@ export function sleep_idle_cores() {
 
 	let det = parse_cores_detail();
 	let halted = [];
-	for (let c = 1; c < 8; c++) {
+	for (let c = 7; c >= 1; c--) {
 		let d = det['' + c];
-		if (d && d.role == 'idle') {
-			if (int(d.en || 0) == 1) {
-				write_str(SYS_ROOT + '/core_ctrl', sprintf('halt %d', c));
-				push(halted, c);
-			}
-			bpcm_gate_core(c, false);
+		if (d && d.role == 'idle' && int(d.en || 0) == 1) {
+			write_str(SYS_ROOT + '/core_ctrl', sprintf('halt %d', c));
+			push(halted, c);
 		}
 	}
 	write_str(SYS_ROOT + '/core_ctrl', 'sleep_idle');
@@ -2519,8 +2826,15 @@ export function set_enabled(en) {
 	cur.set('bcm6856_rnr', 'global', 'enabled', flag ? '1' : '0');
 	cur.commit('bcm6856_rnr');
 
-	let ok = write_str(SYS_ROOT + '/enable', flag ? '1' : '0');
-	let fp_ok = is_dir(SYS_XRDP) ? write_str(SYS_XRDP + '/offload_enabled', flag ? '1' : '0') : true;
+	let ok, fp_ok;
+	if (!flag) {
+		detach_datapath_workers();
+		fp_ok = is_dir(SYS_XRDP) ? write_str(SYS_XRDP + '/offload_enabled', '0') : true;
+		ok = write_str(SYS_ROOT + '/enable', '0');
+	} else {
+		ok = write_str(SYS_ROOT + '/enable', '1');
+		fp_ok = is_dir(SYS_XRDP) ? write_str(SYS_XRDP + '/offload_enabled', '1') : true;
+	}
 	return { ok: ok && fp_ok, enabled: flag, fastpath_enabled: flag && fp_ok };
 };
 
@@ -2571,12 +2885,16 @@ export function set_tx_quanta(args) {
 		return { ok: false, error: 'tx_quanta requires "default" or 8 queue values (q0..q7, e.g. 1 2 6 8 12 20 S32 S32)' };
 	let norm = [];
 	for (let t in toks) {
+		if (lc(t) == 'sp') {
+			push(norm, 'sp');
+			continue;
+		}
 		let m = match(t, /^([sS])?([0-9]+)$/);
 		if (!m)
 			return { ok: false, error: 'invalid tx_quanta token: ' + t };
-		let qn = parse_int_range(m[2], 1, 32);
+		let qn = parse_int_range(m[2], 1, 64);
 		if (qn == null)
-			return { ok: false, error: 'tx_quanta value out of range (1..32): ' + t };
+			return { ok: false, error: 'tx_quanta value out of range (1..64): ' + t };
 		push(norm, (m[1] ? 'S' : '') + qn);
 	}
 	let cmd = 'tx_quanta ' + join(' ', norm);

@@ -584,9 +584,12 @@ static void refresh_call(struct ua *u, const struct message *m)
 	}
 	char body[SDP_SIZE] = "", contact[SIP_HDR_MAX], uri[SIP_URI_MAX] = "";
 	struct sdp_media offer = d->media;
+	int crc = sip_header_get(m->raw, "Contact", contact, sizeof(contact));
 	if ((*m->body && !media(u, m, &offer)) ||
-	    (!sip_header_get(m->raw, "Contact", contact, sizeof(contact)) &&
-	     (sip_header_uri(contact, uri, sizeof(uri)) || strncasecmp(uri, "sip:", 4))) ||
+	    crc == -2 ||
+	    (crc == 0 && (sip_header_uri(contact, uri, sizeof(uri)) ||
+			  strncasecmp(uri, "sip:", 4) ||
+			  strpbrk(uri, " \t\r\n"))) ||
 	    ((reinvite || *m->body) && sdp_build_audio(body, sizeof(body), u->cfg.local_ip,
 		u->cfg.rtp_port, u->cfg.pcma, (uint32_t)u->now, &offer, u->cfg.event_pt) < 0)) {
 		reply(u, m, 488, "Not Acceptable Here", NULL, "");

@@ -13,7 +13,7 @@ PKG_MAINTAINER:=BCM685xx Open Source Enablement
 
 LUCI_TITLE:=LuCI BCM685xx IPTV
 LUCI_DESCRIPTION:=Broadcom BCM685xx IPTV control: routed/bridge/single-wire modes, carrier presets, Error-1302 anti-MAC-flap guard, 4 unicast proxy engines, batch M3U converter, omcproxy/igmpproxy orchestration, DHCP Option 60/61/121/249, and Runner Core 6 M2U offload
-LUCI_DEPENDS:=@TARGET_bcmbca +luci-base +luci-lib-bcm685xx-ui +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +bcm6856-rnr-offload +bcm685xx-iptv-msd +bcm685xx-iptv-m2u-joiner
+LUCI_DEPENDS:=@TARGET_bcmbca +luci-base +luci-lib-bcm685xx-ui +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +bcm6856-rnr-offload +bcm685xx-iptv-msd +bcm685xx-iptv-m2u-joiner +ip-bridge
 LUCI_PKGARCH:=all
 LUCI_MAINTAINER:=BCM685xx Open Source Enablement
 CONFIG_LUCI_CSSTIDY:=

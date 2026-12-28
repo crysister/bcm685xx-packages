@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "bcm6856_pon_crypto.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <time.h>
@@ -572,7 +573,12 @@ void pon_random_bytes(uint8_t *buf, size_t len)
 	if (fd >= 0) {
 		while (got < len) {
 			ssize_t n = read(fd, buf + got, len - got);
-			if (n <= 0)
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if (n == 0)
 				break;
 			got += (size_t)n;
 		}

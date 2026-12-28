@@ -21,6 +21,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kobject.h>
+#include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
@@ -363,8 +364,11 @@ struct bcm6856_bob_state {
 	bool laser_oe;
 	bool laser_tx_enabled;
 	bool rogue_onu;
+	bool rogue_latched;
 	bool rogue_latch_inhibit;
 	bool critical_alarm;
+	bool ddm_valid;
+	unsigned long last_ddm_jiffies;
 };
 
 struct bcm6856_serdes_state {
@@ -435,6 +439,8 @@ struct bcm6856_mac_state {
 	u8 ploam_ik[16];
 	u8 ploam_k2[16];
 	bool ploam_ik_valid;
+	u8 kek[16];
+	bool kek_valid;
 	u8 burst_profile_valid_mask;
 	u8 ploam_tx_seq;
 
@@ -442,6 +448,7 @@ struct bcm6856_mac_state {
 	u32 local_mpcp_tq;
 	u32 epon_fec_poll_ticks;
 	u32 mpcp_contention_streak;
+	unsigned long mpcp_last_gate_jiffies;
 	u16 llid_val[BCM6856_MAX_LLIDS];
 	bool llid_registered[BCM6856_MAX_LLIDS];
 	u64 llid_epoch[BCM6856_MAX_LLIDS];
@@ -550,6 +557,7 @@ struct bcm6856_vlan_rule {
 };
 
 struct bcm6856_pon_dev {
+	struct kref refcount;
 	struct device *dev;
 	struct platform_device *pdev;
 
@@ -729,6 +737,8 @@ void bcm6856_pon_push_oam_rx(struct bcm6856_pon_dev *pon,
 void bcm6856_pon_apply_carrier_locked(struct bcm6856_pon_dev *pon,
 				      bool up, u32 speed_mbps);
 void bcm6856_pon_sync_laser_gate_locked(struct bcm6856_pon_dev *pon);
+void bcm6856_pon_resolve_pending_gems_locked(struct bcm6856_pon_dev *pon,
+					     u16 alloc_id);
 
 /* bcm6856_pon_bob.c */
 s32 bcm6856_pon_uw01_to_mdbm(u16 raw_0p1uw);
@@ -772,6 +782,7 @@ int bcm6856_pon_ngpon_set_aes_key(struct bcm6856_pon_dev *pon, bool upstream,
 				  u8 key_idx, const u8 key[16]);
 int bcm6856_pon_ngpon_set_ploam_ik(struct bcm6856_pon_dev *pon,
 				   const u8 ik[16]);
+void bcm6856_pon_ngpon_enter_o7_locked(struct bcm6856_pon_dev *pon);
 void bcm6856_pon_ngpon_read_counters(struct bcm6856_pon_dev *pon);
 int bcm6856_pon_ngpon_set_loopback(struct bcm6856_pon_dev *pon,
 				   bool enable, u8 tcont_q);

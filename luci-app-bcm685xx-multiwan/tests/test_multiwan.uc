@@ -1911,5 +1911,45 @@ for (let i = 0; i < 6; i++)
 learn.sweep_learn_memory(mem_cap, 10000, true);
 assert_eq('s3_sweep_evicts_expired_ip_hosts', length(keys(mem_cap.ip_hosts)), 0);
 
+/* ===== 15. P1-1 pon0=port 6, P1-3 family=both IPv6, Perf-BE sysfs & combined nft JSON ===== */
+assert_eq('p1_pon0_port_to_iface', hw.PORT_TO_IFACE['6'], 'pon0');
+assert_eq('p1_pon0_iface_to_port', hw.IFACE_TO_PORT.pon0, 6);
+let natc_pon = hw.parse_natc_status('mapped=1 enabled=1 hw_en=1 ft_bindings=5 ft_bound_mask=0x67 active_flows=2 active_v4=2 active_v6=0\n');
+assert_true('p1_natc_ft_has_pon0', index(natc_pon.ft_interfaces, 'pon0') >= 0 && index(natc_pon.ft_interfaces, 'eth0') >= 0);
+let nf_pon = hw.parse_natc_flows('cookie=0000000077778888 tbl=0 idx=4 proto=6 192.168.1.10:55555->1.1.1.1:443 port=6 if=5 dmac=aa:bb:cc:dd:ee:04 snat=100.64.1.2:55555 dnat=0.0.0.0:0 vlan=41 vpop=0 pppoe=0 ttl_dec=1 nat_flags=0x03 flags=0x01 pkts=10 bytes=4000\n');
+assert_eq('p1_flow_port6_pon0', nf_pon.by_out.pon0, 1);
+let tcam_pon = hw.build_mwan_tcam_bypass_cmds({
+	global: { enabled: true },
+	rules: [{ id: 'r_pon_kill', enabled: true, family: 'ipv4', in_port: 'pon0', proto: 'tcp', dst_ip: '203.0.113.9/32', dst_port: '443', sticky: true, on_offline: 'reject' }]
+}, { rules: [] });
+assert_true('p1_tcam_pon0_port6', tcam_pon.count == 1 && index(tcam_pon.cmds[0], 'port=6') >= 0);
+
+let cfg_both_v6 = {
+	global: { enabled: true, uplink_dev: 'pon0' },
+	services: [{ id: 'wan1', enabled: true, type: 'internet', mode: 'pppoe', vid: '41', username: 'u', password: 'p' }],
+	port_binds: [], pools: [], ipsets: [],
+	rules: [
+		{ id: 'r_both_v6', enabled: true, family: 'both', src_ip: '240e:1234::/48', dst_ip: '2400:3200::/32', target: 'wan1' }
+	]
+};
+let c_both_v6 = topo.compile_topology(cfg_both_v6, base_env);
+assert_true('p1_3_topo_both_accepts_ipv6', c_both_v6.ok);
+let imp_both_v6 = autopilot.validate_import_json(sprintf('%J', {
+	schema: 'bcm685xx-multiwan-export/v2.4',
+	rules: [{ id: 'r_imp_v6', enabled: true, family: 'both', src_ip: '240e:1234::/48', dst_ip: '2400:3200::/32', target: 'wan1' }]
+}), 'merge_rules', cfg_both_v6);
+assert_true('p1_3_import_both_accepts_ipv6', imp_both_v6.ok && length(imp_both_v6.rules) == 1);
+
+let pon_sys = hw.parse_pon_sysfs(
+	'enabled=1 active_mode=xgpon onu_state=O5 onu_id=9 link_up=1 service_ready=1 los=0\n',
+	'rx_power_mdbm=-18540 tx_power_mdbm=2310 los=0\n',
+	'xgpon'
+);
+assert_true('perf_pon_sysfs_ok', pon_sys && pon_sys.mode == 'xgpon' && pon_sys.onu_id == 9 && pon_sys.omci_link_up === true && pon_sys.rx_power_dbm == -18.54 && pon_sys.tx_power_dbm == 2.31);
+
+let comb_ft = hw.parse_flowtables_combined_json('{"nftables":[{"flowtable":{"family":"inet","table":"fw4","name":"ft","flags":["offload"],"dev":["eth0","pon0"]}},{"flowtable":{"family":"bridge","table":"br","name":"bft","flags":["offload"],"dev":["eth1","pon0"]}}]}');
+assert_true('perf_combined_ft_inet_ok', comb_ft.inet.available && comb_ft.inet.hw_offload && index(comb_ft.inet.devices, 'pon0') >= 0);
+assert_true('perf_combined_ft_bridge_ok', comb_ft.bridge.available && comb_ft.bridge.hw_offload && index(comb_ft.bridge.devices, 'eth1') >= 0);
+
 print(sprintf('test_multiwan.uc: %d passed, %d failed\n', passed, failed));
 exit(failed == 0 ? 0 : 1);

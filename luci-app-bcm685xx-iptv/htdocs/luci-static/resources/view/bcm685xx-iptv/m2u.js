@@ -73,21 +73,72 @@ function validMac(s) {
 	return /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(s) && s.toLowerCase() !== '00:00:00:00:00:00';
 }
 
+var IPTV_OV_CACHE_KEY = 'bcm_iptv_ov_v1';
+
+function createSyncSwitch(initialOn, onToggle, label, disabled) {
+	var isOn = !!initialOn;
+	var isDis = !!disabled;
+	var labelSpan = E('span', {}, [String(label || '')]);
+	var btn = E('button', {
+		type: 'button',
+		role: 'switch',
+		'aria-checked': isOn ? 'true' : 'false',
+		disabled: isDis ? 'disabled' : null,
+		'class': 'bcm-switch' + (isOn ? ' is-on' : '') + (isDis ? ' is-disabled' : ''),
+		style: 'border:0;background:transparent;padding:0;font-family:inherit;color:var(--bcm-text);font-size:13px;'
+	}, [
+		E('span', { 'class': 'bcm-switch-track' }, [
+			E('span', { 'class': 'bcm-switch-thumb' })
+		]),
+		labelSpan
+	]);
+	function sync(nextOn, nextDis, nextLabel) {
+		isOn = !!nextOn;
+		isDis = !!nextDis;
+		btn.setAttribute('aria-checked', isOn ? 'true' : 'false');
+		btn.classList.toggle('is-on', isOn);
+		btn.classList.toggle('is-disabled', isDis);
+		btn.disabled = isDis;
+		if (nextLabel !== undefined)
+			labelSpan.textContent = String(nextLabel);
+	}
+	btn.addEventListener('click', function() {
+		if (isDis) return;
+		var next = !isOn;
+		sync(next, isDis);
+		if (onToggle) onToggle(next, btn, sync);
+	});
+	return { el: btn, sync: sync };
+}
+
 return view.extend({
 	load: function() {
-		return callSafe(callOverview);
+		ui.loadCss();
+		var cached = ui.cacheGet(IPTV_OV_CACHE_KEY, 300000);
+		if (cached && !cached.__rpcError)
+			return Promise.resolve({ data: cached, fromCache: true });
+		return callSafe(callOverview).then(function(res) {
+			if (res && !res.__rpcError)
+				ui.cacheSet(IPTV_OV_CACHE_KEY, res);
+			return { data: res, fromCache: false };
+		});
 	},
 
-	render: function(initial) {
+	render: function(loaded) {
+		var fromCache = !!(loaded && loaded.fromCache);
+		var initial = (loaded && loaded.data !== undefined) ? loaded.data : loaded;
 		var lastData = (initial && !initial.__rpcError) ? initial : null;
 		var prevPkts = null;
 		var lastPktDelta = null;
 		var joinerLoaded = false;
+		var joinerDirty = false;
 		var joinEnabled = false;
 		var groupList = [];
 		var pending = null;
 		var busy = false;
 		var rnrBusy = false;
+		var curCore6Active = false;
+		var curDriverLoaded = false;
 		var disposed = false;
 		var mounted = false;
 		var root = null;
@@ -104,7 +155,14 @@ return view.extend({
 		var rnrMsg = E('span', { 'class': 'bcm-row' });
 		var subMsg = E('span', { 'class': 'bcm-row' });
 		var joinerMsg = E('span', { 'class': 'bcm-row' });
-		var updatedBadge = E('span', { 'class': 'bcm-pill bcm-num' }, [_('Waiting')]);
+		var updatedBadge = E('span', { 'class': 'bcm-pill bcm-num' }, [_('Waiting', 'bcm685xx-iptv')]);
+		var headerBadgesHost = E('span', { 'class': 'bcm-row', style: 'gap:6px;flex-wrap:wrap' });
+		var headerMounted = false;
+		var lastHeaderBadgeSig = null;
+		var runnerCtrlMounted = false;
+		var core6NoticeEl = null;
+		var core6Switch = null;
+		var wakeSleepBtn = null;
 
 		var refreshBtn = ui.button(_('Refresh'), { icon: 'refresh', small: true });
 		var openRunnerLink = E('a', {
@@ -130,11 +188,13 @@ return view.extend({
 			if (busy) return;
 			busy = true;
 			dom.content(joinerMsg, [ui.pill(_('Applying'), '')]);
+			var rej = parseInt(inJoinRejoin.value, 10);
+			if (!isFinite(rej) || rej < 0) rej = 60;
 			callSafe(function() {
 				return callSetM2uConfig(
 					nextEnabled ? 1 : 0,
 					inJoinIf.value.trim(),
-					parseInt(inJoinRejoin.value, 10) || 60,
+					rej,
 					nextGroups
 				);
 			}).then(function(r) {
@@ -142,6 +202,7 @@ return view.extend({
 				if (r && r.ok) {
 					joinEnabled = nextEnabled;
 					groupList = nextGroups.slice();
+					joinerDirty = false;
 					dom.content(joinerMsg, [ui.pill(successMsg || _('Saved %d groups').format(r.count || groupList.length), 'ok')]);
 					renderJoinerSwitch();
 					renderGroupTable();
@@ -220,15 +281,23 @@ return view.extend({
 				? _('Updated %s · 4s refresh').format(lastUpdated.toLocaleTimeString())
 				: _('Awaiting initial read');
 
-			dom.content(headerHost, [ui.header(_('M2U Offload'), {
-				icon: 'cpu',
-				subtitle: _('BCM6856 Runner Core 6 (m2u_tunnel) hardware multicast-to-unicast offload, IGMP group keeper, and XRDP dataplane health.'),
-				badges: [
+			var hSig = (core6Active ? '1' : '0') + '|' + (eng.running ? '1' : '0');
+			if (lastHeaderBadgeSig !== hSig) {
+				lastHeaderBadgeSig = hSig;
+				dom.content(headerBadgesHost, [
 					ui.pill(core6Active ? _('Core 6: m2u_tunnel') : _('Core 6: Idle'), core6Active ? 'ok' : '', { dot: true }),
 					ui.pill(eng.running ? _('Joiner running') : _('Joiner stopped'), eng.running ? 'ok' : '')
-				],
-				actions: [updatedBadge, openRunnerLink, refreshBtn]
-			})]);
+				]);
+			}
+			if (!headerMounted) {
+				headerMounted = true;
+				dom.content(headerHost, [ui.header(_('M2U Offload'), {
+					icon: 'cpu',
+					subtitle: _('BCM6856 Runner Core 6 (m2u_tunnel) hardware multicast-to-unicast offload, IGMP group keeper, and XRDP dataplane health.'),
+					badges: [headerBadgesHost],
+					actions: [updatedBadge, openRunnerLink, refreshBtn]
+				})]);
+			}
 
 			var alerts = [];
 			if (!lastData)
@@ -289,9 +358,14 @@ return view.extend({
 				})
 			], 4)]);
 
+			curCore6Active = core6Active;
+			curDriverLoaded = !!runner.driver_loaded;
+
 			function toggleCore6(checked) {
-				if (rnrBusy) return;
+				if (rnrBusy || !curDriverLoaded) return;
 				rnrBusy = true;
+				if (core6Switch) core6Switch.sync(checked, true);
+				if (wakeSleepBtn) wakeSleepBtn.disabled = true;
 				dom.content(rnrMsg, [ui.pill(_('Applying'), '')]);
 				callSafe(function() { return callSetRunnerM2u(checked ? 1 : 0); }).then(function(r) {
 					rnrBusy = false;
@@ -307,33 +381,49 @@ return view.extend({
 				});
 			}
 
-			var wakeSleepBtn = ui.button(
-				core6Active ? _('Sleep Core 6 (BPCM Off)') : _('Wake Core 6 (m2u_tunnel)'),
-				{
-					kind: core6Active ? '' : 'primary',
-					icon: 'power',
-					small: true,
-					disabled: !L.hasViewPermission() || !runner.driver_loaded,
-					onClick: function() { toggleCore6(!core6Active); }
-				}
-			);
-
-			var ctrlNodes = [];
-			if (runner.driver_loaded && !core6Active) {
-				ctrlNodes.push(ui.notice(
+			if (!runnerCtrlMounted) {
+				runnerCtrlMounted = true;
+				core6NoticeEl = ui.notice(
 					_('Runner Core 6 (m2u_tunnel) boots BPCM power-gated OFF in the default balanced profile. Click Wake Core 6 or toggle below to power on hardware M2U offload.'),
 					'',
 					{ icon: 'power' }
-				));
+				);
+				core6Switch = createSyncSwitch(
+					core6Active,
+					function(on) { toggleCore6(on); },
+					_('Enable BCM6856 Runner Core 6 (m2u_tunnel hardware offload)'),
+					!L.hasViewPermission() || !curDriverLoaded
+				);
+				wakeSleepBtn = ui.button('', {
+					icon: 'power',
+					small: true,
+					disabled: !L.hasViewPermission() || !curDriverLoaded,
+					onClick: function() { toggleCore6(!curCore6Active); }
+				});
+				dom.content(runnerCtrlHost, [
+					core6NoticeEl,
+					E('div', { 'class': 'bcm-between', style: 'flex-wrap:wrap;gap:12px' }, [
+						core6Switch.el,
+						E('div', { 'class': 'bcm-row', style: 'gap:8px;flex-wrap:wrap' }, [rnrMsg, wakeSleepBtn])
+					])
+				]);
 			}
-			ctrlNodes.push(E('div', { 'class': 'bcm-between', style: 'flex-wrap:wrap;gap:12px' }, [
-				ui.toggleSwitch(core6Active, toggleCore6, {
-					label: _('Enable BCM6856 Runner Core 6 (m2u_tunnel hardware offload)'),
-					disabled: !L.hasViewPermission() || !runner.driver_loaded
-				}),
-				E('div', { 'class': 'bcm-row', style: 'gap:8px;flex-wrap:wrap' }, [rnrMsg, wakeSleepBtn])
-			]));
-			dom.content(runnerCtrlHost, ctrlNodes);
+
+			/* Sync persistent Core 6 notice, toggle switch & action button in place across 4s polls */
+			core6NoticeEl.style.display = (curDriverLoaded && !core6Active) ? '' : 'none';
+			if (!rnrBusy) {
+				core6Switch.sync(core6Active, !L.hasViewPermission() || !curDriverLoaded);
+				wakeSleepBtn.disabled = !L.hasViewPermission() || !curDriverLoaded;
+			}
+			wakeSleepBtn.classList.toggle('bcm-btn-primary', !core6Active);
+			var btnLbl = core6Active ? _('Sleep Core 6 (BPCM Off)') : _('Wake Core 6 (m2u_tunnel)');
+			var lblNode = wakeSleepBtn.lastChild;
+			if (lblNode && lblNode.nodeType === 3) {
+				if (lblNode.nodeValue !== btnLbl)
+					lblNode.nodeValue = btnLbl;
+			} else {
+				wakeSleepBtn.appendChild(document.createTextNode(btnLbl));
+			}
 
 			dom.content(runnerStatsHost, [ui.kpiGrid([
 				ui.kpiCard({ label: _('IPv4 Multicast'), value: m2uActive ? fmtInt(m2uHw.mcast_v4 || 0) : '-', sub: m2uActive ? (_('Last group') + ': ' + (m2uHw.last_grp || '-')) : '-' }),
@@ -370,13 +460,16 @@ return view.extend({
 			], 4)]);
 		}
 
-		function hydrateJoiner() {
+		function hydrateJoiner(isLive) {
 			var m2uCfg = (lastData && lastData.msd && lastData.msd.m2u) || {};
 			joinEnabled = !!m2uCfg.enabled;
 			inJoinIf.value = m2uCfg.ifname || '';
 			inJoinRejoin.value = String(m2uCfg.rejoin_sec != null ? m2uCfg.rejoin_sec : 60);
 			groupList = Array.isArray(m2uCfg.groups) ? m2uCfg.groups.slice() : [];
-			joinerLoaded = true;
+			if (isLive) {
+				joinerLoaded = true;
+				joinerDirty = false;
+			}
 			renderJoinerSwitch();
 			renderGroupTable();
 		}
@@ -390,10 +483,13 @@ return view.extend({
 				if (disposed || (mounted && root && !root.isConnected))
 					return;
 				if (res && !res.__rpcError) {
+					ui.cacheSet(IPTV_OV_CACHE_KEY, res);
 					lastData = res;
 					lastUpdated = new Date();
-					if (!joinerLoaded)
-						hydrateJoiner();
+					if (!joinerLoaded && !joinerDirty)
+						hydrateJoiner(true);
+					else if (!joinerLoaded)
+						joinerLoaded = true;
 				}
 				renderLive();
 			}).finally(function() {
@@ -402,6 +498,10 @@ return view.extend({
 			});
 			return pending;
 		}
+
+		[inJoinIf, inJoinRejoin].forEach(function(inp) {
+			inp.addEventListener('input', function() { joinerDirty = true; });
+		});
 
 		refreshBtn.addEventListener('click', refreshLive);
 
@@ -491,12 +591,14 @@ return view.extend({
 		});
 
 		if (lastData)
-			hydrateJoiner();
+			hydrateJoiner(!fromCache);
 		else {
 			renderJoinerSwitch();
 			renderGroupTable();
 		}
 		renderLive();
+		if (fromCache)
+			refreshLive();
 
 		root = ui.page([
 			headerHost,

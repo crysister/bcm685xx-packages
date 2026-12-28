@@ -4,6 +4,8 @@
 'require ui as luciUi';
 'require bcm685xx-multiwan.common as mw';
 
+var MW_POLICY_CACHE_KEY = 'bcm685xx_mwan_policy_v1';
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave: null,
@@ -11,7 +13,14 @@ return view.extend({
 
 	load: function() {
 		mw.ensureCss();
-		return Promise.all([ mw.callStatus(), mw.callAutopilotStatus() ]);
+		var cached = mw.readViewCache(MW_POLICY_CACHE_KEY, 300000);
+		if (cached && cached[0] && cached[0].ok)
+			return Promise.resolve([ cached[0], cached[1] || {}, true ]);
+		return Promise.all([ mw.callStatus(), mw.callAutopilotStatus() ]).then(function(pair) {
+			if (pair[0] && pair[0].ok)
+				mw.writeViewCache(MW_POLICY_CACHE_KEY, pair);
+			return [ pair[0], pair[1], false ];
+		});
 	},
 
 	sceneSvg: function(kind) {
@@ -793,6 +802,7 @@ return view.extend({
 		var self = this;
 		var st = (initial && initial[0]) || {};
 		var apData = (initial && initial[1]) || { ok: false, items: [], summary: {} };
+		var fromCache = !!(initial && initial[2]);
 		var appCatalogCache = null;
 		function withAppCatalog(cb) {
 			if (appCatalogCache) {
@@ -806,47 +816,65 @@ return view.extend({
 				cb({ categories: [], apps: [], app_count: 0 });
 			});
 		}
-		var cfg = (st && st.config) || {};
-		var g = cfg.global || {};
-		var services = cfg.services || [];
-		var pools = cfg.pools || [];
-		var rules = cfg.rules || [];
-		var ipsets = cfg.ipsets || [];
-		var ispDb = (st && st.isp_db) || [];
-		var presentPorts = (st && st.present_ports) || ['eth0', 'eth1', 'eth2', 'eth3'];
-		var wanUplinkPorts = (st && st.wan_uplink_ports) || [];
-		var routeSvcs = services.filter(function(s) { return mw.isRouteMode(s.mode); });
-		var activeRouteSvcs = routeSvcs.filter(function(s) { return s.enabled && s.defaultroute !== false; });
-		var unboundExisting = ((st && st.existing_wans) || []).filter(function(ew) { return !ew.bound_service_id; });
-		var svcNameMap = {};
-		services.forEach(function(s) { svcNameMap[s.id] = s.name || s.id; });
-		var poolNameMap = {};
-		pools.forEach(function(p) { poolNameMap[p.id] = p.name || p.id; });
+
+		var cfg, g, services, pools, rules, ipsets, ispDb, presentPorts, wanUplinkPorts;
+		var routeSvcs, activeRouteSvcs, unboundExisting, svcNameMap, poolNameMap;
+		function applyData(nextSt, nextAp) {
+			st = nextSt || {};
+			apData = nextAp || { ok: false, items: [], summary: {} };
+			cfg = (st && st.config) || {};
+			g = cfg.global || {};
+			services = cfg.services || [];
+			pools = cfg.pools || [];
+			rules = cfg.rules || [];
+			ipsets = cfg.ipsets || [];
+			ispDb = (st && st.isp_db) || [];
+			presentPorts = (st && st.present_ports) || ['eth0', 'eth1', 'eth2', 'eth3'];
+			wanUplinkPorts = (st && st.wan_uplink_ports) || [];
+			routeSvcs = services.filter(function(s) { return mw.isRouteMode(s.mode); });
+			activeRouteSvcs = routeSvcs.filter(function(s) { return s.enabled && s.defaultroute !== false; });
+			unboundExisting = ((st && st.existing_wans) || []).filter(function(ew) { return !ew.bound_service_id; });
+			svcNameMap = {};
+			services.forEach(function(s) { svcNameMap[s.id] = s.name || s.id; });
+			poolNameMap = {};
+			pools.forEach(function(p) { poolNameMap[p.id] = p.name || p.id; });
+		}
+		applyData(st, apData);
 
 		var curMode = mw.getUiMode(st);
 		var hasPending = false;
 		try { hasPending = window.sessionStorage.getItem('bcm685xx_mwan_pending') === '1'; } catch (e) {}
 
 		var markPending = function(dirty) {
+			hasPending = !!dirty;
 			try {
 				if (dirty) window.sessionStorage.setItem('bcm685xx_mwan_pending', '1');
 				else window.sessionStorage.removeItem('bcm685xx_mwan_pending');
 			} catch (e) {}
 		};
-		var reload = function(setDirty) {
-			if (setDirty === true) markPending(true);
-			else if (setDirty === false) markPending(false);
-			window.location.reload();
-		};
-		var doApply = function() {
-			markPending(false);
-			mw.runApply(function() { window.location.reload(); });
-		};
-
 		var rootSlot = E('div', { 'class': 'bcmmw' });
 		var proTab = 'rules';
 		var proTier = 't1';
 		var ruleQuery = '';
+
+		var reload = function(setDirty) {
+			if (setDirty === true) markPending(true);
+			else if (setDirty === false) markPending(false);
+			mw.clearViewCaches();
+			return Promise.all([ mw.callStatus(), mw.callAutopilotStatus() ]).then(function(pair) {
+				if (!rootSlot.isConnected)
+					return;
+				if (pair[0] && pair[0].ok) {
+					mw.writeViewCache(MW_POLICY_CACHE_KEY, pair);
+					applyData(pair[0], pair[1]);
+					renderAll(curMode);
+				}
+			}).catch(mw.showRpcError);
+		};
+		var doApply = function() {
+			markPending(false);
+			mw.runApply(function() { reload(false); });
+		};
 
 		function renderAll(mode) {
 			curMode = mode;
@@ -1032,7 +1060,7 @@ return view.extend({
 								}
 								markPending(false);
 								luciUi.addNotification(null, E('p', _('Scene activated:') + ' ' + mw.scenePresetLabel(res.preset)), 'info');
-								window.location.reload();
+								reload(false);
 							}, function(err) {
 								luciUi.hideModal();
 								luciUi.addNotification(null, E('p', String(err && err.message ? err.message : err)), 'error');
@@ -1091,7 +1119,7 @@ return view.extend({
 							E('div', { 'class': 'mw-hero-sub' },
 								_('Your multi-broadband traffic follows this smart scenario automatically, with Auto-Pilot optimizing popular apps in the background.')),
 							E('div', { 'class': 'mw-hero-pills' }, [
-								mw.badge(g.enabled ? _('Active') : _('Standby'), g.enabled ? 'good' : 'warn'),
+								mw.badge(g.enabled ? _('Active') : _('Standby', 'bcm685xx-multiwan'), g.enabled ? 'good' : 'warn'),
 								mw.badge(_('Active Broadband') + ': ' + activeRouteSvcs.length, activeRouteSvcs.length ? 'info' : ''),
 								mw.badge(g.autopilot_enabled ? _('Auto-Pilot On') : _('Auto-Pilot Off'), g.autopilot_enabled ? 'good' : '')
 							])
@@ -1704,7 +1732,7 @@ return view.extend({
 				}, [
 					E('span', { 'class': 'mw-tier-tag' }, 'TIER 3a/3b →'),
 					E('span', { 'class': 'mw-tier-name' }, _('Auto-Pilot & /24 Affinity')),
-					E('span', { 'class': 'mw-tier-meta' }, g.autopilot_enabled ? ((apSum.classified || 0) + ' ' + _('rules routed')) : _('Standby'))
+					E('span', { 'class': 'mw-tier-meta' }, g.autopilot_enabled ? ((apSum.classified || 0) + ' ' + _('rules routed')) : _('Standby', 'bcm685xx-multiwan'))
 				]),
 				E('button', {
 					'type': 'button',
@@ -1783,6 +1811,20 @@ return view.extend({
 		}
 
 		renderAll(curMode);
+		if (fromCache) {
+			Promise.all([ mw.callStatus(), mw.callAutopilotStatus() ]).then(function(pair) {
+				if (!rootSlot.isConnected || !pair[0] || !pair[0].ok)
+					return;
+				mw.writeViewCache(MW_POLICY_CACHE_KEY, pair);
+				if (document.body && document.body.classList.contains('modal-overlay-active'))
+					return;
+				var ae = document.activeElement;
+				if (ae && rootSlot.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA'))
+					return;
+				applyData(pair[0], pair[1]);
+				renderAll(curMode);
+			}, function() {});
+		}
 		return rootSlot;
 	}
 });

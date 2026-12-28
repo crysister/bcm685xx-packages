@@ -24,6 +24,11 @@ start_service() {
 }
 
 stop_service() {
+	if [ -w /sys/kernel/bcm6856_rnr/core_ctrl ]; then
+		for c in 7 3 1; do
+			echo "role $c idle" > /sys/kernel/bcm6856_rnr/core_ctrl 2>/dev/null || true
+		done
+	fi
 	if [ -w /sys/kernel/bcm6856_xrdp/offload_enabled ]; then
 		echo 0 > /sys/kernel/bcm6856_xrdp/offload_enabled 2>/dev/null || true
 	fi

@@ -46,6 +46,7 @@
 #define SYSFS_OMCI_LOOPBACK	"/sys/kernel/bcm6856_pon/omci_loopback"
 #define SYSFS_OAM_LOOPBACK	"/sys/kernel/bcm6856_pon/oam_loopback"
 #define SYSFS_SERVICE_READY	"/sys/kernel/bcm6856_pon/service_ready"
+#define SYSFS_DATAPATH_CTL	"/sys/kernel/bcm6856_pon/datapath_ctl"
 #define SYSFS_PON_ENABLED	"/sys/kernel/bcm6856_pon/enabled"
 #define SYSFS_EPON_DEREGISTER	"/sys/kernel/bcm6856_pon/epon_deregister"
 #define MAX_EVENT_LOG_BYTES	32768
@@ -370,6 +371,18 @@ static void load_uci_config(struct pon_daemon_config *cfg, const char *uci_path)
 			uint8_t omcc = 0;
 			if (parse_omcc_version(val, &omcc))
 				cfg->omcc_version = omcc;
+		} else if (strcmp(key, "omci_extended") == 0) {
+			cfg->omci_extended = parse_bool_val(val);
+		} else if (strcmp(key, "oam_auth_info") == 0) {
+			size_t vlen = strlen(val);
+			memset(cfg->oam_auth_info, 0, sizeof(cfg->oam_auth_info));
+			if (vlen == 20u && pon_decode_hex(val, cfg->oam_auth_info, 10u)) {
+				cfg->has_oam_auth_info = true;
+			} else if (vlen > 0) {
+				size_t cp = vlen > 10u ? 10u : vlen;
+				memcpy(cfg->oam_auth_info, val, cp);
+				cfg->has_oam_auth_info = true;
+			}
 		} else if (strcmp(key, "vendor_product_code") == 0) {
 			cfg->vendor_product_code = (uint16_t)strtoul(val, NULL, 0);
 		} else if (strcmp(key, "veip_entity_id") == 0) {
@@ -523,9 +536,12 @@ static void write_status_json(const struct daemon_ctx *d, bool running)
 	json_write_escaped(fp, (st->active_framing == OMCI_DEV_EXTENDED) ? "extended_0x0b" : "baseline_0x0a");
 	fprintf(fp,
 		",\n"
-		"  \"extended_supported\": true,\n"
+		"  \"extended_supported\": %s,\n"
+		"  \"ext_vlan_rules\": %u,\n"
 		"  \"omcc_version\": \"0x%02x\",\n"
 		"  \"olt_vendor\": ",
+		st->cfg.omci_extended ? "true" : "false",
+		(unsigned int)omci_ext_vlan_rule_count(st),
 		(unsigned int)st->cfg.omcc_version);
 	json_write_escaped(fp, st->olt_vendor);
 	fprintf(fp,
@@ -562,11 +578,13 @@ static void write_status_json(const struct daemon_ctx *d, bool running)
 		"    \"authenticated\": %s,\n"
 		"    \"msk_ready\": %s,\n"
 		"    \"ploam_ik_installed\": %s,\n"
+		"    \"kek_installed\": %s,\n"
 		"    \"broadcast_keys\": %u\n"
 		"  },\n",
 		st->me332.authenticated ? "true" : "false",
 		st->me332.msk_ready ? "true" : "false",
 		st->me332.ploam_ik_installed ? "true" : "false",
+		st->me332.kek_installed ? "true" : "false",
 		(unsigned int)omci_me332_bcast_key_count(st));
 
 	fprintf(fp, "  \"mcast_vlans\": [");
@@ -984,7 +1002,7 @@ static bool selftest_me332_suite(bool *t_cmac, bool *t_hmac, bool *t_msk_order,
 		req_len = build_ext_req(req, tcid++, OMCI_MT_SET, ME_ENH_SEC_CTL, 0, p, 36);
 		if (omci_process_frame(&s, req, req_len, resp, sizeof(resp), &rlen) &&
 		    s.me332.selected_algo == 2 && s.me332.onu_auth_res_len == 32) {
-			m2[0] = 0x01u;
+			m2[0] = 0x02u;
 			memcpy(&m2[1], s.me332.onu_chal, 48);
 			memcpy(&m2[49], olt_chal, 16);
 			memcpy(&m2[65], sn, 8);
@@ -2357,7 +2375,7 @@ static int run_daemon(struct daemon_ctx *d)
 	uint64_t omci_next_open = 0, oam_next_open = 0, last_flush = 0, last_status_write = 0;
 	bool last_svc_ready = false, status_dirty = false;
 	struct status_sig last_sig;
-	uint8_t rx[2048], tx[2048];
+	uint8_t rx[2048] = { 0 }, tx[2048] = { 0 };
 	size_t tx_len;
 
 	memset(&sa, 0, sizeof(sa));
@@ -2508,6 +2526,21 @@ static int run_daemon(struct daemon_ctx *d)
 						if (oam_process_frame(&d->oam, rx, (size_t)n, now,
 								      tx, sizeof(tx), &tx_len) &&
 						    tx_len > 0) {
+							/* Program EPON Triple Churning key into HW MAC BEFORE sending 0x01 reply */
+							uint8_t c_llid = 0, c_kidx = 0, c_key[3];
+							if (oam_consume_churn_key(&d->oam, &c_llid, &c_kidx, c_key)) {
+								char kcmd[64];
+								snprintf(kcmd, sizeof(kcmd),
+									 "epon_key %u %u 3 %02x%02x%02x\n",
+									 (unsigned int)c_llid,
+									 (unsigned int)c_kidx,
+									 (unsigned int)c_key[0],
+									 (unsigned int)c_key[1],
+									 (unsigned int)c_key[2]);
+								(void)write_sysfs_str(SYSFS_DATAPATH_CTL, kcmd);
+								memset(kcmd, 0, sizeof(kcmd));
+								memset(c_key, 0, sizeof(c_key));
+							}
 							ssize_t nw = write(oam_fd, tx, tx_len);
 							if (nw < 0 && errno != EAGAIN &&
 							    errno != EINTR && errno != ENETDOWN) {

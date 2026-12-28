@@ -63,6 +63,11 @@ export function is_physical_lan_port(name) {
 	return !!match(s, /^eth[0-3]$/);
 }
 
+export function valid_iface_name(val) {
+	let s = trim('' + (val ?? ''));
+	return match(s, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$/) ? s : null;
+}
+
 /**
  * Auto-detect authentic default uplink device on BCM68560_B1:
  *   1. Use `pon0` ONLY if `/sys/class/net/pon0` exists;
@@ -174,11 +179,6 @@ export function clamp_int(v, lo, hi, defval) {
 export function valid_id(val) {
 	let s = trim('' + (val ?? ''));
 	return match(s, /^[a-z][a-z0-9_]{0,19}$/) ? s : null;
-}
-
-export function valid_iface_name(val) {
-	let s = trim('' + (val ?? ''));
-	return match(s, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$/) ? s : null;
 }
 
 export function valid_vid(val) {
@@ -2335,12 +2335,14 @@ export function compile_topology(raw_cfg, raw_env) {
 		}
 		let fam = r.family || 'ipv4';
 		if (trim('' + (r.src_ip ?? '')) != '') {
-			let ok_ip = (fam == 'ipv6') ? valid_ipv6_cidr(r.src_ip) : valid_ipv4_cidr(r.src_ip);
+			let ok_ip = (fam == 'ipv6') ? valid_ipv6_cidr(r.src_ip)
+				: (fam == 'both' ? (valid_ipv4_cidr(r.src_ip) || valid_ipv6_cidr(r.src_ip)) : valid_ipv4_cidr(r.src_ip));
 			if (!ok_ip)
 				push(errors, { code: 'BAD_RULE_SRC_IP', rule: rid, message: sprintf('Rule %s has invalid src_ip: %s', rid, '' + r.src_ip) });
 		}
 		if (trim('' + (r.dst_ip ?? '')) != '') {
-			let ok_ip = (fam == 'ipv6') ? valid_ipv6_cidr(r.dst_ip) : valid_ipv4_cidr(r.dst_ip);
+			let ok_ip = (fam == 'ipv6') ? valid_ipv6_cidr(r.dst_ip)
+				: (fam == 'both' ? (valid_ipv4_cidr(r.dst_ip) || valid_ipv6_cidr(r.dst_ip)) : valid_ipv4_cidr(r.dst_ip));
 			if (!ok_ip)
 				push(errors, { code: 'BAD_RULE_DST_IP', rule: rid, message: sprintf('Rule %s has invalid dst_ip: %s', rid, '' + r.dst_ip) });
 		}

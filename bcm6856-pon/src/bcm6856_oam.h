@@ -119,6 +119,9 @@ struct oam_state {
 	struct oam_mcast_cfg mcast[OAM_MAX_VLAN_PORTS];
 
 	/* Churning (0x09) & DBA (0x0A) */
+	uint8_t last_rx_llid_idx;
+	bool churn_key_pending;
+	uint8_t churn_llid_idx;
 	uint8_t last_churn_key_idx;
 	uint8_t last_churn_key[3];
 	uint32_t churning_count;
@@ -168,6 +171,10 @@ bool oam_tick(struct oam_state *st, uint64_t now_ms,
 
 /* Consume pending EPON deregister request (from ResetONU or LOID-stall recovery) */
 bool oam_consume_dereg_request(struct oam_state *st);
+
+/* Consume pending CTC 0x09 Triple Churning key for kernel datapath_ctl plumbing */
+bool oam_consume_churn_key(struct oam_state *st, uint8_t *llid_idx,
+			   uint8_t *key_idx, uint8_t key[3]);
 
 const char *oam_disc_state_name(enum oam_disc_state s);
 const char *oam_auth_state_name(enum oam_auth_state s);

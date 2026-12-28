@@ -148,7 +148,7 @@ export function is_truthy(v) {
 
 export function valid_id(val) {
 	let s = trim('' + (val ?? ''));
-	return match(s, /^[a-z][a-z0-9_]{0,9}$/) ? s : null;
+	return match(s, /^[a-z][a-z0-9_]{0,8}$/) ? s : null;
 }
 
 export function valid_vid(val) {
@@ -274,7 +274,7 @@ export function parse_pon_datapath(input) {
 				} else if (match(line, /^gem\b/i)) {
 					res.gem_count++;
 					res.configured = true;
-					let is_mc = is_truthy(kv.multicast ?? '0');
+					let is_mc = is_truthy(kv.mcast ?? kv.multicast ?? '0');
 					if (is_mc) res.mcast_paths++;
 					else res.unicast_paths++;
 					record_vid(kv.vlan ?? kv.vid ?? kv.outer_vid, is_mc ? 'omci_mcast' : 'omci');
@@ -304,7 +304,7 @@ export function parse_pon_datapath(input) {
 
 	for (let g in gems) {
 		res.configured = true;
-		let is_mc = type(g) == 'object' && g != null && is_truthy(g.multicast ?? '0');
+		let is_mc = type(g) == 'object' && g != null && is_truthy(g.mcast ?? g.multicast ?? '0');
 		if (is_mc) res.mcast_paths++;
 		else res.unicast_paths++;
 		record_vid(g, is_mc ? 'omci_mcast' : 'omci');
@@ -786,11 +786,8 @@ export function inspect_network(u, default_uplink) {
 			let vid = valid_vid(s.vid);
 			if ((parent == 'pon0' || parent == def_up) && vid != null)
 				push(dev_pon_vlans, vid);
-			if (parent != '' && vid != null) {
-				let canon = sprintf('%s.%d', parent, vid);
-				if (dname != canon)
-					res.vlan_by_key[sprintf('%s:%d', parent, vid)] = dname;
-			}
+			if (parent != '' && vid != null)
+				res.vlan_by_key[sprintf('%s:%d', parent, vid)] = dname;
 		}
 	});
 
@@ -870,6 +867,8 @@ export function compile_plan(raw_cfg, env) {
 	let fw_info = e.firewall || { available: true, flow_offloading: true, flow_offloading_hw: true };
 	let mwan_info = e.multiwan || { installed: false, enabled: false };
 	let iptv_info = e.iptv || { installed: false, active: false, upstream_vid: null, mcast_vid: null, downstream_ports: [] };
+	let managed_disabled = (e.managed_disabled_ifaces && type(e.managed_disabled_ifaces) == 'object')
+		? e.managed_disabled_ifaces : {};
 
 	if (enabled && mwan_info.enabled) {
 		push(errors, {
@@ -888,11 +887,14 @@ export function compile_plan(raw_cfg, env) {
 	let bridge_meta = {};
 
 	let seen_ids = {};
+	let used_br_names = {};
 	let seen_uplinks = {};
 	let transparent_uplinks = {};
 	let tagged_uplinks = {};
 	let claimed_untagged = {};
+	let claimed_transparent_untagged = {};
 	let claimed_tagged = {};
+	let claimed_tagged_phys = {};
 	let claimed_uplink_phys = {};
 	let active_bridges = 0;
 	let need_mcast_hw = false;
@@ -913,7 +915,7 @@ export function compile_plan(raw_cfg, env) {
 		if (!bid) {
 			push(errors, {
 				code: 'BAD_BRIDGE_ID',
-				message: sprintf('Invalid bridge ID "%s" (use 1-10 lowercase letters, digits, or underscore starting with a letter)', '' + (raw_b.id ?? ''))
+				message: sprintf('Invalid bridge ID "%s" (use 1-9 lowercase letters, digits, or underscore starting with a letter)', '' + (raw_b.id ?? ''))
 			});
 			continue;
 		}
@@ -922,6 +924,13 @@ export function compile_plan(raw_cfg, env) {
 			continue;
 		}
 		seen_ids[bid] = true;
+
+		let cand_br_name = sprintf('br-pb_%s', bid);
+		if (exists(used_br_names, cand_br_name)) {
+			push(errors, { code: 'DUP_BRIDGE_ID', bridge: bid, message: sprintf('Duplicate bridge device name "%s"', cand_br_name) });
+			continue;
+		}
+		used_br_names[cand_br_name] = bid;
 
 		let b_en = is_truthy(raw_b.enabled ?? '1');
 		if (!b_en)
@@ -1012,7 +1021,7 @@ export function compile_plan(raw_cfg, env) {
 
 		let up_dot = uplink + '.';
 		for (let nw in (net_info.native_wans || [])) {
-			if (nw.disabled)
+			if (nw.disabled && !exists(managed_disabled, nw.iface))
 				continue;
 			let shares = (nw.device == base_dev)
 				|| (vid == null && (nw.device == uplink || substr(nw.device, 0, length(up_dot)) == up_dot));
@@ -1071,7 +1080,18 @@ export function compile_plan(raw_cfg, env) {
 				});
 				continue;
 			}
+			if (vid == null && exists(claimed_tagged_phys, p)) {
+				push(errors, {
+					code: 'PORT_UNTAGGED_TAGGED_OVERLAP',
+					bridge: bid,
+					port: p,
+					message: sprintf('LAN port %s cannot be untagged on transparent bridge %s while also carrying tagged VLAN traffic on %s', p, bid, claimed_tagged_phys[p])
+				});
+				continue;
+			}
 			claimed_untagged[p] = bid;
+			if (vid == null)
+				claimed_transparent_untagged[p] = bid;
 			push(b_untagged, p);
 			if (!exists(down_seen, p)) {
 				down_seen[p] = true;
@@ -1101,12 +1121,33 @@ export function compile_plan(raw_cfg, env) {
 				push(errors, { code: 'BAD_PORT', bridge: bid, port: parsed.port, message: sprintf('Bridge %s references unavailable LAN port "%s"', bid, parsed.port) });
 				continue;
 			}
+			if (index(b_untagged, parsed.port) >= 0) {
+				push(errors, {
+					code: 'PORT_UNTAGGED_TAGGED_OVERLAP',
+					bridge: bid,
+					port: parsed.port,
+					token: sprintf('%s:%d', parsed.port, parsed.vid),
+					message: sprintf('Bridge %s cannot assign LAN port %s as both untagged and tagged (%s:%d)', bid, parsed.port, parsed.port, parsed.vid)
+				});
+				continue;
+			}
+			if (exists(claimed_transparent_untagged, parsed.port)) {
+				push(errors, {
+					code: 'PORT_UNTAGGED_TAGGED_OVERLAP',
+					bridge: bid,
+					port: parsed.port,
+					token: sprintf('%s:%d', parsed.port, parsed.vid),
+					message: sprintf('LAN port %s cannot carry tagged VLAN %s:%d while assigned untagged to transparent bridge %s', parsed.port, parsed.port, parsed.vid, claimed_transparent_untagged[parsed.port])
+				});
+				continue;
+			}
 			let tk = sprintf('%s:%d', parsed.port, parsed.vid);
 			if (exists(claimed_tagged, tk)) {
 				push(errors, { code: 'DUP_PORT_TAGGED', bridge: bid, token: tk, message: sprintf('Tagged VLAN %s is assigned to both %s and %s', tk, claimed_tagged[tk], bid) });
 				continue;
 			}
 			claimed_tagged[tk] = bid;
+			claimed_tagged_phys[parsed.port] = bid;
 			let tdev = sprintf('%s.%d', parsed.port, parsed.vid);
 			if (net_info.vlan_by_key && exists(net_info.vlan_by_key, tk)) {
 				push(errors, {
@@ -1151,7 +1192,7 @@ export function compile_plan(raw_cfg, env) {
 			continue;
 		}
 
-		let br_name = sprintf('br-pb_%s', substr(bid, 0, 9));
+		let br_name = cand_br_name;
 		let iface_id = sprintf('%s%s', MANAGED_PREFIX, bid);
 		let igmp = is_truthy(raw_b.igmp_snooping ?? '0');
 		let iso = is_truthy(raw_b.isolate ?? '1');

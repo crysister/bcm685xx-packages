@@ -7,32 +7,35 @@
 'require bcm685xx-multiwan.charts as charts';
 
 var MW_CACHE_KEY = 'bcm685xx_mwan_cockpit_v2';
+var _lastCockpitCacheTs = 0;
 
 function readCockpitCache() {
-	try {
-		if (!window.sessionStorage)
-			return null;
-		var raw = window.sessionStorage.getItem(MW_CACHE_KEY);
-		if (!raw)
-			return null;
-		var obj = JSON.parse(raw);
-		if (!obj || !obj.d || (Date.now() - (obj.ts || 0)) > 300000)
-			return null;
-		return obj.d;
-	} catch (e) {
-		return null;
-	}
+	return mw.readViewCache(MW_CACHE_KEY, 300000);
 }
 
-function writeCockpitCache(arr) {
+function writeCockpitCache(arr, force) {
 	try {
-		if (!window.sessionStorage || !arr || !arr[0] || !arr[0].ok)
+		if (!arr || !arr[0] || !arr[0].ok)
 			return;
-		window.sessionStorage.setItem(MW_CACHE_KEY, JSON.stringify({
-			ts: Date.now(),
-			d: [ arr[0], arr[1] || {}, arr[2] || null, arr[3] || {}, arr[4] || null ]
-		}));
+		var now = Date.now();
+		if (!force && (now - _lastCockpitCacheTs) < 15000)
+			return;
+		_lastCockpitCacheTs = now;
+		mw.writeViewCache(MW_CACHE_KEY, [ arr[0], arr[1] || {}, arr[2] || null, arr[3] || {}, arr[4] || null ]);
 	} catch (e) {}
+}
+
+function learnSnapshotVersion(lrn, tel) {
+	var l = lrn || {};
+	var tcn = l.tcn || (tel && tel.tcn) || null;
+	var wans = (tcn && tcn.wans) || {};
+	var wSig = Object.keys(wans).sort().map(function(k) {
+		var w = wans[k] || {};
+		return k + ':' + (w.risk != null ? Number(w.risk).toFixed(3) : '') + ':' + (w.factor != null ? Number(w.factor).toFixed(2) : '');
+	}).join(',');
+	return String(l.updated || 0) + '|' +
+		(tcn ? ((tcn.samples || 0) + ':' + (tcn.train_steps || 0) + ':' + Number(tcn.rolling_mae || 0).toFixed(3) + ':' + (tcn.breaker_tripped ? 1 : 0)) : 'none') +
+		'|' + wSig;
 }
 
 return view.extend({
@@ -45,20 +48,25 @@ return view.extend({
 		var cached = readCockpitCache();
 		if (cached)
 			return Promise.resolve([ cached[0], cached[1], cached[2], cached[3], cached[4], true ]);
-		return Promise.all([ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ]).then(function(triple) {
-			var st0 = triple[0] || {};
-			if (mw.getUiMode(st0) === 'pro') {
-				return Promise.all([
-					mw.callLearnStatus().catch(function() { return {}; }),
-					mw.callProInspect().catch(function() { return null; })
-				]).then(function(extra) {
-					var res = [ triple[0], triple[1], extra[0], triple[2], extra[1], false ];
-					writeCockpitCache(res);
+		var hintPro = false;
+		try {
+			hintPro = !!(window.localStorage && window.localStorage.getItem('bcm685xx_mwan_ui_mode') === 'pro');
+		} catch (e) {}
+		var reqs = [ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ];
+		if (hintPro)
+			reqs.push(mw.callLearnStatus().catch(function() { return {}; }));
+		return Promise.all(reqs).then(function(resArr) {
+			var st0 = resArr[0] || {};
+			var isPro = (mw.getUiMode(st0) === 'pro');
+			if (isPro && !hintPro) {
+				return mw.callLearnStatus().catch(function() { return {}; }).then(function(lrn) {
+					var res = [ resArr[0], resArr[1], lrn, resArr[2], null, false ];
+					writeCockpitCache(res, true);
 					return res;
 				});
 			}
-			var res = [ triple[0], triple[1], null, triple[2], null, false ];
-			writeCockpitCache(res);
+			var res = [ resArr[0], resArr[1], isPro ? (resArr[3] || {}) : null, resArr[2], null, false ];
+			writeCockpitCache(res, true);
 			return res;
 		});
 	},
@@ -81,7 +89,7 @@ return view.extend({
 		var defIp = !defDom ? (item.slash24 || item.dst_ip || item.key || '') : '';
 		var fDomain = E('input', { 'type': 'text', 'value': defDom, 'placeholder': 'example.com' });
 		var fDstIp = E('input', { 'type': 'text', 'value': defIp, 'placeholder': '120.55.10.0/24' });
-		var fName = E('input', { 'type': 'text', 'value': _('Pin') + ' ' + (item.app_name || defDom || defIp) });
+		var fName = E('input', { 'type': 'text', 'value': _('Pin', 'bcm685xx-multiwan') + ' ' + (item.app_name || defDom || defIp) });
 		var fSplit = E('input', { 'type': 'checkbox', 'checked': 'checked' });
 
 		luciUi.showModal(_('Pin as Permanent Explicit Rule (Human Override)'), [
@@ -418,6 +426,323 @@ return view.extend({
 		]);
 	},
 
+	ensureLiveMount: function(state, mode, hasAccelUi) {
+		var self = this;
+		if (state._liveMount && state._liveMount.mode === mode &&
+		    (mode !== 'pro' || state._liveMount.hasAccelUi === !!hasAccelUi))
+			return state._liveMount;
+
+		var alertsSlot = E('div', {});
+
+		if (mode === 'scene') {
+			var orbNs = 'http://www.w3.org/2000/svg';
+			var orbSvg = document.createElementNS(orbNs, 'svg');
+			orbSvg.setAttribute('viewBox', '0 0 24 24');
+			orbSvg.setAttribute('width', '24');
+			orbSvg.setAttribute('height', '24');
+			orbSvg.setAttribute('fill', 'none');
+			orbSvg.setAttribute('stroke', 'currentColor');
+			orbSvg.setAttribute('stroke-width', '2');
+			orbSvg.setAttribute('stroke-linecap', 'round');
+			orbSvg.setAttribute('stroke-linejoin', 'round');
+			var orbPath = document.createElementNS(orbNs, 'path');
+			orbSvg.appendChild(orbPath);
+
+			var heroTitleEl = E('div', { 'class': 'mw-hero-title' }, '');
+			var heroSubEl = E('div', { 'class': 'mw-hero-sub' }, '');
+			var heroPillsEl = E('div', { 'class': 'mw-hero-pills' });
+			var heroDownEl = E('div', { 'class': 'mw-hero-speed-v is-down' }, '');
+			var heroUpEl = E('div', { 'class': 'mw-hero-speed-v is-up' }, '');
+			var heroBanner = E('div', { 'class': 'mw-hero is-warn' }, [
+				E('div', { 'class': 'mw-hero-left' }, [
+					E('div', { 'class': 'mw-hero-orb' }, orbSvg),
+					E('div', { 'style': 'min-width:0' }, [ heroTitleEl, heroSubEl, heroPillsEl ])
+				]),
+				E('div', { 'class': 'mw-hero-speeds' }, [
+					E('div', { 'class': 'mw-hero-speed' }, [
+						E('div', { 'class': 'mw-hero-speed-k' }, _('Live Download')),
+						heroDownEl
+					]),
+					E('div', { 'class': 'mw-hero-speed' }, [
+						E('div', { 'class': 'mw-hero-speed-k' }, _('Live Upload')),
+						heroUpEl
+					])
+				])
+			]);
+
+			var wanCardsHost = E('div', {});
+			var homeMetrics = [
+				{ id: 'rx', label: _('Live Download') },
+				{ id: 'tx', label: _('Live Upload') },
+				{ id: 'rtt', label: _('Latency') }
+			];
+			var homeTabBtns = {};
+			var homeTabBar = E('div', { 'class': 'mw-chart-tabs' }, homeMetrics.map(function(tb) {
+				var btn = E('button', {
+					'type': 'button',
+					'class': 'mw-chart-tab',
+					'click': function() {
+						state.metric = tb.id;
+						self.rerender(state, { liveOnly: true });
+					}
+				}, tb.label);
+				homeTabBtns[tb.id] = btn;
+				return btn;
+			}));
+			var homeChartSlot = E('div', {});
+			var homeChartCard = E('div', { 'class': 'mw-card' }, [
+				E('div', { 'class': 'mw-card-head' }, [
+					E('h3', { 'class': 'mw-card-title' }, _('Live Internet Speed & Ping')),
+					homeTabBar
+				]),
+				homeChartSlot
+			]);
+
+			var wrap = E('div', {}, [ alertsSlot, heroBanner, wanCardsHost, homeChartCard ]);
+			state.liveSlot.innerHTML = '';
+			state.liveSlot.appendChild(wrap);
+			state._liveMount = {
+				mode: 'scene',
+				alertsSlot: alertsSlot,
+				alertsSig: null,
+				heroBanner: heroBanner,
+				orbPath: orbPath,
+				heroTitleEl: heroTitleEl,
+				heroSubEl: heroSubEl,
+				heroPillsEl: heroPillsEl,
+				heroPillsSig: null,
+				heroDownEl: heroDownEl,
+				heroUpEl: heroUpEl,
+				wanCardsHost: wanCardsHost,
+				wanCardsSig: null,
+				wanCardRefs: {},
+				homeTabBtns: homeTabBtns,
+				homeChartSlot: homeChartSlot,
+				homeChartMounted: false
+			};
+			return state._liveMount;
+		}
+
+		/* Pro Mode persistent live mount */
+		var nocOrchLed = E('span', { 'class': 'mw-led' });
+		var nocOrchVal = E('strong', {}, '');
+		var nocNftLed = E('span', { 'class': 'mw-led' });
+		var nocNftVal = E('strong', {}, '');
+		var nocNatcLed = E('span', { 'class': 'mw-led' });
+		var nocNatcVal = E('strong', {}, '');
+		var nocSmacVal = E('strong', {}, '');
+		var nocEncapVal = E('strong', {}, '');
+		var nocTcamLed = E('span', { 'class': 'mw-led' });
+		var nocTcamVal = E('strong', {}, '');
+		var nocRulesVal = E('strong', {}, '');
+		var nocProxyLed = E('span', { 'class': 'mw-led' });
+		var nocProxyVal = E('strong', {}, '');
+		var nocMvLed = E('span', { 'class': 'mw-led' });
+		var nocMvVal = E('strong', {}, '');
+
+		var nocNatcAttrs = hasAccelUi
+			? { 'class': 'mw-noc-item', 'href': L.url('admin/network/bcm6856_accel/offload'), 'style': 'text-decoration:none;color:inherit' }
+			: { 'class': 'mw-noc-item' };
+		var nocTcamAttrs = hasAccelUi
+			? { 'class': 'mw-noc-item', 'href': L.url('admin/network/bcm6856_accel/tcam'), 'style': 'text-decoration:none;color:inherit', 'title': _('Core 0 TCAM Managed Slots #24-#31 (proxy_bypass)') }
+			: { 'class': 'mw-noc-item', 'title': _('Core 0 TCAM Managed Slots #24-#31 (proxy_bypass)') };
+
+		var nocStrip = E('div', { 'class': 'mw-noc-strip' }, [
+			E('span', { 'class': 'mw-noc-item' }, [ nocOrchLed, E('span', {}, _('Orchestrator')), nocOrchVal ]),
+			E('span', { 'class': 'mw-noc-sep' }),
+			E('span', { 'class': 'mw-noc-item' }, [ nocNftLed, E('span', {}, 'NFT'), nocNftVal ]),
+			E('span', { 'class': 'mw-noc-sep' }),
+			E(hasAccelUi ? 'a' : 'span', nocNatcAttrs, [ nocNatcLed, E('span', {}, 'NATC'), nocNatcVal ]),
+			E('span', { 'class': 'mw-noc-sep' }),
+			E('span', { 'class': 'mw-noc-item', 'title': _('Core 0 PORT_SMAC_TBL (8 slots)') }, [ E('span', {}, 'SMAC'), nocSmacVal ]),
+			E('span', { 'class': 'mw-noc-item', 'title': _('Core 0 ENCAP_TBL (16 slots)') }, [ E('span', {}, 'ENCAP'), nocEncapVal ]),
+			E(hasAccelUi ? 'a' : 'span', nocTcamAttrs, [ nocTcamLed, E('span', {}, 'TCAM'), nocTcamVal ]),
+			E('span', { 'class': 'mw-noc-sep' }),
+			E('span', { 'class': 'mw-noc-item' }, [ E('span', {}, _('Rules', 'bcm685xx-multiwan')), nocRulesVal ]),
+			E('span', { 'class': 'mw-noc-sep' }),
+			E('span', { 'class': 'mw-noc-item' }, [ nocProxyLed, E('span', {}, _('Proxy')), nocProxyVal ]),
+			E('span', { 'class': 'mw-noc-sep' }),
+			E('span', { 'class': 'mw-noc-item' }, [ nocMvLed, E('span', {}, 'MACVLAN'), nocMvVal ])
+		]);
+
+		/* Persistent 4 KPI cards */
+		var kpi1Down = E('div', { 'class': 'mw-kpi-val' }, '');
+		var kpi1Up = E('div', { 'class': 'mw-mono', 'style': 'font-size:13px;color:var(--mw-muted);margin-top:2px' }, '');
+		var kpi1BarFill = E('div', { 'class': 'mw-bar-fill is-good', 'style': 'width:0%' });
+		var kpi1Bar = E('div', { 'class': 'mw-bar', 'style': 'display:none' }, [ kpi1BarFill ]);
+		var kpi1Sub = E('div', { 'class': 'mw-kpi-sub' }, '');
+
+		var kpi2Val = E('div', { 'class': 'mw-kpi-val' }, '');
+		var kpi2BarFill = E('div', { 'class': 'mw-bar-fill is-good', 'style': 'width:0%' });
+		var kpi2Sub = E('div', { 'class': 'mw-kpi-sub' }, '');
+
+		var kpi3Val = E('div', { 'class': 'mw-kpi-val' }, '');
+		var kpi3Sub1 = E('div', { 'class': 'mw-kpi-sub' }, '');
+		var kpi3Sub2 = E('div', { 'class': 'mw-kpi-sub' }, '');
+
+		var kpi4Val = E('div', { 'class': 'mw-kpi-val' }, '');
+		var kpi4Sub = E('div', { 'class': 'mw-kpi-sub' }, '');
+		var kpi4Badges = E('div', { 'class': 'mw-kpi-sub', 'style': 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px' });
+
+		var kpis = E('div', { 'class': 'mw-grid' }, [
+			E('div', { 'class': 'mw-kpi' }, [
+				E('div', { 'class': 'mw-kpi-label' }, _('Aggregate WAN Throughput')),
+				kpi1Down, kpi1Up, kpi1Bar, kpi1Sub
+			]),
+			E('div', {
+				'class': 'mw-kpi mw-kpi-click',
+				'title': _('Click to inspect active Smart Session Persistence entries'),
+				'click': function() { self.openStickyModal(state.status); }
+			}, [
+				E('div', { 'class': 'mw-kpi-label' }, _('Smart Session Persistence')),
+				kpi2Val,
+				E('div', { 'class': 'mw-bar' }, [ kpi2BarFill ]),
+				kpi2Sub
+			]),
+			E('div', { 'class': 'mw-kpi' }, [
+				E('div', { 'class': 'mw-kpi-label' }, _('P2P / Multi-Thread Aggregation')),
+				kpi3Val, kpi3Sub1, kpi3Sub2
+			]),
+			E('div', { 'class': 'mw-kpi' }, [
+				E('div', { 'class': 'mw-kpi-label' }, _('BCM6856 NATC Hardware Offload (0% CPU)')),
+				kpi4Val, kpi4Sub, kpi4Badges
+			])
+		]);
+
+		/* Persistent Pro workspace tab bar */
+		var wsMeta = [
+			{ id: 'overview', label: _('Telemetry & Matrix') },
+			{ id: 'kernel', label: _('Data-Plane & Kernel') },
+			{ id: 'ai', label: _('AI & Self-Learning') },
+			{ id: 'events', label: _('Event Audit Log') }
+		];
+		var wsBtns = {};
+		var wsCnts = {};
+		var wsBar = E('div', { 'class': 'mw-pro-ws-tabs', 'role': 'tablist' }, wsMeta.map(function(ws) {
+			var cntEl = E('span', { 'class': 'mw-pro-ws-cnt' }, '');
+			var btn = E('button', {
+				'type': 'button',
+				'role': 'tab',
+				'class': 'mw-pro-ws-tab',
+				'click': function() {
+					state.proWs = ws.id;
+					if (ws.id === 'kernel' && !state.proInspect) {
+						self.rerender(state, { forceDetail: true });
+						mw.callProInspect().then(function(r) {
+							state.proInspect = r;
+							self.rerender(state, { forceDetail: true });
+						}, function() {
+							self.rerender(state, { forceDetail: true });
+						});
+					} else {
+						self.rerender(state, { forceDetail: true });
+					}
+				}
+			}, [ E('span', {}, ws.label), cntEl ]);
+			wsBtns[ws.id] = btn;
+			wsCnts[ws.id] = cntEl;
+			return btn;
+		}));
+
+		/* Persistent Pro Overview charts + ratio + pipeline */
+		var metricTabs = [
+			{ id: 'rx', label: _('Downlink RX') },
+			{ id: 'tx', label: _('Uplink TX') },
+			{ id: 'total', label: _('Total Rate') },
+			{ id: 'rtt', label: _('Latency RTT') }
+		];
+		var proTabBtns = {};
+		var chartTabBar = E('div', { 'class': 'mw-chart-tabs' }, metricTabs.map(function(tb) {
+			var btn = E('button', {
+				'type': 'button',
+				'class': 'mw-chart-tab',
+				'click': function() {
+					state.metric = tb.id;
+					self.rerender(state, { liveOnly: true });
+				}
+			}, tb.label);
+			proTabBtns[tb.id] = btn;
+			return btn;
+		}));
+		var proChartSlot = E('div', {});
+		var chartCard = E('div', { 'class': 'mw-card' }, [
+			E('div', { 'class': 'mw-card-head' }, [
+				E('h3', { 'class': 'mw-card-title' }, _('Real-Time Multi-WAN Throughput & Latency (2m)')),
+				chartTabBar
+			]),
+			proChartSlot
+		]);
+
+		var ratioEmptyEl = E('div', { 'class': 'mw-empty', 'style': 'display:none' }, _('Add routed WAN services to view distribution balance.'));
+		var ratioDonutSlot = E('div', {});
+		var ratioBarsSlot = E('div', { 'class': 'mw-ratio-bars' });
+		var ratioLayout = E('div', { 'class': 'mw-ratio-layout' }, [ ratioDonutSlot, ratioBarsSlot ]);
+		var ratioCard = E('div', { 'class': 'mw-card' }, [
+			E('div', { 'class': 'mw-card-head' }, [
+				E('h3', { 'class': 'mw-card-title' }, _('Configured Weight vs Actual Share'))
+			]),
+			ratioEmptyEl,
+			ratioLayout
+		]);
+
+		var pipeEmptyEl = E('div', { 'class': 'mw-empty', 'style': 'display:none' }, _('Configure at least one routed WAN service to render the steering pipeline.'));
+		var pipeSlot = E('div', {});
+		var pipeCard = E('div', { 'class': 'mw-card' }, [
+			E('div', { 'class': 'mw-card-head' }, [
+				E('h3', { 'class': 'mw-card-title' }, _('Live Traffic Steering Topology')),
+				E('div', { 'class': 'mw-actions' }, [
+					E('button', { 'class': 'btn cbi-button', 'click': function() { self.openSimulatorModal(state.status); } }, _('Route Simulator')),
+					E('button', { 'class': 'btn cbi-button', 'click': function() { self.openStickyModal(state.status); } }, _('Session Persistence Table'))
+				])
+			]),
+			pipeEmptyEl,
+			pipeSlot
+		]);
+
+		var proOverviewWrap = E('div', {}, [
+			E('div', { 'class': 'mw-dash-split' }, [ chartCard, ratioCard ]),
+			pipeCard
+		]);
+
+		var proWrap = E('div', {}, [ alertsSlot, nocStrip, kpis, wsBar, proOverviewWrap ]);
+		state.liveSlot.innerHTML = '';
+		state.liveSlot.appendChild(proWrap);
+		state._liveMount = {
+			mode: 'pro',
+			hasAccelUi: !!hasAccelUi,
+			alertsSlot: alertsSlot,
+			alertsSig: null,
+			nocOrchLed: nocOrchLed, nocOrchVal: nocOrchVal,
+			nocNftLed: nocNftLed, nocNftVal: nocNftVal,
+			nocNatcLed: nocNatcLed, nocNatcVal: nocNatcVal,
+			nocSmacVal: nocSmacVal, nocEncapVal: nocEncapVal,
+			nocTcamLed: nocTcamLed, nocTcamVal: nocTcamVal,
+			nocRulesVal: nocRulesVal,
+			nocProxyLed: nocProxyLed, nocProxyVal: nocProxyVal,
+			nocMvLed: nocMvLed, nocMvVal: nocMvVal,
+			kpi1Down: kpi1Down, kpi1Up: kpi1Up, kpi1Bar: kpi1Bar, kpi1BarFill: kpi1BarFill, kpi1Sub: kpi1Sub,
+			kpi2Val: kpi2Val, kpi2BarFill: kpi2BarFill, kpi2Sub: kpi2Sub,
+			kpi3Val: kpi3Val, kpi3Sub1: kpi3Sub1, kpi3Sub2: kpi3Sub2,
+			kpi4Val: kpi4Val, kpi4Sub: kpi4Sub, kpi4Badges: kpi4Badges, kpi4BadgesSig: null,
+			wsBtns: wsBtns, wsCnts: wsCnts,
+			proOverviewWrap: proOverviewWrap,
+			proTabBtns: proTabBtns,
+			proChartSlot: proChartSlot,
+			proChartMounted: false,
+			ratioEmptyEl: ratioEmptyEl,
+			ratioLayout: ratioLayout,
+			ratioDonutSlot: ratioDonutSlot,
+			ratioDonutMounted: false,
+			ratioBarsSlot: ratioBarsSlot,
+			ratioSig: null,
+			ratioRefs: {},
+			pipeEmptyEl: pipeEmptyEl,
+			pipeSlot: pipeSlot,
+			pipeMounted: false
+		};
+		return state._liveMount;
+	},
+
 	buildDashboard: function(st, tel, lrn, apData, state, skipDetail) {
 		var self = this;
 		var cfg = (st && st.config) || {};
@@ -469,17 +794,19 @@ return view.extend({
 			};
 		});
 
-		/* Validation alerts */
-		var alerts = [];
+		/* Validation alerts (updated in place only when text/tone changes) */
+		var alertDefs = [];
 		(val.errors || []).forEach(function(e) {
-			alerts.push(E('div', { 'class': 'mw-alert is-danger' }, e.message));
+			alertDefs.push({ tone: 'danger', msg: e.message });
 		});
 		(val.warnings || []).forEach(function(w) {
-			alerts.push(E('div', { 'class': 'mw-alert is-warn' }, w.message));
+			alertDefs.push({ tone: 'warn', msg: w.message });
 		});
 		if (st && !st.has_conntrack && g.flush_hw_on_failover) {
-			alerts.push(E('div', { 'class': 'mw-alert is-warn' },
-				_('conntrack CLI is not installed; install conntrack package to enable targeted dead-flow eviction during fake-up failover.')));
+			alertDefs.push({
+				tone: 'warn',
+				msg: _('conntrack CLI is not installed; install conntrack package to enable targeted dead-flow eviction during fake-up failover.')
+			});
 		}
 		var swBridgeSvcs = (st.services || []).filter(function(s) {
 			return s.enabled && g.enabled && s.mode === 'bridge' && s.accel === 'sw_bridge';
@@ -495,10 +822,23 @@ return view.extend({
 					}
 				});
 			});
-			alerts.push(E('div', { 'class': 'mw-alert is-warn' },
-				!ft.hw_offload
+			alertDefs.push({
+				tone: 'warn',
+				msg: !ft.hw_offload
 					? _('L2 Bridge hardware offload is inactive because Firewall Hardware Flow Offloading is disabled. Enable Software + Hardware Flow Offloading in Network -> Firewall.')
-					: (_('L2 Bridge hardware offload is missing flowtable port bindings') + (missList.length ? (': ' + missList.join(', ')) : '') + '. ' + _('Click Apply Now or ensure the bridge interface is in a firewall zone with Hardware Flow Offloading enabled.'))));
+					: (_('L2 Bridge hardware offload is missing flowtable port bindings') + (missList.length ? (': ' + missList.join(', ')) : '') + '. ' + _('Click Apply Now or ensure the bridge interface is in a firewall zone with Hardware Flow Offloading enabled.'))
+			});
+		}
+		var alertsSig = alertDefs.map(function(a) { return a.tone + ':' + a.msg; }).join('\n');
+
+		function syncAlerts(lm) {
+			if (lm.alertsSig === alertsSig)
+				return;
+			lm.alertsSig = alertsSig;
+			lm.alertsSlot.innerHTML = '';
+			alertDefs.forEach(function(a) {
+				lm.alertsSlot.appendChild(E('div', { 'class': 'mw-alert is-' + a.tone }, a.msg));
+			});
 		}
 
 		/* Compute session persistence hit ratio across all sticky pools */
@@ -525,273 +865,31 @@ return view.extend({
 		var tcamMwanCnt = (tSum.tcam_mwan_slots != null) ? tSum.tcam_mwan_slots : (tcam.mwan_count || 0);
 		var tcamFpBypass = (tSum.fp_bypass != null) ? tSum.fp_bypass : (tcam.fp_bypass || 0);
 		var hwTotal = (tSum.fe_flows_total != null) ? tSum.fe_flows_total : (flows.total || (res.hash && res.hash.used) || 0);
-
 		var aggDownPct = (tSum.total_down_mbps > 0)
 			? Math.min(100, Math.round((Number(tSum.total_rx_bps || 0) * 100) / (tSum.total_down_mbps * 1e6)))
 			: 0;
 
-		/* 1. Top Live KPI Strip */
-		var kpis = E('div', { 'class': 'mw-grid' }, [
-			E('div', { 'class': 'mw-kpi' }, [
-				E('div', { 'class': 'mw-kpi-label' }, _('Aggregate WAN Throughput')),
-				E('div', { 'class': 'mw-kpi-val' }, '↓ ' + mw.fmtBps(tSum.total_rx_bps || 0)),
-				E('div', { 'class': 'mw-mono', 'style': 'font-size:13px;color:var(--mw-muted);margin-top:2px' },
-					'↑ ' + mw.fmtBps(tSum.total_tx_bps || 0)),
-				tSum.total_down_mbps > 0 ? E('div', { 'class': 'mw-bar' }, [
-					E('div', {
-						'class': 'mw-bar-fill' + (aggDownPct >= 85 ? ' is-danger' : (aggDownPct >= 65 ? ' is-warn' : ' is-good')),
-						'style': 'width:' + aggDownPct + '%'
-					})
-				]) : '',
-				E('div', { 'class': 'mw-kpi-sub' },
-					_('Online WANs') + ': ' + (tSum.online_wans || 0) + ' / ' + (tSum.total_wans || routeSvcs.length) +
-					(tSum.total_down_mbps > 0 ? (' · ' + aggDownPct + '% / ' + tSum.total_down_mbps + 'M') : ''))
-			]),
-			E('div', {
-				'class': 'mw-kpi mw-kpi-click',
-				'title': _('Click to inspect active Smart Session Persistence entries'),
-				'click': function() { self.openStickyModal(st); }
-			}, [
-				E('div', { 'class': 'mw-kpi-label' }, _('Smart Session Persistence')),
-				E('div', { 'class': 'mw-kpi-val' }, String(tSum.sticky_total || 0)),
-				E('div', { 'class': 'mw-bar' }, [
-					E('div', { 'class': 'mw-bar-fill is-good', 'style': 'width:' + stickyRatePct + '%' })
-				]),
-				E('div', { 'class': 'mw-kpi-sub' },
-					_('Hit rate') + ': ' + stickyRatePct + '% · ' + _('Click to inspect'))
-			]),
-			E('div', { 'class': 'mw-kpi' }, [
-				E('div', { 'class': 'mw-kpi-label' }, _('P2P / Multi-Thread Aggregation')),
-				E('div', { 'class': 'mw-kpi-val' }, mw.fmtCount(tSum.p2p_packets || 0) + ' ' + _('pkts')),
-				E('div', { 'class': 'mw-kpi-sub' },
-					g.p2p_accel_enabled
-						? (_('Active pool') + ': ' + (g.p2p_accel_pool || '-') + ' · ' + mw.fmtBytes(tSum.p2p_bytes || 0))
-						: _('Disabled — enable in Policy & Load Balancing')),
-				E('div', { 'class': 'mw-kpi-sub' },
-					_('Tracked P2P endpoints') + ': ' + (tSum.p2p_ep_count || 0))
-			]),
-			E('div', { 'class': 'mw-kpi' }, [
-				E('div', { 'class': 'mw-kpi-label' }, _('BCM6856 NATC Hardware Offload (0% CPU)')),
-				E('div', { 'class': 'mw-kpi-val' }, String(hwTotal)),
-				E('div', { 'class': 'mw-kpi-sub' },
-					'NATC v4 ' + (flows.ipv4 || 0) + ' · v6 ' + (flows.ipv6 || 0) + ' · L2 ' + (flows.bridge || 0) +
-					' · SMAC ' + smacUsed + '/' + smacMax + ' · ENCAP ' + encapUsed + '/' + encapMax +
-					(fe.cores_online ? (' · ' + fe.cores_online + '/' + (fe.cores_total || 8) + ' RNR') : '')),
-				E('div', { 'class': 'mw-kpi-sub', 'style': 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px' }, [
-					mw.badge(ft.hw_offload ? _('HW Flowtable On') : _('HW Flowtable Off'), ft.hw_offload ? 'good' : 'warn'),
-					mw.badge(_('TCAM Bypass') + ' ' + tcamMwanCnt + '/8' + (tcamFpBypass ? (' · ' + mw.fmtCount(tcamFpBypass)) : ''), tcamMwanCnt > 0 ? 'info' : ''),
-					mw.badge(mv.supported ? _('macvlan HW Ready') : _('macvlan SW Only'), mv.supported ? 'good' : 'info')
-				])
-			])
-		]);
-
-		/* 2. Real-Time Multi-WAN Rate/Latency SVG Chart + Configured Weight vs Actual Share */
-		var metricTabs = [
-			{ id: 'rx', label: _('Downlink RX') },
-			{ id: 'tx', label: _('Uplink TX') },
-			{ id: 'total', label: _('Total Rate') },
-			{ id: 'rtt', label: _('Latency RTT') }
-		];
-		var chartTabBar = E('div', { 'class': 'mw-chart-tabs' }, metricTabs.map(function(tb) {
-			return E('button', {
-				'type': 'button',
-				'class': 'mw-chart-tab' + (state.metric === tb.id ? ' is-active' : ''),
-				'click': function() {
-					state.metric = tb.id;
-					self.rerender(state, { liveOnly: true });
-				}
-			}, tb.label);
-		}));
-
-		/* Find optional overflow threshold line for active overflow pool */
+		/* Optional overflow threshold line for active overflow pool */
 		var ovThresholdBps = null;
 		(cfg.pools || []).forEach(function(p) {
 			if (p.enabled && p.policy === 'overflow' && wanList.length && wanList[0].down_mbps > 0 && state.metric === 'rx')
 				ovThresholdBps = wanList[0].down_mbps * 1e6 * ((p.overflow_pct || 80) / 100);
 		});
 
-		var chartCard = E('div', { 'class': 'mw-card' }, [
-			E('div', { 'class': 'mw-card-head' }, [
-				E('h3', { 'class': 'mw-card-title' }, _('Real-Time Multi-WAN Throughput & Latency (2m)')),
-				chartTabBar
-			]),
-			charts.renderTimeSeriesChart(history, wanList, state.metric, { thresholdBps: ovThresholdBps })
-		]);
-
-		/* Compute Configured Weight % (from default pool or service weights) vs Actual Live Traffic Share % */
-		var defPoolObj = null;
-		(cfg.pools || []).forEach(function(p) {
-			if (p.id === g.default_pool)
-				defPoolObj = p;
-		});
-		var targetWeights = {};
-		if (defPoolObj && defPoolObj.members && defPoolObj.members.length) {
-			defPoolObj.members.forEach(function(ms) {
-				var parts = String(ms).split(':');
-				targetWeights[parts[0]] = Math.max(1, parseInt(parts[2], 10) || 1);
-			});
-		} else {
-			wanList.forEach(function(w) { targetWeights[w.id] = w.weight || 1; });
-		}
-		var sumTargetW = 0, sumLiveRate = 0, sumSvcPkts = 0;
-		wanList.forEach(function(w) {
-			if (w.status !== 'offline')
-				sumTargetW += (targetWeights[w.id] || 0);
-			sumLiveRate += (w.rx_bps + w.tx_bps);
-			sumSvcPkts += ((tNft.svc_counters && tNft.svc_counters[w.id] && tNft.svc_counters[w.id].packets) || 0);
-		});
-
-		var donutSegs = wanList.map(function(w) {
-			var live = w.rx_bps + w.tx_bps;
-			var pkts = (tNft.svc_counters && tNft.svc_counters[w.id] && tNft.svc_counters[w.id].packets) || 0;
-			return {
-				label: w.name,
-				value: sumLiveRate > 0 ? live : pkts,
-				color: w.color
-			};
-		});
-
-		var ratioRows = wanList.map(function(w) {
-			var tw = (w.status !== 'offline') ? (targetWeights[w.id] || 0) : 0;
-			var targetPct = sumTargetW > 0 ? Math.round((tw * 100) / sumTargetW) : 0;
-			var live = w.rx_bps + w.tx_bps;
-			var pkts = (tNft.svc_counters && tNft.svc_counters[w.id] && tNft.svc_counters[w.id].packets) || 0;
-			var actualPct = sumLiveRate > 0
-				? Math.round((live * 100) / sumLiveRate)
-				: (sumSvcPkts > 0 ? Math.round((pkts * 100) / sumSvcPkts) : 0);
-
-			return E('div', { 'class': 'mw-ratio-item' }, [
-				E('div', { 'class': 'mw-ratio-head' }, [
-					E('span', {}, [
-						E('span', { 'class': 'mw-pill-dot', 'style': 'background:' + w.color }),
-						E('strong', {}, w.name)
-					]),
-					E('span', { 'class': 'mw-mono', 'style': 'color:var(--mw-muted)' },
-						_('Target') + ' ' + targetPct + '% · ' + _('Actual') + ' ' + actualPct + '%')
-				]),
-				E('div', { 'class': 'mw-ratio-track', 'title': _('Configured Weight Share') + ': ' + targetPct + '%' }, [
-					E('div', { 'class': 'mw-ratio-fill is-target', 'style': 'width:' + targetPct + '%;background:' + w.color })
-				]),
-				E('div', { 'class': 'mw-ratio-track', 'title': _('Actual Traffic Share') + ': ' + actualPct + '%' }, [
-					E('div', { 'class': 'mw-ratio-fill', 'style': 'width:' + actualPct + '%;background:' + w.color })
-				]),
-				E('div', { 'class': 'mw-mono', 'style': 'font-size:11px;color:var(--mw-muted)' },
-					'↓ ' + mw.fmtBps(w.rx_bps) + ' · ↑ ' + mw.fmtBps(w.tx_bps) + ' · HW ' + w.hw_flows)
-			]);
-		});
-
-		var ratioCard = E('div', { 'class': 'mw-card' }, [
-			E('div', { 'class': 'mw-card-head' }, [
-				E('h3', { 'class': 'mw-card-title' }, _('Configured Weight vs Actual Share'))
-			]),
-			wanList.length ? E('div', { 'class': 'mw-ratio-layout' }, [
-				charts.renderDonutChart(donutSegs, charts.fmtRateShort(sumLiveRate), sumLiveRate > 0 ? _('Live Total') : _('By Connections')),
-				E('div', { 'class': 'mw-ratio-bars' }, ratioRows)
-			]) : E('div', { 'class': 'mw-empty' }, _('Add routed WAN services to view distribution balance.'))
-		]);
-
-		var dashSplit = E('div', { 'class': 'mw-dash-split' }, [ chartCard, ratioCard ]);
-
-		/* 3. Interactive SVG Traffic Steering Pipeline */
-		var pipeSources = [
-			{ id: 'src_lan', title: _('LAN Clients & Rules'), sub: (cfg.rules || []).filter(function(r) { return r.enabled; }).length + ' ' + _('active rules'), color: 'var(--mw-accent)' }
-		];
-		if (g.p2p_accel_enabled) {
-			pipeSources.push({
-				id: 'src_p2p',
-				title: _('P2P / Multi-Thread'),
-				sub: mw.fmtCount(tSum.p2p_packets || 0) + ' pkts · ' + (tSum.p2p_ep_count || 0) + ' eps',
-				color: 'var(--mw-warn)'
-			});
-		}
-
-		var enabledPools = (cfg.pools || []).filter(function(p) { return p.enabled; });
-		var pipePools = enabledPools.map(function(p) {
-			var prt = tPools[p.id] || {};
-			var pSticky = 0;
-			Object.keys((tNft.sticky_counts && tNft.sticky_counts[p.id]) || {}).forEach(function(sid) {
-				pSticky += (tNft.sticky_counts[p.id][sid].total || 0);
-			});
-			var sub = p.policy + (pSticky > 0 ? (' · ' + pSticky + ' held') : '') + (prt.overflow_active ? ' · OVERFLOW' : '');
-			return {
-				id: 'pool_' + p.id,
-				title: p.name || p.id,
-				sub: sub,
-				color: prt.overflow_active ? 'var(--mw-warn)' : 'var(--mw-info)'
-			};
-		});
-		if (!pipePools.length) {
-			pipePools.push({ id: 'pool_main', title: _('Main Routing Table'), sub: _('Direct Metric'), color: 'var(--mw-muted)' });
-		}
-
-		var pipeWans = wanList.map(function(w) {
-			return {
-				id: 'wan_' + w.id,
-				title: w.name,
-				sub: charts.fmtRateShort(w.rx_bps + w.tx_bps) + (w.latency_ms != null ? (' · ' + w.latency_ms + 'ms') : '') + ' · HW ' + w.hw_flows,
-				color: w.color,
-				offline: w.status === 'offline'
-			};
-		});
-
-		var pipeEdges = [];
-		pipePools.forEach(function(pp) {
-			var isDef = (pp.id === 'pool_' + g.default_pool) || !g.default_pool;
-			pipeEdges.push({ from: 'src_lan', to: pp.id, weight_pct: isDef ? 55 : 25, color: 'var(--mw-accent)', active: true });
-		});
-		if (g.p2p_accel_enabled && g.p2p_accel_pool) {
-			pipeEdges.push({ from: 'src_p2p', to: 'pool_' + g.p2p_accel_pool, weight_pct: 45, color: 'var(--mw-warn)', active: (tSum.p2p_packets || 0) > 0, dashed: true });
-		}
-		if (enabledPools.length) {
-			enabledPools.forEach(function(p) {
-				var totalW = 0;
-				(p.members || []).forEach(function(ms) { totalW += (parseInt(String(ms).split(':')[2], 10) || 1); });
-				(p.members || []).forEach(function(ms) {
-					var parts = String(ms).split(':');
-					var sid = parts[0];
-					var wObj = wanList.filter(function(x) { return x.id === sid; })[0];
-					if (!wObj)
-						return;
-					var wPct = totalW > 0 ? ((parseInt(parts[2], 10) || 1) * 100 / totalW) : 50;
-					pipeEdges.push({
-						from: 'pool_' + p.id,
-						to: 'wan_' + sid,
-						weight_pct: wPct,
-						color: wObj.color,
-						active: wObj.status !== 'offline'
-					});
-				});
-			});
-		} else {
-			wanList.forEach(function(w) {
-				pipeEdges.push({ from: 'pool_main', to: 'wan_' + w.id, weight_pct: 50, color: w.color, active: w.status !== 'offline' });
-			});
-		}
-
-		var pipeCard = E('div', { 'class': 'mw-card' }, [
-			E('div', { 'class': 'mw-card-head' }, [
-				E('h3', { 'class': 'mw-card-title' }, _('Live Traffic Steering Topology')),
-				E('div', { 'class': 'mw-actions' }, [
-					E('button', { 'class': 'btn cbi-button', 'click': function() { self.openSimulatorModal(st); } }, _('Route Simulator')),
-					E('button', { 'class': 'btn cbi-button', 'click': function() { self.openStickyModal(st); } }, _('Session Persistence Table'))
-				])
-			]),
-			wanList.length ? charts.renderFlowPipeline({
-				sources: pipeSources,
-				pools: pipePools,
-				wans: pipeWans,
-				edges: pipeEdges
-			}, state.topoVp) : E('div', { 'class': 'mw-empty' }, _('Configure at least one routed WAN service to render the steering pipeline.'))
-		]);
-
 		function refreshAll() {
-			Promise.all([ mw.callStatus(), mw.callTelemetry(), mw.callLearnStatus(), mw.callAutopilotStatus() ]).then(function(quad) {
-				if (quad[0] && quad[0].ok) state.status = quad[0];
-				if (quad[1] && quad[1].ok) state.telemetry = quad[1];
-				if (quad[2] && quad[2].ok) state.learn = quad[2];
-				if (quad[3] && quad[3].ok) state.autopilot = quad[3];
-				self.rerender(state);
-			});
+			var reqs = [ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ];
+			if (state.uiMode === 'pro')
+				reqs.push(mw.callLearnStatus().catch(function() { return {}; }));
+			return Promise.all(reqs).then(function(resArr) {
+				if (resArr[0] && resArr[0].ok) state.status = resArr[0];
+				if (resArr[1] && resArr[1].ok) state.telemetry = resArr[1];
+				if (resArr[2] && resArr[2].ok) state.autopilot = resArr[2];
+				if (resArr[3] && resArr[3].ok) {
+					state.learn = resArr[3];
+					state.learnLoaded = true;
+				}
+				self.rerender(state, { forceDetail: true });
+			}).catch(mw.showRpcError);
 		}
 
 		function buildTcnGraphModel() {
@@ -858,8 +956,11 @@ return view.extend({
 			};
 		}
 
-		/* ==================== SCENE MODE COCKPIT (Consumer Flagship Router Home) ==================== */
+		/* ==================== SCENE MODE COCKPIT (Persistent In-Place Live Updates) ==================== */
 		if (state.uiMode === 'scene') {
+			var lm = self.ensureLiveMount(state, 'scene', false);
+			syncAlerts(lm);
+
 			var onlineCnt = wanList.filter(function(w) { return w.status !== 'offline' && w.up; }).length;
 			var apSum = (apData && apData.summary) || {};
 			var heroTone = 'is-warn';
@@ -881,130 +982,118 @@ return view.extend({
 				}
 			}
 
-			var orbNs = 'http://www.w3.org/2000/svg';
-			var orbSvg = document.createElementNS(orbNs, 'svg');
-			orbSvg.setAttribute('viewBox', '0 0 24 24');
-			orbSvg.setAttribute('width', '24');
-			orbSvg.setAttribute('height', '24');
-			orbSvg.setAttribute('fill', 'none');
-			orbSvg.setAttribute('stroke', 'currentColor');
-			orbSvg.setAttribute('stroke-width', '2');
-			orbSvg.setAttribute('stroke-linecap', 'round');
-			orbSvg.setAttribute('stroke-linejoin', 'round');
-			var orbPath = document.createElementNS(orbNs, 'path');
-			orbPath.setAttribute('d', heroTone === 'is-good'
+			lm.heroBanner.className = 'mw-hero ' + heroTone;
+			lm.orbPath.setAttribute('d', heroTone === 'is-good'
 				? 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-4 10.2l2.7 2.8 5.3-5.6'
 				: (heroTone === 'is-danger'
 					? 'M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'
 					: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'));
-			orbSvg.appendChild(orbPath);
+			lm.heroTitleEl.textContent = heroTitle;
+			lm.heroSubEl.textContent = heroSub;
+			var pillsSig = [ g.scene_preset || '', onlineCnt, wanList.length, !!ft.hw_offload, !!g.autopilot_enabled ].join('|');
+			if (lm.heroPillsSig !== pillsSig) {
+				lm.heroPillsSig = pillsSig;
+				lm.heroPillsEl.innerHTML = '';
+				lm.heroPillsEl.appendChild(mw.badge(mw.scenePresetLabel(g.scene_preset), 'accent'));
+				lm.heroPillsEl.appendChild(mw.badge(_('Lines Online') + ' ' + onlineCnt + '/' + wanList.length, onlineCnt > 0 ? 'good' : ''));
+				lm.heroPillsEl.appendChild(mw.badge(ft.hw_offload ? _('0% CPU Offload') : _('SW Forwarding'), ft.hw_offload ? 'good' : 'warn'));
+				lm.heroPillsEl.appendChild(mw.badge(g.autopilot_enabled ? _('Auto-Pilot On') : _('Auto-Pilot Off'), g.autopilot_enabled ? 'info' : ''));
+			}
+			lm.heroDownEl.textContent = '↓ ' + mw.fmtBps(tSum.total_rx_bps || 0);
+			lm.heroUpEl.textContent = '↑ ' + mw.fmtBps(tSum.total_tx_bps || 0);
 
-			var heroBanner = E('div', { 'class': 'mw-hero ' + heroTone }, [
-				E('div', { 'class': 'mw-hero-left' }, [
-					E('div', { 'class': 'mw-hero-orb' }, orbSvg),
-					E('div', { 'style': 'min-width:0' }, [
-						E('div', { 'class': 'mw-hero-title' }, heroTitle),
-						E('div', { 'class': 'mw-hero-sub' }, heroSub),
-						E('div', { 'class': 'mw-hero-pills' }, [
-							mw.badge(mw.scenePresetLabel(g.scene_preset), 'accent'),
-							mw.badge(_('Lines Online') + ' ' + onlineCnt + '/' + wanList.length, onlineCnt > 0 ? 'good' : ''),
-							mw.badge(ft.hw_offload ? _('0% CPU Offload') : _('SW Forwarding'), ft.hw_offload ? 'good' : 'warn'),
-							mw.badge(g.autopilot_enabled ? _('Auto-Pilot On') : _('Auto-Pilot Off'), g.autopilot_enabled ? 'info' : '')
-						])
-					])
-				]),
-				E('div', { 'class': 'mw-hero-speeds' }, [
-					E('div', { 'class': 'mw-hero-speed' }, [
-						E('div', { 'class': 'mw-hero-speed-k' }, _('Live Download')),
-						E('div', { 'class': 'mw-hero-speed-v is-down' }, '↓ ' + mw.fmtBps(tSum.total_rx_bps || 0))
-					]),
-					E('div', { 'class': 'mw-hero-speed' }, [
-						E('div', { 'class': 'mw-hero-speed-k' }, _('Live Upload')),
-						E('div', { 'class': 'mw-hero-speed-v is-up' }, '↑ ' + mw.fmtBps(tSum.total_tx_bps || 0))
-					])
-				])
-			]);
-
-			var wanCardEls = wanList.map(function(w) {
+			/* Persistent per-WAN cards updated in place */
+			var unboundExisting = (st.existing_wans || []).filter(function(ew) { return !ew.bound_service_id; });
+			var wanCardsSig = wanList.length
+				? ('wans:' + wanList.map(function(w) { return w.id; }).join(','))
+				: ('empty:' + unboundExisting.map(function(ew) { return ew.iface; }).join(','));
+			if (lm.wanCardsSig !== wanCardsSig) {
+				lm.wanCardsSig = wanCardsSig;
+				lm.wanCardRefs = {};
+				lm.wanCardsHost.innerHTML = '';
+				if (wanList.length) {
+					var grid = E('div', { 'class': 'mw-wan-cards' });
+					wanList.forEach(function(w) {
+						var dot = E('span', { 'class': 'mw-pill-dot', 'style': 'background:' + w.color + ';width:10px;height:10px' });
+						var nameEl = E('strong', { 'style': 'font-size:15px' }, w.name);
+						var badgeSlot = E('span', {});
+						var rxEl = E('div', { 'class': 'mw-wan-metric-v' }, '');
+						var txEl = E('div', { 'class': 'mw-wan-metric-v' }, '');
+						var latEl = E('div', { 'class': 'mw-wan-metric-v' }, '');
+						var loadLbl = E('span', {}, '');
+						var lossEl = E('span', { 'class': 'mw-mono' }, '');
+						var barFill = E('div', { 'class': 'mw-bar-fill is-good', 'style': 'width:0%' });
+						grid.appendChild(E('div', { 'class': 'mw-wan-card' }, [
+							E('div', { 'class': 'mw-wan-card-top' }, [
+								E('div', { 'style': 'display:flex;align-items:center;gap:8px' }, [ dot, nameEl ]),
+								badgeSlot
+							]),
+							E('div', { 'class': 'mw-wan-metrics' }, [
+								E('div', { 'class': 'mw-wan-metric' }, [ E('div', { 'class': 'mw-wan-metric-k' }, _('Live Download')), rxEl ]),
+								E('div', { 'class': 'mw-wan-metric' }, [ E('div', { 'class': 'mw-wan-metric-k' }, _('Live Upload')), txEl ]),
+								E('div', { 'class': 'mw-wan-metric' }, [ E('div', { 'class': 'mw-wan-metric-k' }, _('Latency')), latEl ])
+							]),
+							E('div', {}, [
+								E('div', { 'style': 'display:flex;justify-content:space-between;font-size:11px;color:var(--mw-muted)' }, [ loadLbl, lossEl ]),
+								E('div', { 'class': 'mw-bar', 'style': 'margin-top:4px' }, [ barFill ])
+							])
+						]));
+						lm.wanCardRefs[w.id] = {
+							dot: dot, nameEl: nameEl, badgeSlot: badgeSlot, lastStatus: null,
+							rxEl: rxEl, txEl: txEl, latEl: latEl, loadLbl: loadLbl, lossEl: lossEl, barFill: barFill
+						};
+					});
+					lm.wanCardsHost.appendChild(grid);
+				} else {
+					lm.wanCardsHost.appendChild(E('div', { 'class': 'mw-home-cta' }, [
+						E('div', { 'style': 'flex:1 1 300px;min-width:0' }, [
+							E('div', { 'style': 'font-size:14.5px;font-weight:700;color:var(--mw-text);margin-bottom:3px' },
+								unboundExisting.length ? _('Ready to Connect Your Existing Broadband') : _('Add Your Broadband Lines to Get Started')),
+							E('div', { 'style': 'font-size:12.5px;color:var(--mw-muted);line-height:1.5' },
+								unboundExisting.length
+									? (_('Detected existing OpenWrt WAN interface(s):') + ' ' + unboundExisting.map(function(ew) { return ew.iface; }).join(', ') + ' — ' + _('bind them with one click (zero-drop) in WAN Services & Port Binding first.'))
+									: _('Add your optical or Ethernet broadband lines in one place for automatic failover and speed aggregation.'))
+						]),
+						E('a', { 'class': 'btn cbi-button cbi-button-positive', 'href': L.url('admin/network/bcm685xx_multiwan/services') },
+							unboundExisting.length ? _('Bind Existing Broadband →') : _('Add Broadband Lines →'))
+					]));
+				}
+			}
+			wanList.forEach(function(w) {
+				var r = lm.wanCardRefs[w.id];
+				if (!r) return;
 				var utilPct = Math.max(w.rx_util_pct || 0, w.tx_util_pct || 0);
 				var latVal = (w.ewma_latency_ms != null) ? (Number(w.ewma_latency_ms).toFixed(1) + ' ms')
 					: (w.latency_ms != null ? (Number(w.latency_ms).toFixed(1) + ' ms') : '-');
-				return E('div', { 'class': 'mw-wan-card' }, [
-					E('div', { 'class': 'mw-wan-card-top' }, [
-						E('div', { 'style': 'display:flex;align-items:center;gap:8px' }, [
-							E('span', { 'class': 'mw-pill-dot', 'style': 'background:' + w.color + ';width:10px;height:10px' }),
-							E('strong', { 'style': 'font-size:15px' }, w.name)
-						]),
-						mw.healthBadge(w.status)
-					]),
-					E('div', { 'class': 'mw-wan-metrics' }, [
-						E('div', { 'class': 'mw-wan-metric' }, [
-							E('div', { 'class': 'mw-wan-metric-k' }, _('Live Download')),
-							E('div', { 'class': 'mw-wan-metric-v' }, mw.fmtBps(w.rx_bps))
-						]),
-						E('div', { 'class': 'mw-wan-metric' }, [
-							E('div', { 'class': 'mw-wan-metric-k' }, _('Live Upload')),
-							E('div', { 'class': 'mw-wan-metric-v' }, mw.fmtBps(w.tx_bps))
-						]),
-						E('div', { 'class': 'mw-wan-metric' }, [
-							E('div', { 'class': 'mw-wan-metric-k' }, _('Latency')),
-							E('div', { 'class': 'mw-wan-metric-v' }, latVal)
-						])
-					]),
-					E('div', {}, [
-						E('div', { 'style': 'display:flex;justify-content:space-between;font-size:11px;color:var(--mw-muted)' }, [
-							E('span', {}, _('Line Load') + (w.down_mbps ? (' (' + w.down_mbps + 'M)') : '')),
-							E('span', { 'class': 'mw-mono' }, (utilPct || 0) + '% · ' + _('Loss') + ' ' + (w.loss_pct || 0) + '%')
-						]),
-						E('div', { 'class': 'mw-bar', 'style': 'margin-top:4px' }, [
-							E('div', { 'class': 'mw-bar-fill ' + (utilPct >= 85 ? 'is-danger' : (utilPct >= 60 ? 'is-warn' : 'is-good')), 'style': 'width:' + Math.min(100, utilPct || 0) + '%' })
-						])
-					])
-				]);
+				r.dot.style.background = w.color;
+				r.nameEl.textContent = w.name;
+				if (r.lastStatus !== w.status) {
+					r.lastStatus = w.status;
+					r.badgeSlot.innerHTML = '';
+					r.badgeSlot.appendChild(mw.healthBadge(w.status));
+				}
+				r.rxEl.textContent = mw.fmtBps(w.rx_bps);
+				r.txEl.textContent = mw.fmtBps(w.tx_bps);
+				r.latEl.textContent = latVal;
+				r.loadLbl.textContent = _('Line Load') + (w.down_mbps ? (' (' + w.down_mbps + 'M)') : '');
+				r.lossEl.textContent = (utilPct || 0) + '% · ' + _('Loss') + ' ' + (w.loss_pct || 0) + '%';
+				r.barFill.className = 'mw-bar-fill ' + (utilPct >= 85 ? 'is-danger' : (utilPct >= 60 ? 'is-warn' : 'is-good'));
+				r.barFill.style.width = Math.min(100, utilPct || 0) + '%';
 			});
 
-			var unboundExisting = (st.existing_wans || []).filter(function(ew) { return !ew.bound_service_id; });
-			var wanCardsWrap = wanCardEls.length
-				? E('div', { 'class': 'mw-wan-cards' }, wanCardEls)
-				: E('div', { 'class': 'mw-home-cta' }, [
-					E('div', { 'style': 'flex:1 1 300px;min-width:0' }, [
-						E('div', { 'style': 'font-size:14.5px;font-weight:700;color:var(--mw-text);margin-bottom:3px' },
-							unboundExisting.length ? _('Ready to Connect Your Existing Broadband') : _('Add Your Broadband Lines to Get Started')),
-						E('div', { 'style': 'font-size:12.5px;color:var(--mw-muted);line-height:1.5' },
-							unboundExisting.length
-								? (_('Detected existing OpenWrt WAN interface(s):') + ' ' + unboundExisting.map(function(ew) { return ew.iface; }).join(', ') + ' — ' + _('bind them with one click (zero-drop) in WAN Services & Port Binding first.'))
-								: _('Add your optical or Ethernet broadband lines in one place for automatic failover and speed aggregation.'))
-					]),
-					E('a', { 'class': 'btn cbi-button cbi-button-positive', 'href': L.url('admin/network/bcm685xx_multiwan/services') },
-						unboundExisting.length ? _('Bind Existing Broadband →') : _('Add Broadband Lines →'))
-				]);
-
-			var homeMetrics = [
-				{ id: 'rx', label: _('Live Download') },
-				{ id: 'tx', label: _('Live Upload') },
-				{ id: 'rtt', label: _('Latency') }
-			];
+			/* Persistent Scene time-series chart updated in place */
 			var curHomeMetric = (state.metric === 'tx' || state.metric === 'rtt') ? state.metric : 'rx';
-			var homeChartCard = E('div', { 'class': 'mw-card' }, [
-				E('div', { 'class': 'mw-card-head' }, [
-					E('h3', { 'class': 'mw-card-title' }, _('Live Internet Speed & Ping')),
-					E('div', { 'class': 'mw-chart-tabs' }, homeMetrics.map(function(tb) {
-						return E('button', {
-							'type': 'button',
-							'class': 'mw-chart-tab' + (curHomeMetric === tb.id ? ' is-active' : ''),
-							'click': function() {
-								state.metric = tb.id;
-								self.rerender(state, { liveOnly: true });
-							}
-						}, tb.label);
-					}))
-				]),
-				charts.renderTimeSeriesChart(history, wanList, curHomeMetric, { thresholdBps: ovThresholdBps })
-			]);
+			Object.keys(lm.homeTabBtns).forEach(function(k) {
+				lm.homeTabBtns[k].className = 'mw-chart-tab' + (curHomeMetric === k ? ' is-active' : '');
+			});
+			var homeChartEl = charts.renderTimeSeriesChart(history, wanList, curHomeMetric, { thresholdBps: ovThresholdBps }, state.sceneChartVp);
+			if (!lm.homeChartMounted) {
+				lm.homeChartMounted = true;
+				lm.homeChartSlot.appendChild(homeChartEl);
+			}
 
-			var sceneLive = E('div', {}, alerts.concat([ heroBanner, wanCardsWrap, homeChartCard ]));
 			if (skipDetail)
-				return { live: sceneLive, detail: null };
+				return { detail: null };
 
 			var apCardScene = mw.buildAutopilotCard(apData, st, { mode: 'scene', onRefresh: refreshAll });
 			var latestEv = (trk.events && trk.events.length) ? trk.events[trk.events.length - 1] : null;
@@ -1052,12 +1141,11 @@ return view.extend({
 			]);
 
 			return {
-				live: sceneLive,
 				detail: E('div', {}, [ apCardScene, homeTiles, sceneProHint ])
 			};
 		}
 
-		/* ==================== PRO MODE LIVE STRIP (fast path when skipDetail === true) ==================== */
+		/* ==================== PRO MODE LIVE STRIP (Persistent In-Place Updates) ==================== */
 		var discList = learnData.active_discoveries || [];
 		var proInsp = state.proInspect;
 		var proWs = state.proWs || 'overview';
@@ -1068,110 +1156,264 @@ return view.extend({
 		var allEvents = (trk.events || []).slice().reverse();
 		var apSumPro = (apData && apData.summary) || {};
 		var aiBadgeCnt = discList.length + (apSumPro.classified || 0);
-
 		var hasAccelUi = !!(st && st.accel_ui_installed);
-		var nocNatcAttrs = hasAccelUi
-			? { 'class': 'mw-noc-item', 'href': L.url('admin/network/bcm6856_accel/offload'), 'style': 'text-decoration:none;color:inherit' }
-			: { 'class': 'mw-noc-item' };
-		var nocTcamAttrs = hasAccelUi
-			? { 'class': 'mw-noc-item', 'href': L.url('admin/network/bcm6856_accel/tcam'), 'style': 'text-decoration:none;color:inherit', 'title': _('Core 0 TCAM Managed Slots #24-#31 (proxy_bypass)') }
-			: { 'class': 'mw-noc-item', 'title': _('Core 0 TCAM Managed Slots #24-#31 (proxy_bypass)') };
 
-		var nocStrip = E('div', { 'class': 'mw-noc-strip' }, [
-			E('span', { 'class': 'mw-noc-item' }, [
-				E('span', { 'class': 'mw-led ' + (g.enabled ? 'is-up' : 'is-warn') }),
-				E('span', {}, _('Orchestrator')),
-				E('strong', {}, g.enabled ? _('Active') : _('Standby'))
-			]),
-			E('span', { 'class': 'mw-noc-sep' }),
-			E('span', { 'class': 'mw-noc-item' }, [
-				E('span', { 'class': 'mw-led ' + (proInsp && proInsp.nft_active ? 'is-up' : '') }),
-				E('span', {}, 'NFT'),
-				E('strong', {}, proInsp ? (proInsp.nft_active ? 'inet bcm685xx_mwan' : _('Idle')) : '...')
-			]),
-			E('span', { 'class': 'mw-noc-sep' }),
-			E(hasAccelUi ? 'a' : 'span', nocNatcAttrs, [
-				E('span', { 'class': 'mw-led ' + (ft.hw_offload ? 'is-up' : 'is-warn') }),
-				E('span', {}, 'NATC'),
-				E('strong', {}, mw.fmtCount(hwTotal) + ' ' + _('flows'))
-			]),
-			E('span', { 'class': 'mw-noc-sep' }),
-			E('span', { 'class': 'mw-noc-item', 'title': _('Core 0 PORT_SMAC_TBL (8 slots)') }, [
-				E('span', {}, 'SMAC'),
-				E('strong', {}, smacUsed + '/' + smacMax)
-			]),
-			E('span', { 'class': 'mw-noc-item', 'title': _('Core 0 ENCAP_TBL (16 slots)') }, [
-				E('span', {}, 'ENCAP'),
-				E('strong', {}, encapUsed + '/' + encapMax)
-			]),
-			E(hasAccelUi ? 'a' : 'span', nocTcamAttrs, [
-				E('span', { 'class': 'mw-led ' + (tcamMwanCnt > 0 ? 'is-up' : '') }),
-				E('span', {}, 'TCAM'),
-				E('strong', {}, tcamMwanCnt + '/8' + (tcamFpBypass ? (' · ' + mw.fmtCount(tcamFpBypass)) : ''))
-			]),
-			E('span', { 'class': 'mw-noc-sep' }),
-			E('span', { 'class': 'mw-noc-item' }, [
-				E('span', {}, _('Rules')),
-				E('strong', {}, proInsp ? ('v4:' + ip4Cnt + ' v6:' + ip6Cnt + ' tbl:' + tblCnt) : '-')
-			]),
-			E('span', { 'class': 'mw-noc-sep' }),
-			E('span', { 'class': 'mw-noc-item' }, [
-				E('span', { 'class': 'mw-led ' + (g.proxy_compat !== false ? 'is-up' : 'is-warn') }),
-				E('span', {}, _('Proxy')),
-				E('strong', {}, g.proxy_compat !== false ? 'mangle+5' : _('Off'))
-			]),
-			E('span', { 'class': 'mw-noc-sep' }),
-			E('span', { 'class': 'mw-noc-item' }, [
-				E('span', { 'class': 'mw-led ' + (mv.supported ? 'is-up' : '') }),
-				E('span', {}, 'MACVLAN'),
-				E('strong', {}, mv.supported ? _('HW') : _('SW'))
-			])
-		]);
+		var pm = self.ensureLiveMount(state, 'pro', hasAccelUi);
+		syncAlerts(pm);
 
-		var wsDefs = [
-			{ id: 'overview', label: _('Telemetry & Matrix'), cnt: (tSum.online_wans || 0) + '/' + (tSum.total_wans || routeSvcs.length) },
-			{ id: 'kernel', label: _('Data-Plane & Kernel'), cnt: proInsp ? ('tbl ' + tblCnt) : '...' },
-			{ id: 'ai', label: _('AI & Self-Learning'), cnt: String(aiBadgeCnt) },
-			{ id: 'events', label: _('Event Audit Log'), cnt: String(allEvents.length) }
-		];
-		var wsBar = E('div', { 'class': 'mw-pro-ws-tabs', 'role': 'tablist' }, wsDefs.map(function(ws) {
-			return E('button', {
-				'type': 'button',
-				'role': 'tab',
-				'class': 'mw-pro-ws-tab' + (proWs === ws.id ? ' is-active' : ''),
-				'click': function() {
-					state.proWs = ws.id;
-					if (ws.id === 'kernel' && !state.proInspect) {
-						mw.callProInspect().then(function(r) {
-							state.proInspect = r;
-							self.rerender(state, { forceDetail: true });
-						}, function() {
-							self.rerender(state, { forceDetail: true });
-						});
-					} else {
-						self.rerender(state, { forceDetail: true });
-					}
-				}
-			}, [
-				E('span', {}, ws.label),
-				E('span', { 'class': 'mw-pro-ws-cnt' }, ws.cnt)
-			]);
-		}));
+		/* Update persistent NOC strip in place */
+		var nftUp = proInsp ? !!proInsp.nft_active : !!tNft.available;
+		pm.nocOrchLed.className = 'mw-led ' + (g.enabled ? 'is-up' : 'is-warn');
+		pm.nocOrchVal.textContent = g.enabled ? _('Active') : _('Standby', 'bcm685xx-multiwan');
+		pm.nocNftLed.className = 'mw-led ' + (nftUp ? 'is-up' : '');
+		pm.nocNftVal.textContent = nftUp ? 'inet bcm685xx_mwan' : _('Idle');
+		pm.nocNatcLed.className = 'mw-led ' + (ft.hw_offload ? 'is-up' : 'is-warn');
+		pm.nocNatcVal.textContent = mw.fmtCount(hwTotal) + ' ' + _('flows');
+		pm.nocSmacVal.textContent = smacUsed + '/' + smacMax;
+		pm.nocEncapVal.textContent = encapUsed + '/' + encapMax;
+		pm.nocTcamLed.className = 'mw-led ' + (tcamMwanCnt > 0 ? 'is-up' : '');
+		pm.nocTcamVal.textContent = tcamMwanCnt + '/8' + (tcamFpBypass ? (' · ' + mw.fmtCount(tcamFpBypass)) : '');
+		pm.nocRulesVal.textContent = proInsp ? ('v4:' + ip4Cnt + ' v6:' + ip6Cnt + ' tbl:' + tblCnt) : String((cfg.rules || []).length);
+		pm.nocProxyLed.className = 'mw-led ' + (g.proxy_compat !== false ? 'is-up' : 'is-warn');
+		pm.nocProxyVal.textContent = g.proxy_compat !== false ? 'mangle+5' : _('Off');
+		pm.nocMvLed.className = 'mw-led ' + (mv.supported ? 'is-up' : '');
+		pm.nocMvVal.textContent = mv.supported ? _('HW') : _('SW');
 
-		var liveNodes = alerts.concat([ nocStrip, kpis, wsBar ]);
-		if (proWs === 'overview')
-			liveNodes.push(dashSplit, pipeCard);
-
-		if (skipDetail) {
-			if (proWs === 'ai' && g.learn_enabled !== false && g.learn_tcn_enabled !== false &&
-			    state.tcnVp && state.tcnVp._widget && !state.tcnVp.dragging && !state.tcnVp.fullscreen) {
-				state.tcnVp._widget.update(buildTcnGraphModel());
-			}
-			return {
-				live: E('div', {}, liveNodes),
-				detail: null
-			};
+		/* Update persistent 4 KPI cards in place */
+		pm.kpi1Down.textContent = '↓ ' + mw.fmtBps(tSum.total_rx_bps || 0);
+		pm.kpi1Up.textContent = '↑ ' + mw.fmtBps(tSum.total_tx_bps || 0);
+		if (tSum.total_down_mbps > 0) {
+			pm.kpi1Bar.style.display = '';
+			pm.kpi1BarFill.className = 'mw-bar-fill' + (aggDownPct >= 85 ? ' is-danger' : (aggDownPct >= 65 ? ' is-warn' : ' is-good'));
+			pm.kpi1BarFill.style.width = aggDownPct + '%';
+		} else {
+			pm.kpi1Bar.style.display = 'none';
 		}
+		pm.kpi1Sub.textContent = _('Online WANs') + ': ' + (tSum.online_wans || 0) + ' / ' + (tSum.total_wans || routeSvcs.length) +
+			(tSum.total_down_mbps > 0 ? (' · ' + aggDownPct + '% / ' + tSum.total_down_mbps + 'M') : '');
+
+		pm.kpi2Val.textContent = String(tSum.sticky_total || 0);
+		pm.kpi2BarFill.style.width = stickyRatePct + '%';
+		pm.kpi2Sub.textContent = _('Hit rate') + ': ' + stickyRatePct + '% · ' + _('Click to inspect');
+
+		pm.kpi3Val.textContent = mw.fmtCount(tSum.p2p_packets || 0) + ' ' + _('pkts');
+		pm.kpi3Sub1.textContent = g.p2p_accel_enabled
+			? (_('Active pool') + ': ' + (g.p2p_accel_pool || '-') + ' · ' + mw.fmtBytes(tSum.p2p_bytes || 0))
+			: _('Disabled — enable in Policy & Load Balancing');
+		pm.kpi3Sub2.textContent = _('Tracked P2P endpoints') + ': ' + (tSum.p2p_ep_count || 0);
+
+		pm.kpi4Val.textContent = String(hwTotal);
+		pm.kpi4Sub.textContent = 'NATC v4 ' + (flows.ipv4 || 0) + ' · v6 ' + (flows.ipv6 || 0) + ' · L2 ' + (flows.bridge || 0) +
+			' · SMAC ' + smacUsed + '/' + smacMax + ' · ENCAP ' + encapUsed + '/' + encapMax +
+			(fe.cores_online ? (' · ' + fe.cores_online + '/' + (fe.cores_total || 8) + ' RNR') : '');
+		var kpi4Sig = [ !!ft.hw_offload, tcamMwanCnt, tcamFpBypass, !!mv.supported ].join('|');
+		if (pm.kpi4BadgesSig !== kpi4Sig) {
+			pm.kpi4BadgesSig = kpi4Sig;
+			pm.kpi4Badges.innerHTML = '';
+			pm.kpi4Badges.appendChild(mw.badge(ft.hw_offload ? _('HW Flowtable On') : _('HW Flowtable Off'), ft.hw_offload ? 'good' : 'warn'));
+			pm.kpi4Badges.appendChild(mw.badge(_('TCAM Bypass') + ' ' + tcamMwanCnt + '/8' + (tcamFpBypass ? (' · ' + mw.fmtCount(tcamFpBypass)) : ''), tcamMwanCnt > 0 ? 'info' : ''));
+			pm.kpi4Badges.appendChild(mw.badge(mv.supported ? _('macvlan HW Ready') : _('macvlan SW Only'), mv.supported ? 'good' : 'info'));
+		}
+
+		/* Update persistent workspace tab bar */
+		var wsCntVals = {
+			overview: (tSum.online_wans || 0) + '/' + (tSum.total_wans || routeSvcs.length),
+			kernel: proInsp ? ('tbl ' + tblCnt) : 'inspect',
+			ai: String(aiBadgeCnt),
+			events: String(allEvents.length)
+		};
+		Object.keys(pm.wsBtns).forEach(function(k) {
+			pm.wsBtns[k].className = 'mw-pro-ws-tab' + (proWs === k ? ' is-active' : '');
+			pm.wsCnts[k].textContent = wsCntVals[k];
+		});
+
+		/* Update persistent Pro Overview charts, ratio bars & topology in place */
+		pm.proOverviewWrap.style.display = (proWs === 'overview') ? '' : 'none';
+		if (proWs === 'overview') {
+			Object.keys(pm.proTabBtns).forEach(function(k) {
+				pm.proTabBtns[k].className = 'mw-chart-tab' + (state.metric === k ? ' is-active' : '');
+			});
+			var proChartEl = charts.renderTimeSeriesChart(history, wanList, state.metric, { thresholdBps: ovThresholdBps }, state.proChartVp);
+			if (!pm.proChartMounted) {
+				pm.proChartMounted = true;
+				pm.proChartSlot.appendChild(proChartEl);
+			}
+
+			/* Configured Weight vs Actual Share (in-place donut + ratio bars) */
+			var defPoolObj = null;
+			(cfg.pools || []).forEach(function(p) {
+				if (p.id === g.default_pool)
+					defPoolObj = p;
+			});
+			var targetWeights = {};
+			if (defPoolObj && defPoolObj.members && defPoolObj.members.length) {
+				defPoolObj.members.forEach(function(ms) {
+					var parts = String(ms).split(':');
+					targetWeights[parts[0]] = Math.max(1, parseInt(parts[2], 10) || 1);
+				});
+			} else {
+				wanList.forEach(function(w) { targetWeights[w.id] = w.weight || 1; });
+			}
+			var sumTargetW = 0, sumLiveRate = 0, sumSvcPkts = 0;
+			wanList.forEach(function(w) {
+				if (w.status !== 'offline')
+					sumTargetW += (targetWeights[w.id] || 0);
+				sumLiveRate += (w.rx_bps + w.tx_bps);
+				sumSvcPkts += ((tNft.svc_counters && tNft.svc_counters[w.id] && tNft.svc_counters[w.id].packets) || 0);
+			});
+
+			if (wanList.length) {
+				pm.ratioEmptyEl.style.display = 'none';
+				pm.ratioLayout.style.display = '';
+				var donutSegs = wanList.map(function(w) {
+					var live = w.rx_bps + w.tx_bps;
+					var pkts = (tNft.svc_counters && tNft.svc_counters[w.id] && tNft.svc_counters[w.id].packets) || 0;
+					return { label: w.name, value: sumLiveRate > 0 ? live : pkts, color: w.color };
+				});
+				var donutEl = charts.renderDonutChart(donutSegs, charts.fmtRateShort(sumLiveRate), sumLiveRate > 0 ? _('Live Total') : _('By Connections'), state.donutVp);
+				if (!pm.ratioDonutMounted) {
+					pm.ratioDonutMounted = true;
+					pm.ratioDonutSlot.appendChild(donutEl);
+				}
+
+				var ratioSig = wanList.map(function(w) { return w.id; }).join(',');
+				if (pm.ratioSig !== ratioSig) {
+					pm.ratioSig = ratioSig;
+					pm.ratioRefs = {};
+					pm.ratioBarsSlot.innerHTML = '';
+					wanList.forEach(function(w) {
+						var dot = E('span', { 'class': 'mw-pill-dot', 'style': 'background:' + w.color });
+						var nameEl = E('strong', {}, w.name);
+						var pctEl = E('span', { 'class': 'mw-mono', 'style': 'color:var(--mw-muted)' }, '');
+						var tgtTrack = E('div', { 'class': 'mw-ratio-track' });
+						var tgtFill = E('div', { 'class': 'mw-ratio-fill is-target', 'style': 'width:0%;background:' + w.color });
+						tgtTrack.appendChild(tgtFill);
+						var actTrack = E('div', { 'class': 'mw-ratio-track' });
+						var actFill = E('div', { 'class': 'mw-ratio-fill', 'style': 'width:0%;background:' + w.color });
+						actTrack.appendChild(actFill);
+						var subEl = E('div', { 'class': 'mw-mono', 'style': 'font-size:11px;color:var(--mw-muted)' }, '');
+						pm.ratioBarsSlot.appendChild(E('div', { 'class': 'mw-ratio-item' }, [
+							E('div', { 'class': 'mw-ratio-head' }, [ E('span', {}, [ dot, nameEl ]), pctEl ]),
+							tgtTrack, actTrack, subEl
+						]));
+						pm.ratioRefs[w.id] = {
+							dot: dot, nameEl: nameEl, pctEl: pctEl,
+							tgtTrack: tgtTrack, tgtFill: tgtFill,
+							actTrack: actTrack, actFill: actFill, subEl: subEl
+						};
+					});
+				}
+				wanList.forEach(function(w) {
+					var r = pm.ratioRefs[w.id];
+					if (!r) return;
+					var tw = (w.status !== 'offline') ? (targetWeights[w.id] || 0) : 0;
+					var targetPct = sumTargetW > 0 ? Math.round((tw * 100) / sumTargetW) : 0;
+					var live = w.rx_bps + w.tx_bps;
+					var pkts = (tNft.svc_counters && tNft.svc_counters[w.id] && tNft.svc_counters[w.id].packets) || 0;
+					var actualPct = sumLiveRate > 0
+						? Math.round((live * 100) / sumLiveRate)
+						: (sumSvcPkts > 0 ? Math.round((pkts * 100) / sumSvcPkts) : 0);
+					r.dot.style.background = w.color;
+					r.nameEl.textContent = w.name;
+					r.pctEl.textContent = _('Target') + ' ' + targetPct + '% · ' + _('Actual') + ' ' + actualPct + '%';
+					r.tgtTrack.title = _('Configured Weight Share') + ': ' + targetPct + '%';
+					r.tgtFill.style.width = targetPct + '%';
+					r.tgtFill.style.background = w.color;
+					r.actTrack.title = _('Actual Traffic Share') + ': ' + actualPct + '%';
+					r.actFill.style.width = actualPct + '%';
+					r.actFill.style.background = w.color;
+					r.subEl.textContent = '↓ ' + mw.fmtBps(w.rx_bps) + ' · ↑ ' + mw.fmtBps(w.tx_bps) + ' · HW ' + w.hw_flows;
+				});
+			} else {
+				pm.ratioEmptyEl.style.display = '';
+				pm.ratioLayout.style.display = 'none';
+			}
+
+			/* Interactive SVG Traffic Steering Pipeline (already persistent via state.topoVp) */
+			if (wanList.length) {
+				pm.pipeEmptyEl.style.display = 'none';
+				pm.pipeSlot.style.display = '';
+				var pipeSources = [
+					{ id: 'src_lan', title: _('LAN Clients & Rules'), sub: (cfg.rules || []).filter(function(r) { return r.enabled; }).length + ' ' + _('active rules'), color: 'var(--mw-accent)' }
+				];
+				if (g.p2p_accel_enabled) {
+					pipeSources.push({
+						id: 'src_p2p',
+						title: _('P2P / Multi-Thread'),
+						sub: mw.fmtCount(tSum.p2p_packets || 0) + ' pkts · ' + (tSum.p2p_ep_count || 0) + ' eps',
+						color: 'var(--mw-warn)'
+					});
+				}
+				var enabledPools = (cfg.pools || []).filter(function(p) { return p.enabled; });
+				var pipePools = enabledPools.map(function(p) {
+					var prt = tPools[p.id] || {};
+					var pSticky = 0;
+					Object.keys((tNft.sticky_counts && tNft.sticky_counts[p.id]) || {}).forEach(function(sid) {
+						pSticky += (tNft.sticky_counts[p.id][sid].total || 0);
+					});
+					var sub = p.policy + (pSticky > 0 ? (' · ' + pSticky + ' held') : '') + (prt.overflow_active ? ' · OVERFLOW' : '');
+					return {
+						id: 'pool_' + p.id,
+						title: p.name || p.id,
+						sub: sub,
+						color: prt.overflow_active ? 'var(--mw-warn)' : 'var(--mw-info)'
+					};
+				});
+				if (!pipePools.length)
+					pipePools.push({ id: 'pool_main', title: _('Main Routing Table'), sub: _('Direct Metric'), color: 'var(--mw-muted)' });
+				var pipeWans = wanList.map(function(w) {
+					return {
+						id: 'wan_' + w.id,
+						title: w.name,
+						sub: charts.fmtRateShort(w.rx_bps + w.tx_bps) + (w.latency_ms != null ? (' · ' + w.latency_ms + 'ms') : '') + ' · HW ' + w.hw_flows,
+						color: w.color,
+						offline: w.status === 'offline'
+					};
+				});
+				var pipeEdges = [];
+				pipePools.forEach(function(pp) {
+					var isDef = (pp.id === 'pool_' + g.default_pool) || !g.default_pool;
+					pipeEdges.push({ from: 'src_lan', to: pp.id, weight_pct: isDef ? 55 : 25, color: 'var(--mw-accent)', active: true });
+				});
+				if (g.p2p_accel_enabled && g.p2p_accel_pool) {
+					pipeEdges.push({ from: 'src_p2p', to: 'pool_' + g.p2p_accel_pool, weight_pct: 45, color: 'var(--mw-warn)', active: (tSum.p2p_packets || 0) > 0, dashed: true });
+				}
+				if (enabledPools.length) {
+					enabledPools.forEach(function(p) {
+						var totalW = 0;
+						(p.members || []).forEach(function(ms) { totalW += (parseInt(String(ms).split(':')[2], 10) || 1); });
+						(p.members || []).forEach(function(ms) {
+							var parts = String(ms).split(':');
+							var sid = parts[0];
+							var wObj = wanList.filter(function(x) { return x.id === sid; })[0];
+							if (!wObj) return;
+							var wPct = totalW > 0 ? ((parseInt(parts[2], 10) || 1) * 100 / totalW) : 50;
+							pipeEdges.push({ from: 'pool_' + p.id, to: 'wan_' + sid, weight_pct: wPct, color: wObj.color, active: wObj.status !== 'offline' });
+						});
+					});
+				} else {
+					wanList.forEach(function(w) {
+						pipeEdges.push({ from: 'pool_main', to: 'wan_' + w.id, weight_pct: 50, color: w.color, active: w.status !== 'offline' });
+					});
+				}
+				var pipeEl = charts.renderFlowPipeline({
+					sources: pipeSources,
+					pools: pipePools,
+					wans: pipeWans,
+					edges: pipeEdges
+				}, state.topoVp);
+				if (!pm.pipeMounted) {
+					pm.pipeMounted = true;
+					pm.pipeSlot.appendChild(pipeEl);
+				}
+			} else {
+				pm.pipeEmptyEl.style.display = '';
+				pm.pipeSlot.style.display = 'none';
+			}
+		}
+
+		if (skipDetail)
+			return { detail: null };
 
 		/* 4. Policy Rule Hit Leaderboard */
 		var domCounts = tNft.dom_set_counts || {};
@@ -1395,11 +1637,14 @@ return view.extend({
 		var ignoreList = learnData.learn_ignore || g.learn_ignore || [];
 
 		function refreshLearn() {
-			Promise.all([ mw.callStatus(), mw.callLearnStatus() ]).then(function(pair) {
+			return Promise.all([ mw.callStatus(), mw.callLearnStatus() ]).then(function(pair) {
 				if (pair[0] && pair[0].ok) state.status = pair[0];
-				if (pair[1] && pair[1].ok) state.learn = pair[1];
-				self.rerender(state);
-			});
+				if (pair[1] && pair[1].ok) {
+					state.learn = pair[1];
+					state.learnLoaded = true;
+				}
+				self.rerender(state, { forceDetail: true });
+			}).catch(mw.showRpcError);
 		}
 
 		var tcnStrip = '';
@@ -1421,10 +1666,17 @@ return view.extend({
 				]);
 			});
 
-			/* Build interactive 1D-TCN Dilated Causal Convolution Path model when AI workspace is active */
+			/* Only redraw 1D-TCN graph when AI workspace is active AND learn snapshot version changed */
 			var tcnGraphNode = '';
-			if (state.uiMode === 'pro' && state.proWs === 'ai')
-				tcnGraphNode = charts.renderTcnConvGraph(buildTcnGraphModel(), state.tcnVp);
+			if (state.uiMode === 'pro' && state.proWs === 'ai') {
+				var curLearnVer = learnSnapshotVersion(learnData, tel);
+				if (!state.tcnVp._widget || curLearnVer !== state.lastTcnLearnVer) {
+					state.lastTcnLearnVer = curLearnVer;
+					tcnGraphNode = charts.renderTcnConvGraph(buildTcnGraphModel(), state.tcnVp);
+				} else {
+					tcnGraphNode = state.tcnVp._widget.el;
+				}
+			}
 
 			tcnStrip = E('div', { 'class': 'mw-sec-box', 'style': 'margin-bottom:14px' }, [
 				E('div', { 'class': 'mw-sec-title' }, [
@@ -1838,7 +2090,6 @@ return view.extend({
 		}
 
 		return {
-			live: E('div', {}, liveNodes),
 			detail: E('div', {}, detailNodes)
 		};
 	},
@@ -1856,9 +2107,7 @@ return view.extend({
 		var skipDetail = liveOnly || canvasBusy || (!o.forceDetail && ae && state.detailSlot.contains(ae) &&
 			(ae.tagName === 'SELECT' || ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA'));
 		var parts = this.buildDashboard(state.status, state.telemetry, state.learn, state.autopilot, state, skipDetail);
-		state.liveSlot.innerHTML = '';
-		state.liveSlot.appendChild(parts.live);
-		if (!skipDetail && parts.detail) {
+		if (!skipDetail && parts && parts.detail) {
 			state.detailSlot.innerHTML = '';
 			state.detailSlot.appendChild(parts.detail);
 		}
@@ -1887,8 +2136,13 @@ return view.extend({
 			evFilter: 'all',
 			proTab: 'rules',
 			proInspect: insp0,
+			sceneChartVp: {},
+			proChartVp: {},
+			donutVp: {},
 			topoVp: {},
 			tcnVp: {},
+			lastTcnLearnVer: null,
+			_liveMount: null,
 			simVals: null,
 			simResult: null,
 			tick: 0,
@@ -1903,25 +2157,88 @@ return view.extend({
 			state.detailSlot
 		]);
 
+		var pollInFlight = false;
+		var pendingFullRefresh = false;
+		var pendingForceDetail = false;
+		var pendingForceCache = false;
+
+		function refreshFullNow(forceDetail, forceCache) {
+			if (pollInFlight) {
+				pendingFullRefresh = true;
+				pendingForceDetail = pendingForceDetail || !!forceDetail;
+				pendingForceCache = pendingForceCache || !!forceCache;
+				return Promise.resolve();
+			}
+			pollInFlight = true;
+			var wantLearn = (state.uiMode === 'pro');
+			var wantInspect = (state.uiMode === 'pro' && state.proWs === 'kernel');
+			var reqs = [ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ];
+			if (wantLearn)
+				reqs.push(mw.callLearnStatus().catch(function() { return {}; }));
+			if (wantInspect)
+				reqs.push(mw.callProInspect().catch(function() { return null; }));
+			return Promise.all(reqs).then(function(res) {
+				if (res[0] && res[0].ok) state.status = res[0];
+				if (res[1] && res[1].ok) state.telemetry = res[1];
+				if (res[2] && res[2].ok) state.autopilot = res[2];
+				var idx = 3;
+				if (wantLearn) {
+					if (res[idx] && res[idx].ok) {
+						state.learn = res[idx];
+						state.learnLoaded = true;
+					}
+					idx++;
+				}
+				if (wantInspect && res[idx])
+					state.proInspect = res[idx];
+				writeCockpitCache([ state.status, state.telemetry, state.learnLoaded ? state.learn : null, state.autopilot, state.proInspect ], !!forceCache);
+				renderHeader();
+				self.rerender(state, { liveOnly: false, forceDetail: !!forceDetail });
+			}, function() {}).finally(function() {
+				pollInFlight = false;
+				if (pendingFullRefresh && rootEl.isConnected) {
+					var fd = pendingForceDetail;
+					var fc = pendingForceCache;
+					pendingFullRefresh = false;
+					pendingForceDetail = false;
+					pendingForceCache = false;
+					refreshFullNow(fd, fc);
+				}
+			});
+		}
+
+		function reloadInPlace() {
+			mw.clearViewCaches();
+			return refreshFullNow(true, true);
+		}
+
 		function switchMode(nextMode) {
 			state.uiMode = nextMode;
 			rootEl.className = 'bcmmw' + (nextMode === 'pro' ? ' is-pro' : '');
 			renderHeader();
-			if (nextMode === 'pro' && (!state.learnLoaded || !state.proInspect)) {
-				Promise.all([
-					state.learnLoaded ? Promise.resolve(state.learn) : mw.callLearnStatus().catch(function() { return {}; }),
-					state.proInspect ? Promise.resolve(state.proInspect) : mw.callProInspect().catch(function() { return null; })
-				]).then(function(pair) {
-					state.learn = pair[0] || {};
-					state.learnLoaded = true;
-					if (pair[1]) state.proInspect = pair[1];
+			if (nextMode === 'pro') {
+				var needLearn = !state.learnLoaded;
+				var needInsp = (state.proWs === 'kernel' && !state.proInspect);
+				if (needLearn || needInsp) {
 					self.rerender(state, { forceDetail: true });
-				}, function() {
-					self.rerender(state, { forceDetail: true });
-				});
-			} else {
-				self.rerender(state, { forceDetail: true });
+					Promise.all([
+						needLearn ? mw.callLearnStatus().catch(function() { return {}; }) : Promise.resolve(state.learn),
+						needInsp ? mw.callProInspect().catch(function() { return null; }) : Promise.resolve(state.proInspect)
+					]).then(function(pair) {
+						if (needLearn) {
+							state.learn = pair[0] || {};
+							state.learnLoaded = true;
+						}
+						if (needInsp && pair[1])
+							state.proInspect = pair[1];
+						self.rerender(state, { forceDetail: true });
+					}, function() {
+						self.rerender(state, { forceDetail: true });
+					});
+					return;
+				}
 			}
+			self.rerender(state, { forceDetail: true });
 		}
 		state.onSwitchToPro = function() { switchMode('pro'); };
 
@@ -1933,7 +2250,7 @@ return view.extend({
 				'click': function() {
 					var next = curG.enabled ? '0' : '1';
 					mw.callSaveGlobal({ enabled: next }).then(function() {
-						return mw.runApply(function() { window.location.reload(); });
+						return mw.runApply(reloadInPlace);
 					}).catch(mw.showRpcError);
 				}
 			}, curG.enabled ? _('Disable Orchestrator') : _('Enable & Apply'));
@@ -1943,7 +2260,7 @@ return view.extend({
 			if (isPro) {
 				toolActs.push(E('button', { 'class': 'btn cbi-button', 'click': function() { self.openSimulatorModal(state.status); } }, _('Route Simulator')));
 				toolActs.push(E('button', { 'class': 'btn cbi-button', 'click': function() { mw.openExportModal('full', 'json'); } }, _('Export')));
-				toolActs.push(E('button', { 'class': 'btn cbi-button', 'click': function() { mw.openImportModal(function() { window.location.reload(); }); } }, _('Import')));
+				toolActs.push(E('button', { 'class': 'btn cbi-button', 'click': function() { mw.openImportModal(reloadInPlace); } }, _('Import')));
 				toolActs.push(E('button', { 'class': 'btn cbi-button', 'click': function() { mw.showPreviewModal(); } }, _('Preview Topology')));
 			} else {
 				toolActs.push(E('a', { 'class': 'btn cbi-button', 'href': L.url('admin/network/bcm685xx_multiwan/services') }, _('Manage Broadband')));
@@ -1952,7 +2269,7 @@ return view.extend({
 			var primaryActs = [
 				E('button', {
 					'class': 'btn cbi-button cbi-button-action',
-					'click': function() { mw.runApply(function() { window.location.reload(); }); }
+					'click': function() { mw.runApply(reloadInPlace); }
 				}, _('Apply Now')),
 				toggleBtn
 			];
@@ -1983,36 +2300,8 @@ return view.extend({
 		renderHeader();
 		this.rerender(state, { forceDetail: true });
 
-		var pollInFlight = false;
-		function refreshFullNow(forceDetail) {
-			if (pollInFlight)
-				return Promise.resolve();
-			pollInFlight = true;
-			var reqs = [ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ];
-			if (state.uiMode === 'pro') {
-				reqs.push(mw.callLearnStatus().catch(function() { return {}; }));
-				reqs.push(mw.callProInspect().catch(function() { return null; }));
-			}
-			return Promise.all(reqs).then(function(res) {
-				if (res[0] && res[0].ok) state.status = res[0];
-				if (res[1] && res[1].ok) state.telemetry = res[1];
-				if (res[2] && res[2].ok) state.autopilot = res[2];
-				if (res[3] && res[3].ok) {
-					state.learn = res[3];
-					state.learnLoaded = true;
-				}
-				if (res[4])
-					state.proInspect = res[4];
-				writeCockpitCache([ state.status, state.telemetry, state.learnLoaded ? state.learn : null, state.autopilot, state.proInspect ]);
-				renderHeader();
-				self.rerender(state, { liveOnly: false, forceDetail: !!forceDetail });
-			}, function() {}).finally(function() {
-				pollInFlight = false;
-			});
-		}
-
 		if (fromCache)
-			refreshFullNow(false);
+			refreshFullNow(false, true);
 
 		/* Adaptive visibility-aware polling with automatic teardown on view detach / pagehide */
 		var pollSec = g.enabled ? Math.max(3, Math.min(10, Number(g.telemetry_interval) || 3)) : 12;
@@ -2025,10 +2314,10 @@ return view.extend({
 			try { poll.remove(pollFn); } catch (e) {}
 			document.removeEventListener('visibilitychange', onVisChange);
 			window.removeEventListener('pagehide', cleanup);
-			if (state.topoVp && state.topoVp._widget && typeof state.topoVp._widget.destroy === 'function')
-				state.topoVp._widget.destroy();
-			if (state.tcnVp && state.tcnVp._widget && typeof state.tcnVp._widget.destroy === 'function')
-				state.tcnVp._widget.destroy();
+			[ state.sceneChartVp, state.proChartVp, state.topoVp, state.tcnVp ].forEach(function(vp) {
+				if (vp && vp._widget && typeof vp._widget.destroy === 'function')
+					vp._widget.destroy();
+			});
 		}
 
 		function pollFn() {

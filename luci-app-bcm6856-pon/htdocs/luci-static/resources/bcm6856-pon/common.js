@@ -129,7 +129,7 @@ var callRnrFlows = rpc.declare({
 
 /* ===== Constants & Persistent UI State ===== */
 var SVG_NS = 'http://www.w3.org/2000/svg';
-var PON_CSS_VER = '20261227a';
+var PON_CSS_VER = '20261228a';
 
 var PON_MODES = {
 	'auto': _('Auto Detect'),
@@ -165,8 +165,37 @@ var lanRateSample = null;
 var rnrFlowUiState = {
 	proto: 'all',
 	filter: '',
-	loading: false
+	loading: false,
+	page: 1,
+	pageSize: 50
 };
+
+/* ===== SWR Session Cache Helpers ===== */
+function cacheGet(key, maxAgeMs) {
+	if (typeof window === 'undefined' || !window.sessionStorage)
+		return null;
+	try {
+		var raw = window.sessionStorage.getItem(key);
+		if (!raw)
+			return null;
+		var obj = JSON.parse(raw);
+		if (!obj || typeof obj !== 'object' || !obj.ts)
+			return null;
+		if (maxAgeMs > 0 && (Date.now() - obj.ts) > maxAgeMs)
+			return null;
+		return obj.data;
+	} catch (e) {
+		return null;
+	}
+}
+
+function cacheSet(key, data) {
+	if (typeof window === 'undefined' || !window.sessionStorage)
+		return;
+	try {
+		window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), data: data }));
+	} catch (e) {}
+}
 
 /* ===== Low-Level Helpers ===== */
 function ensureCss() {
@@ -558,24 +587,34 @@ function pageHeader(model, title, description, updatedNode, onRefresh, extraCont
 /* ===== Laser State & Mandatory Eye-Safety Modal ===== */
 function getLaserState(ponData, optData) {
 	var st = ponData || {};
+	var laser = (st.laser && typeof st.laser === 'object') ? st.laser : {};
 	var hw = (st.hardware && typeof st.hardware === 'object') ? st.hardware : {};
 	var serdes = (st.serdes && typeof st.serdes === 'object') ? st.serdes : {};
 	var opt = Object.assign({}, st.optical || {}, optData || {});
 
-	var emitting = st.laser_tx_enabled !== undefined ? flag(st.laser_tx_enabled) : false;
-	var allow = st.laser_tx_allow !== undefined ? flag(st.laser_tx_allow) : false;
+	var emitting = st.laser_tx_enabled !== undefined ? flag(st.laser_tx_enabled) :
+		(laser.tx_enabled !== undefined ? flag(laser.tx_enabled) : false);
+	var allow = st.laser_tx_allow !== undefined ? flag(st.laser_tx_allow) :
+		(laser.armed !== undefined ? flag(laser.armed) || emitting : false);
 	var armed = !emitting && allow;
 
-	var softDis = pick(opt, [ 'tx_disable', 'soft_tx_disable', 'tx_disabled' ]);
+	var softDis = pick(laser, [ 'soft_tx_disable', 'tx_disable' ]);
+	if (softDis === undefined)
+		softDis = pick(opt, [ 'tx_disable', 'soft_tx_disable', 'tx_disabled' ]);
 	if (softDis === undefined)
 		softDis = pick(hw, [ 'soft_tx_disable', 'tx_disable', 'bob_tx_disable' ]);
 
-	var gpio12 = pick(hw, [ 'gpio12', 'tx_en_gpio', 'gpio_tx_en', 'gpio12_value', 'laser_gpio' ]);
-	var laserOe = pick(serdes, [ 'laser_oe', 'wan_top_laser_oe' ]);
+	var gpio12 = pick(laser, [ 'gpio12', 'tx_en_gpio', 'tx_power_gpio', 'gpio_tx_en' ]);
+	if (gpio12 === undefined)
+		gpio12 = pick(hw, [ 'gpio12', 'tx_en_gpio', 'gpio_tx_en', 'gpio12_value', 'laser_gpio' ]);
+
+	var laserOe = pick(laser, [ 'laser_oe', 'wan_top_laser_oe' ]);
+	if (laserOe === undefined)
+		laserOe = pick(serdes, [ 'laser_oe', 'wan_top_laser_oe' ]);
 	if (laserOe === undefined)
 		laserOe = pick(hw, [ 'laser_oe', 'wan_top_laser_oe' ]);
 
-	var blockReason = st.tx_block_reason || hw.tx_block_reason || (emitting ? 'none' : 'user_disabled');
+	var blockReason = st.tx_block_reason || laser.tx_block_reason || hw.tx_block_reason || (emitting ? 'none' : 'user_disabled');
 
 	return {
 		emitting: emitting,
@@ -1328,11 +1367,21 @@ function buildFlowTableBody(allFlows) {
 	var proto = rnrFlowUiState.proto || 'all';
 	var query = String(rnrFlowUiState.filter || '').trim().toLowerCase();
 	var filtered = allFlows.filter(function(f) { return matchFlowFilter(f, proto, query); });
+	var pageSize = rnrFlowUiState.pageSize || 50;
+	var totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+	var page = rnrFlowUiState.page || 1;
+	if (page < 1) page = 1;
+	if (page > totalPages) page = totalPages;
+	rnrFlowUiState.page = page;
 
 	if (!filtered.length) {
 		return {
 			count: 0,
+			shownStart: 0,
+			shownEnd: 0,
 			total: allFlows.length,
+			page: 1,
+			totalPages: 1,
 			node: note(
 				allFlows.length
 					? _('No NATC hardware flow entries match the current filter.')
@@ -1341,9 +1390,16 @@ function buildFlowTableBody(allFlows) {
 		};
 	}
 
+	var start = (page - 1) * pageSize;
+	var pageRows = filtered.slice(start, start + pageSize);
+
 	return {
 		count: filtered.length,
+		shownStart: start + 1,
+		shownEnd: start + pageRows.length,
 		total: allFlows.length,
+		page: page,
+		totalPages: totalPages,
 		node: E('div', { class: 'tyf-fe-table-wrap' }, [
 			E('table', { class: 'tyf-fe-table' }, [
 				E('thead', {}, [
@@ -1357,7 +1413,7 @@ function buildFlowTableBody(allFlows) {
 						E('th', {}, [ _('Hit Bytes') ])
 					])
 				]),
-				E('tbody', {}, filtered.map(function(f) {
+				E('tbody', {}, pageRows.map(function(f) {
 					var eg = f.egress_iface ? (f.egress_iface + ' (p' + f.port + ')') : ('port ' + value(f.port));
 					return E('tr', {}, [
 						E('td', {}, [ E('span', { class: 'tyf-off-tag is-accent' }, [ fmtProto(f.proto) ]) ]),
@@ -1376,16 +1432,66 @@ function buildFlowTableBody(allFlows) {
 
 function buildInteractiveFlowsInspector(initialFlows) {
 	var currentFlows = Array.isArray(initialFlows) ? initialFlows : [];
+	var searchTimer = null;
 
+	var summaryEl = E('summary', {});
 	var countEl = E('span', { class: 'tyf-flow-count' });
 	var tableHost = E('div', {});
+	var pagerHost = E('div', { class: 'tyf-flow-pager' });
+
+	function updateSummary() {
+		summaryEl.textContent = currentFlows.length
+			? _('Inspect Hardware Flow Table (%d active entries)').format(currentFlows.length)
+			: _('Inspect Hardware Flow Table (0 active flows)');
+	}
 
 	function redraw() {
+		updateSummary();
 		var res = buildFlowTableBody(currentFlows);
-		countEl.textContent = rnrFlowUiState.loading
-			? _('Refreshing…')
-			: _('Showing %d of %d').format(res.count, res.total);
+		if (rnrFlowUiState.loading) {
+			countEl.textContent = _('Refreshing…');
+		} else if (res.totalPages > 1) {
+			countEl.textContent = _('Showing %d–%d of %d (%d total)').format(
+				res.shownStart, res.shownEnd, res.count, res.total
+			);
+		} else {
+			countEl.textContent = _('Showing %d of %d').format(res.count, res.total);
+		}
 		dom.content(tableHost, res.node);
+
+		if (res.totalPages > 1) {
+			pagerHost.hidden = false;
+			dom.content(pagerHost, [
+				E('button', {
+					type: 'button',
+					class: 'cbi-button',
+					disabled: res.page <= 1 ? 'disabled' : null,
+					click: function() {
+						if (rnrFlowUiState.page > 1) {
+							rnrFlowUiState.page--;
+							redraw();
+						}
+					}
+				}, [ _('← Prev') ]),
+				E('span', { class: 'tyf-flow-count' }, [
+					_('Page %d / %d').format(res.page, res.totalPages)
+				]),
+				E('button', {
+					type: 'button',
+					class: 'cbi-button',
+					disabled: res.page >= res.totalPages ? 'disabled' : null,
+					click: function() {
+						if (rnrFlowUiState.page < res.totalPages) {
+							rnrFlowUiState.page++;
+							redraw();
+						}
+					}
+				}, [ _('Next →') ])
+			]);
+		} else {
+			pagerHost.hidden = true;
+			dom.content(pagerHost, []);
+		}
 	}
 
 	var protoOpts = [
@@ -1400,6 +1506,7 @@ function buildInteractiveFlowsInspector(initialFlows) {
 		'data-tyf-focus': 'rnr-flow-proto',
 		change: function(ev) {
 			rnrFlowUiState.proto = ev.target.value || 'all';
+			rnrFlowUiState.page = 1;
 			redraw();
 		}
 	}, protoOpts.map(function(opt) {
@@ -1413,8 +1520,15 @@ function buildInteractiveFlowsInspector(initialFlows) {
 		placeholder: _('Filter IP / port / iface…'),
 		value: rnrFlowUiState.filter,
 		input: function(ev) {
-			rnrFlowUiState.filter = ev.target.value || '';
-			redraw();
+			var nextVal = ev.target.value || '';
+			if (searchTimer)
+				clearTimeout(searchTimer);
+			searchTimer = setTimeout(function() {
+				searchTimer = null;
+				rnrFlowUiState.filter = nextVal;
+				rnrFlowUiState.page = 1;
+				redraw();
+			}, 150);
 		}
 	});
 
@@ -1433,23 +1547,35 @@ function buildInteractiveFlowsInspector(initialFlows) {
 		})
 	}, [ _('Refresh Flows') ]);
 
-	redraw();
-
-	var summaryTitle = currentFlows.length
-		? _('Inspect Hardware Flow Table (%d active entries)').format(currentFlows.length)
-		: _('Inspect Hardware Flow Table (0 active flows)');
-
-	return E('details', { class: 'tyf-fe-details', 'data-tyf-fold': 'rnr-flows' }, [
-		E('summary', {}, [ summaryTitle ]),
+	var detailsEl = E('details', { class: 'tyf-fe-details', 'data-tyf-fold': 'rnr-flows' }, [
+		summaryEl,
 		E('div', { class: 'tyf-flow-toolbar' }, [
 			E('div', { class: 'tyf-flow-controls' }, [ protoSel, searchInput ]),
 			E('div', { class: 'tyf-flow-controls' }, [ countEl, refreshBtn ])
 		]),
-		tableHost
+		tableHost,
+		pagerHost
 	]);
+
+	detailsEl.addEventListener('toggle', function() {
+		if (detailsEl.open)
+			redraw();
+	});
+
+	updateSummary();
+	redraw();
+
+	detailsEl._updateFlows = function(nextFlows) {
+		currentFlows = Array.isArray(nextFlows) ? nextFlows : [];
+		updateSummary();
+		if (detailsEl.open)
+			redraw();
+	};
+
+	return detailsEl;
 }
 
-function runnerOffloadCard(rnrStatus, rnrFlows, ponData, netDevs, fwFlags) {
+function buildRunnerOffloadParts(rnrStatus, rnrFlows, ponData, netDevs, fwFlags) {
 	var rnr = rnrStatus || {};
 	var natc = rnr.natc || {};
 	var fp = rnr.fastpath || {};
@@ -1885,11 +2011,46 @@ function runnerOffloadCard(rnrStatus, rnrFlows, ponData, netDevs, fwFlags) {
 
 	var flowList = (rnrFlows && Array.isArray(rnrFlows.flows)) ? rnrFlows.flows : (rnr.flows_parsed || []);
 
-	return card(_('Hardware Acceleration & Offload'), badge(badgeText, badgeTone), [
-		diagram,
-		rows(factItems),
-		buildInteractiveFlowsInspector(flowList)
+	return {
+		badge: badge(badgeText, badgeTone),
+		diagram: diagram,
+		facts: rows(factItems),
+		flows: flowList
+	};
+}
+
+function createRunnerOffloadCard(rnrStatus, rnrFlows, ponData, netDevs, fwFlags) {
+	var parts = buildRunnerOffloadParts(rnrStatus, rnrFlows, ponData, netDevs, fwFlags);
+	var badgeSlot = E('span', {}, [ parts.badge ]);
+	var diagramSlot = E('div', {}, [ parts.diagram ]);
+	var factsSlot = E('div', {}, [ parts.facts ]);
+	var flowsInspector = buildInteractiveFlowsInspector(parts.flows);
+
+	var el = E('section', { class: 'tyf-card' }, [
+		E('div', { class: 'tyf-card-head' }, [
+			E('h3', {}, [ _('Hardware Acceleration & Offload') ]),
+			badgeSlot
+		]),
+		diagramSlot,
+		factsSlot,
+		flowsInspector
 	]);
+
+	return {
+		el: el,
+		update: function(nextRnr, nextFlows, nextPon, nextNetDevs, nextFw) {
+			var next = buildRunnerOffloadParts(nextRnr, nextFlows, nextPon, nextNetDevs, nextFw);
+			dom.content(badgeSlot, next.badge);
+			dom.content(diagramSlot, next.diagram);
+			dom.content(factsSlot, next.facts);
+			if (typeof flowsInspector._updateFlows === 'function')
+				flowsInspector._updateFlows(next.flows);
+		}
+	};
+}
+
+function runnerOffloadCard(rnrStatus, rnrFlows, ponData, netDevs, fwFlags) {
+	return createRunnerOffloadCard(rnrStatus, rnrFlows, ponData, netDevs, fwFlags).el;
 }
 
 /* ===== Service Networks & Physical Ports Grids ===== */
@@ -2237,6 +2398,8 @@ return baseclass.extend({
 	PON_MODES: PON_MODES,
 	SHORT_MODES: SHORT_MODES,
 	ensureCss: ensureCss,
+	cacheGet: cacheGet,
+	cacheSet: cacheSet,
 	isSet: isSet,
 	value: value,
 	textVal: textVal,
@@ -2277,6 +2440,7 @@ return baseclass.extend({
 	ponState: ponState,
 	ponLinkPanel: ponLinkPanel,
 	collectPorts: collectPorts,
+	createRunnerOffloadCard: createRunnerOffloadCard,
 	runnerOffloadCard: runnerOffloadCard,
 	networksGrid: networksGrid,
 	portsGrid: portsGrid,

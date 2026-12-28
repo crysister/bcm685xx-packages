@@ -75,11 +75,15 @@ function resolveCores(featureIds) {
 return baseclass.extend({
 	mount: function(container, featureIds, title, showSummary) {
 		var wanted = resolveCores(featureIds);
+		var lastSig = null;
 
 		function refresh(force) {
 			return fetchRnrStatusCached(!!force).then(function(st) {
 				if (!st || (st.available === false && !st.enabled && !st.cores)) {
-					dom.content(container, []);
+					if (lastSig !== '') {
+						lastSig = '';
+						dom.content(container, []);
+					}
 					return;
 				}
 				var enabled = st.enabled !== false;
@@ -96,9 +100,16 @@ return baseclass.extend({
 					return _(w.label) + pkts;
 				}).join(' + ');
 
+				var activeCnt = showSummary
+					? cores.filter(function(c) { return c && c.online && c.clock_on; }).length
+					: -1;
+				var sig = (enabled ? '1' : '0') + '|' + summaryText + '|' + activeCnt;
+				if (sig === lastSig)
+					return;
+				lastSig = sig;
+
 				var extraText = null;
 				if (showSummary) {
-					var activeCnt = cores.filter(function(c) { return c && c.online && c.clock_on; }).length;
 					extraText = E('div', { class: 'bcm-qos-note', style: 'margin:4px 0 0' }, [
 						_('BCM68560_B1 XRDP Runner · %d / 8 cores active · NATC + CNPL + QM + L7 DPI + DoS Shield').format(activeCnt)
 					]);
@@ -113,7 +124,7 @@ return baseclass.extend({
 							E('div', { style: 'min-width:0;flex:1 1 280px' }, [
 								E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
 									E('h3', { class: 'bcm-qos-title', style: 'margin:0' }, [title || _('BCM6856 Hardware Runner Engine')]),
-									badge(enabled ? _('Runner Active') : _('Standby'), enabled ? 'good' : 'warn')
+									badge(enabled ? _('Runner Active') : _('Engine Standby'), enabled ? 'good' : 'warn')
 								]),
 								E('div', { class: 'bcm-qos-note', style: 'margin:4px 0 0;color:var(--bcm-qos-text-2)' }, [summaryText || _('8-Core XRDP Runner Dataplane')]),
 								extraText
@@ -126,7 +137,10 @@ return baseclass.extend({
 					])
 				]);
 			}).catch(function() {
-				dom.content(container, []);
+				if (lastSig !== '') {
+					lastSig = '';
+					dom.content(container, []);
+				}
 			});
 		}
 
@@ -136,11 +150,15 @@ return baseclass.extend({
 
 	mountBadge: function(container, featureIds, shortLabel) {
 		var wanted = resolveCores(featureIds);
+		var lastSig = null;
 
 		function refresh(force) {
 			return fetchRnrStatusCached(!!force).then(function(st) {
 				if (!st || (st.available === false && !st.enabled && !st.cores)) {
-					dom.content(container, []);
+					if (lastSig !== '') {
+						lastSig = '';
+						dom.content(container, []);
+					}
 					return;
 				}
 				var enabled = st.enabled !== false;
@@ -148,6 +166,10 @@ return baseclass.extend({
 				var ids = wanted.map(function(w) { return 'Core ' + w.id; }).join(' / ');
 				var text = prefix + (ids ? (' · ' + ids) : '') + ' ↗';
 				var tip = wanted.map(function(w) { return _(w.label); }).join(' + ') + ' — ' + _('Open Runner Offload ↗');
+				var sig = (enabled ? '1' : '0') + '|' + text + '|' + tip;
+				if (sig === lastSig)
+					return;
+				lastSig = sig;
 				dom.content(container, [
 					E('a', {
 						href: L.url('admin/network/bcm6856_accel/runner'),
@@ -157,7 +179,10 @@ return baseclass.extend({
 					}, [text])
 				]);
 			}).catch(function() {
-				dom.content(container, []);
+				if (lastSig !== '') {
+					lastSig = '';
+					dom.content(container, []);
+				}
 			});
 		}
 

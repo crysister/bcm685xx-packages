@@ -268,6 +268,7 @@ html[data-argon-mode] :is(.bcm-qos, .bcm-qos-cat-modal) :is(.cbi-button, .btn):n
 	border: 1px solid var(--bcm-qos-border); border-radius: var(--bcm-qos-radius);
 	background: var(--bcm-qos-surface); box-shadow: var(--bcm-qos-shadow);
 	margin-bottom: 16px; display: flex; flex-direction: column;
+	contain: layout style;
 }
 .bcm-qos .bcm-qos-grid .bcm-qos-card { margin-bottom: 0; height: 100%; }
 .bcm-qos .bcm-qos-card-head {
@@ -861,11 +862,11 @@ html[data-vt-look-theme] .bcm-qos .bcm-qos-audit-tab.is-active {
 	background: var(--bcm-qos-accent-soft); color: var(--bcm-qos-accent); border-color: var(--bcm-qos-accent-line);
 }
 .bcm-qos-viz-tip {
-	position: fixed; z-index: 9999; pointer-events: none; display: none;
+	position: fixed; left: 0; top: 0; z-index: 9999; pointer-events: none; display: none;
 	max-width: 280px; padding: 8px 12px; border-radius: var(--bcm-qos-radius-ctl);
-	background: rgba(20, 20, 21, .94); color: #fafafa;
+	background: rgba(20, 20, 21, .96); color: #fafafa;
 	border: 1px solid rgba(255, 255, 255, .10); box-shadow: 0 8px 24px rgba(0, 0, 0, .28);
-	font-size: 12px; line-height: 1.5; backdrop-filter: blur(8px);
+	font-size: 12px; line-height: 1.5; will-change: transform;
 	font-variant-numeric: tabular-nums lining-nums;
 	font-feature-settings: "tnum" 1, "lnum" 1;
 }
@@ -951,7 +952,7 @@ html[data-vt-look-theme] .bcm-qos .bcm-qos-audit-tab.is-active {
 	border-radius: 999px; border: 1px solid var(--bcm-qos-btn-border, var(--bcm-qos-border-2)) !important;
 	background: var(--bcm-qos-btn-bg, var(--bcm-qos-inset)) !important; color: var(--bcm-qos-btn-text, var(--bcm-qos-text)) !important;
 	font-size: 11.5px; font-weight: 500; line-height: 1; cursor: pointer;
-	transition: all .12s; box-shadow: none !important;
+	transition: background-color .12s, border-color .12s, color .12s; box-shadow: none !important;
 }
 .bcm-qos-applim-pill:hover {
 	border-color: var(--bcm-qos-accent-line) !important; color: var(--bcm-qos-accent) !important;
@@ -976,7 +977,7 @@ html[data-vt-look-theme] .bcm-qos .bcm-qos-audit-tab.is-active {
 	border: 1px solid var(--bcm-qos-border-2) !important;
 	background: var(--bcm-qos-btn-bg, var(--bcm-qos-inset)) !important;
 	color: var(--bcm-qos-btn-text, var(--bcm-qos-text)) !important;
-	font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all .12s;
+	font-size: 12.5px; font-weight: 600; cursor: pointer; transition: background-color .12s, border-color .12s, color .12s;
 	box-shadow: none !important;
 }
 .bcm-qos-applim-action-btn:hover { border-color: var(--bcm-qos-accent-line) !important; }
@@ -1112,7 +1113,7 @@ html[data-vt-look-theme] .bcm-qos .bcm-qos-audit-tab.is-active {
 	min-width: 34px; height: 28px; padding: 0 8px; margin: 0;
 	border-radius: var(--bcm-qos-radius-sm); border: 1px solid var(--bcm-qos-btn-border, var(--bcm-qos-border-2)) !important;
 	background: var(--bcm-qos-btn-bg, var(--bcm-qos-surface)) !important; color: var(--bcm-qos-btn-text, var(--bcm-qos-text)) !important;
-	font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: none !important; transition: all .12s;
+	font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: none !important; transition: background-color .12s, border-color .12s, color .12s;
 }
 .bcm-qos-sched-day-btn:hover { border-color: var(--bcm-qos-accent-line) !important; color: var(--bcm-qos-accent) !important; }
 .bcm-qos-sched-day-btn.is-active {

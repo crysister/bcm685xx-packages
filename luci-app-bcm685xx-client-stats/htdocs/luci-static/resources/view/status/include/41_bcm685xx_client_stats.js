@@ -8,6 +8,13 @@
 'require uci';
 'require bcm685xx-ui.ui as ui';
 
+ui.loadCss();
+
+var MAX_OVERVIEW_CLIENTS = 15;
+var HINTS_CACHE_MS = 45000;
+var _cachedHints = null;
+var _cachedHintsAt = 0;
+
 var callStats = rpc.declare({
 	object: 'luci.bcm685xx-client-stats',
 	method: 'stats',
@@ -49,12 +56,21 @@ function fmtRateBps(bytesPerSec) {
 }
 
 return baseclass.extend({
-	title: _('Active Clients'),
+	title: _('Active LAN Clients'),
 
 	load: function () {
+		var now = Date.now();
+		var hintsPromise = (_cachedHints != null && (now - _cachedHintsAt) < HINTS_CACHE_MS)
+			? Promise.resolve(_cachedHints)
+			: callHostHints().then(function (h) {
+				_cachedHints = h || {};
+				_cachedHintsAt = Date.now();
+				return _cachedHints;
+			}).catch(function () { return _cachedHints || {}; });
+
 		return Promise.all([
 			callStats().catch(function () { return {}; }),
-			callHostHints().catch(function () { return {}; }),
+			hintsPromise,
 			uci.load('luci').then(function () {
 				return uci.get('luci', 'main', 'hide_client_ipv6');
 			}).catch(function () { return null; })
@@ -127,7 +143,8 @@ return baseclass.extend({
 			return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0);
 		});
 
-		var maxTotal = clients.reduce(function (m, c) { return c.totalBytes > m ? c.totalBytes : m; }, 1);
+		var topClients = clients.slice(0, MAX_OVERVIEW_CLIENTS);
+		var maxTotal = topClients.reduce(function (m, c) { return c.totalBytes > m ? c.totalBytes : m; }, 1);
 		var cols = [
 			{ label: _('Client') },
 			{ label: showV6 ? _('IPv4 / IPv6') : _('IPv4'), mono: true },
@@ -138,7 +155,7 @@ return baseclass.extend({
 			{ label: _('Total Traffic') }
 		];
 
-		var rows = clients.map(function (c) {
+		var rows = topClients.map(function (c) {
 			var nameKids = [
 				c.name
 					? E('span', { style: 'font-weight:500' }, c.name)
@@ -191,9 +208,17 @@ return baseclass.extend({
 				: ui.pill(_('Total') + ' ' + ui.fmtBytes(sumTotalBytes), 'ok')
 		);
 
-		return E('div', { 'class': 'bcm-widget' }, [
+		var widgetKids = [
 			E('div', { 'class': 'bcm-row' }, summaryKids),
 			ui.table(cols, rows, { emptyText: _('No active clients recorded.') })
-		]);
+		];
+		if (clients.length > MAX_OVERVIEW_CLIENTS) {
+			widgetKids.push(E('div', { 'class': 'bcm-between', style: 'font-size:12px;color:var(--bcm-text-3);padding:2px 4px 0' }, [
+				E('span', {}, [_('Showing top %d of %d active clients').format(MAX_OVERVIEW_CLIENTS, clients.length)]),
+				E('a', { href: L.url('admin/status/bcm685xx_client_stats'), style: 'font-weight:500' }, [_('View All Clients ↗')])
+			]));
+		}
+
+		return E('div', { 'class': 'bcm-widget' }, widgetKids);
 	}
 });

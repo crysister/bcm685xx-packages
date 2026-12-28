@@ -12,10 +12,16 @@ return view.extend({
 	handleReset: null,
 
 	render: function() {
-		var liveMount = E('div');
+		var kpiMount = E('div', { class: 'bcm-qos-grid' });
+		var tcamMount = E('div');
+		var qBadgeMount = E('span');
+		var qRowsMount = E('div', { class: 'bcm-qos-q-list' });
+		var qNoteEl = E('p', { class: 'bcm-qos-note', style: 'margin:4px 0 8px' });
+		var pillMount = E('div');
 		var npuBadgeMount = E('span', { style: 'display:inline-flex;align-items:center' });
 		var refreshNpuBadge = rnrHook.mountBadge(npuBadgeMount, ['qos', 'dpi'], _('BCM6856 Runner SQM'));
 		var canWrite = L.hasViewPermission();
+		var lastRefresh = null;
 		var strictDefaultOpt = E('option', { value: '-1', selected: 'selected' }, [_('Preset Default SP')]);
 		var strictSel = E('select', { class: 'bcm-qos-sel', disabled: !canWrite ? 'disabled' : null, title: _('Strict Priority Top Bands') }, [
 			strictDefaultOpt,
@@ -29,6 +35,14 @@ return view.extend({
 			E('option', { value: '7' }, [_('7 SP (Q7-Q1)')]),
 			E('option', { value: '8' }, [_('8 SP (All Strict)')])
 		]);
+
+		var qPresets = [
+			{ id: 'smart_default', label: _('Smart Default') },
+			{ id: 'esports', label: _('Esports Ultra-Low') },
+			{ id: 'media_priority', label: _('Media Priority') },
+			{ id: 'fair_all', label: _('Fair All-Queue') }
+		];
+		var qPresetBtns = {};
 
 		function applyQueuePreset(presetId, refreshFn) {
 			var sb = strictSel ? parseInt(strictSel.value, 10) : -1;
@@ -55,7 +69,88 @@ return view.extend({
 			});
 		}
 
-		var lastRefresh = null;
+		/* Mount interactive queue preset controls ONCE outside 3s poll updates so strictSel dropdown never closes mid-selection. */
+		var qControlsBar = E('div', { class: 'bcm-qos-toolbar', style: 'margin:4px 0 0;padding-top:10px;border-top:1px solid var(--bcm-qos-border)' }, [
+			E('span', { class: 'bcm-qos-note', style: 'margin:0 4px 0 0;font-weight:600', title: _('Programs both Runner Core 1 8-Queue hardware SP/WRR quanta and Linux tc egress port schedulers') }, [_('8-Queue HW & tc Scheduler Preset:')]),
+			strictSel
+		].concat(qPresets.map(function(p) {
+			var btn = E('button', {
+				type: 'button',
+				class: 'btn cbi-button bcm-qos-btn-sm bcm-qos-preset-chip',
+				disabled: !canWrite ? 'disabled' : null,
+				click: function() { applyQueuePreset(p.id, lastRefresh); }
+			}, [p.label]);
+			qPresetBtns[p.id] = btn;
+			return btn;
+		})).concat([
+			E('a', { href: L.url(qos.ROUTES.conntrack), class: 'btn cbi-button bcm-qos-btn-sm', style: 'margin-left:auto' }, [_('Inspect Live Connections ↗')])
+		]));
+
+		var qCard = qos.card(
+			_('BCM6856 Core 1 8-Queue Hardware Telemetry'),
+			qBadgeMount,
+			[qRowsMount, qNoteEl, qControlsBar]
+		);
+
+		/* Static One-Click Scenario Presets card mounted ONCE (tags/descs update in place if DPI state changes). */
+		var scenarioDefs = [
+			{
+				id: 'gaming',
+				title: _('Esports Gaming & Anti-Bloat'),
+				tagDpi: _('3-SP · DPI + Anti-BT + Elephant + ACK'),
+				tagHw: _('3-SP · Core 1 8-Queue + TCAM + ACK'),
+				descDpi: _('Prioritizes mobile/PC/console games, voice, and pure ACKs into Q6 while demoting BT/P2P & large downloads to Q0/Q1.'),
+				descHw: _('Prioritizes game/voice ports, dnsmasq app domains, and pure ACKs via Core 1 8-Queue + CNPL trTCM + Core 0 TCAM.')
+			},
+			{
+				id: 'office',
+				title: _('Remote Work & Meetings'),
+				tagDpi: _('2-SP · Voice + Remote + Web Hash'),
+				tagHw: _('2-SP · Core 1 8-Queue + Voice/Remote'),
+				descDpi: _('Guarantees smooth video meetings, RDP/SSH, and balanced multi-tab browsing across Q4/Q3/Q2 while keeping bulk downloads in Q0.'),
+				descHw: _('Guarantees smooth voice/remote ports and balanced multi-tab browsing across Core 1 8-Queue + CNPL trTCM + Core 0 TCAM.')
+			},
+			{
+				id: 'small_only',
+				title: _('Lightweight Small-Packet'),
+				tagDpi: _('Zero DPI · Pure ACK + Small UDP'),
+				tagHw: _('Zero DPI · Pure ACK + Small UDP'),
+				descDpi: _('Minimal rule footprint: prioritizes small interactive packets and pure TCP ACKs without first-packet DPI delay.'),
+				descHw: _('Minimal rule footprint: prioritizes small interactive packets and pure TCP ACKs without first-packet DPI delay.')
+			},
+			{
+				id: 'clear',
+				title: _('Reset to Clean Defaults'),
+				tagDpi: _('Disable QoS Rules & DPI'),
+				tagHw: _('Disable QoS Rules & DPI'),
+				descDpi: _('Clears custom SQM rules, disables DPI delayed offload gate, and restores standard wire-speed hardware forwarding.'),
+				descHw: _('Clears custom SQM rules, disables DPI delayed offload gate, and restores standard wire-speed hardware forwarding.')
+			}
+		];
+		var scenarioRefs = [];
+		var scenarioCard = qos.card(_('One-Click Smart SQM Scenarios'), qos.badge(_('Zero Reboot'), 'good'), [
+			E('div', { class: 'bcm-qos-preset-grid' }, scenarioDefs.map(function(sc) {
+				var tagEl = E('p', { class: 'bcm-qos-note bcm-qos-preset-tagline' }, [sc.tagHw]);
+				var descEl = E('p', { class: 'bcm-qos-note bcm-qos-preset-desc' }, [sc.descHw]);
+				scenarioRefs.push({ def: sc, tagEl: tagEl, descEl: descEl });
+				return E('div', { class: 'bcm-qos-card bcm-qos-preset-card' }, [
+					E('div', { class: 'bcm-qos-card-head' }, [E('h3', {}, [sc.title])]),
+					E('div', { class: 'bcm-qos-card-body' }, [
+						tagEl,
+						descEl,
+						E('button', {
+							type: 'button',
+							class: 'btn cbi-button bcm-qos-preset-action' + (sc.id === 'clear' ? ' is-danger' : ''),
+							disabled: !canWrite ? 'disabled' : null,
+							click: function() { applyScenario(sc.id, sc.title, lastRefresh); }
+						}, [sc.id === 'clear' ? _('Reset Now') : _('Apply Scenario')])
+					])
+				]);
+			}))
+		]);
+		var lastScenarioDpi = null;
+
+		var liveMount = E('div', {}, [kpiMount, tcamMount, qCard, pillMount, scenarioCard]);
 
 		function renderLive(data) {
 			var dpi = data.dpi || {};
@@ -82,7 +177,7 @@ return view.extend({
 			/* 1. Top 4 KPI Cards (Broadcom BCM68560_B1 Runner Core 0 / Core 1 / Core 2 / Autorate) */
 			var dpiAvail = !!(dpi.available || rnrDpi.available);
 			var dpiTone = !dpiAvail ? 'info' : ((dpi.enabled || rnrDpi.active) ? 'good' : 'warn');
-			var dpiText = !dpiAvail ? _('Software Only') : ((dpi.enabled || rnrDpi.active) ? _('Runner Core 2 Active') : _('Standby'));
+			var dpiText = !dpiAvail ? _('Software Only') : ((dpi.enabled || rnrDpi.active) ? _('Runner Core 2 Active') : _('Engine Standby'));
 			var dpiCard = qos.card(_('Runner Core 2 L7 DPI'), qos.badge(dpiText, dpiTone), dpiAvail ? [
 				E('div', { class: 'bcm-qos-kpi' }, [_('%s pkts inspected').format(Number(rnrDpi.pkts || dpi.total_pkts || 0).toLocaleString())]),
 				E('p', { class: 'bcm-qos-note' }, [
@@ -110,7 +205,7 @@ return view.extend({
 
 			var natcFlows = Number(rnr.active_flows || rnr.entries || 0);
 			var natcHits = Number(rnr.natc_hits || 0);
-			var feCard = qos.card(_('Runner Core 0 NATC Offload'), qos.badge(rnr.enabled ? _('0% Steady CPU') : _('Standby'), rnr.enabled ? 'good' : 'warn'), [
+			var feCard = qos.card(_('Runner Core 0 NATC Offload'), qos.badge(rnr.enabled ? _('0% Steady CPU') : _('Engine Standby'), rnr.enabled ? 'good' : 'warn'), [
 				E('div', { class: 'bcm-qos-kpi' }, [_('%s NATC flows').format(natcFlows.toLocaleString())]),
 				qos.meterBar(natcFlows, 16384, true),
 				E('p', { class: 'bcm-qos-note' }, [
@@ -124,7 +219,7 @@ return view.extend({
 
 			var cnplBadge = rnrQos.ready
 				? qos.badge(_('%d CNPL Active').format(cnplActive), 'good')
-				: qos.badge(txQosActive ? _('Core 1 Active') : _('Standby'), txQosActive ? 'good' : '');
+				: qos.badge(txQosActive ? _('Core 1 Active') : _('Engine Standby'), txQosActive ? 'good' : '');
 			var pipeCard = qos.card(_('Runner Core 1 QoS & CNPL'), cnplBadge, [
 				E('div', { class: 'bcm-qos-kpi' }, [
 					_('Q0–Q7: %s pkts').format(Number(txQosPkts).toLocaleString())
@@ -148,7 +243,7 @@ return view.extend({
 			]);
 
 			var arTone = ar.running ? (ar.action === 'decay' ? 'warn' : 'good') : '';
-			var arBadge = ar.running ? _('%s · %s').format(ar.action || 'active', ar.backend || 'auto') : _('Standby');
+			var arBadge = ar.running ? _('%s · %s').format(ar.action || 'active', ar.backend || 'auto') : _('Engine Standby');
 			var arCard = qos.card(_('RTT Autorate Shaper'), qos.badge(arBadge, arTone), [
 				E('div', { class: 'bcm-qos-kpi' }, [
 					ar.running ? qos.formatKbpsLimit(ar.up_kbps) : _('Not Enabled')
@@ -180,7 +275,7 @@ return view.extend({
 				? qos.badge(_('Unavailable'), '')
 				: (rnrTcam.ready && rnrTcam.enabled
 					? qos.badge(_('%d / %d active').format(tcamActive, tcamUserSlots), tcamQosCnt > 0 ? 'good' : 'info')
-					: qos.badge(_('Standby'), 'warn'));
+					: qos.badge(_('Engine Standby'), 'warn'));
 
 			var tcamStrip = qos.card(_('Core 0 Hardware TCAM QoS Offload'), tcamBadge, [
 				E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px' }, [
@@ -268,46 +363,22 @@ return view.extend({
 				]);
 			});
 
-			var savedStrictVal = strictSel.value;
 			strictDefaultOpt.textContent = _('Preset Default SP (live: %d SP)').format(spCnt);
-			strictSel.value = savedStrictVal;
-
-			var qPresets = [
-				{ id: 'smart_default', label: _('Smart Default') },
-				{ id: 'esports', label: _('Esports Ultra-Low') },
-				{ id: 'media_priority', label: _('Media Priority') },
-				{ id: 'fair_all', label: _('Fair All-Queue') }
-			];
-
-			var qCard = qos.card(
-				_('BCM6856 Core 1 8-Queue Hardware Telemetry'),
-				qos.badge(txQosActive ? _('%s · Active').format(hwSchedTag) : _('%s · Standby').format(hwSchedTag), txQosActive ? 'good' : 'info'),
-				[
-					E('div', { class: 'bcm-qos-q-list' }, qRows),
-					E('p', { class: 'bcm-qos-note', style: 'margin:4px 0 8px' }, [
-						_('Core 1 TX QoS: %s pkts (%s) · Drops: %s · CNPL trTCM Green %s / Yellow %s / Red %s').format(
-							Number(txQosPkts).toLocaleString(),
-							qos.formatBytes(txQosBytes),
-							Number(txQosDrops).toLocaleString(),
-							Number(cnplGreen).toLocaleString(),
-							Number(cnplYellow).toLocaleString(),
-							Number(cnplRed).toLocaleString()
-						)
-					]),
-					E('div', { class: 'bcm-qos-toolbar', style: 'margin:4px 0 0;padding-top:10px;border-top:1px solid var(--bcm-qos-border)' }, [
-						E('span', { class: 'bcm-qos-note', style: 'margin:0 4px 0 0;font-weight:600', title: _('Programs both Runner Core 1 8-Queue hardware SP/WRR quanta and Linux tc egress port schedulers') }, [_('8-Queue HW & tc Scheduler Preset:')]),
-						strictSel
-					].concat(qPresets.map(function(p) {
-						return E('button', {
-							type: 'button',
-							class: 'btn cbi-button bcm-qos-btn-sm bcm-qos-preset-chip' + (curPreset === p.id ? ' is-active' : ''),
-							disabled: !canWrite ? 'disabled' : null,
-							click: function() { applyQueuePreset(p.id, lastRefresh); }
-						}, [p.label]);
-					})).concat([
-						E('a', { href: L.url(qos.ROUTES.conntrack), class: 'btn cbi-button bcm-qos-btn-sm', style: 'margin-left:auto' }, [_('Inspect Live Connections ↗')])
-					]))
-				]
+			qPresets.forEach(function(p) {
+				if (qPresetBtns[p.id])
+					qPresetBtns[p.id].classList.toggle('is-active', curPreset === p.id);
+			});
+			dom.content(qBadgeMount, [
+				qos.badge(txQosActive ? _('%s · Active').format(hwSchedTag) : _('%s · Standby').format(hwSchedTag), txQosActive ? 'good' : 'info')
+			]);
+			dom.content(qRowsMount, qRows);
+			qNoteEl.textContent = _('Core 1 TX QoS: %s pkts (%s) · Drops: %s · CNPL trTCM Green %s / Yellow %s / Red %s').format(
+				Number(txQosPkts).toLocaleString(),
+				qos.formatBytes(txQosBytes),
+				Number(txQosDrops).toLocaleString(),
+				Number(cnplGreen).toLocaleString(),
+				Number(cnplYellow).toLocaleString(),
+				Number(cnplRed).toLocaleString()
 			);
 
 			/* 4. Per-App & Rule Hit Pills */
@@ -368,53 +439,17 @@ return view.extend({
 				]) : null)
 			]);
 
-			/* 5. One-Click Scenario Presets */
-			var scenarios = [
-				{
-					id: 'gaming',
-					title: _('Esports Gaming & Anti-Bloat'),
-					tag: dpiAvail ? _('3-SP · DPI + Anti-BT + Elephant + ACK') : _('3-SP · Core 1 8-Queue + TCAM + ACK'),
-					desc: dpiAvail
-						? _('Prioritizes mobile/PC/console games, voice, and pure ACKs into Q6 while demoting BT/P2P & large downloads to Q0/Q1.')
-						: _('Prioritizes game/voice ports, dnsmasq app domains, and pure ACKs via Core 1 8-Queue + CNPL trTCM + Core 0 TCAM.')
-				},
-				{
-					id: 'office',
-					title: _('Remote Work & Meetings'),
-					tag: dpiAvail ? _('2-SP · Voice + Remote + Web Hash') : _('2-SP · Core 1 8-Queue + Voice/Remote'),
-					desc: dpiAvail
-						? _('Guarantees smooth video meetings, RDP/SSH, and balanced multi-tab browsing across Q4/Q3/Q2 while keeping bulk downloads in Q0.')
-						: _('Guarantees smooth voice/remote ports and balanced multi-tab browsing across Core 1 8-Queue + CNPL trTCM + Core 0 TCAM.')
-				},
-				{ id: 'small_only', title: _('Lightweight Small-Packet'), tag: _('Zero DPI · Pure ACK + Small UDP'), desc: _('Minimal rule footprint: prioritizes small interactive packets and pure TCP ACKs without first-packet DPI delay.') },
-				{ id: 'clear', title: _('Reset to Clean Defaults'), tag: _('Disable QoS Rules & DPI'), desc: _('Clears custom SQM rules, disables DPI delayed offload gate, and restores standard wire-speed hardware forwarding.') }
-			];
+			if (lastScenarioDpi !== dpiAvail) {
+				lastScenarioDpi = dpiAvail;
+				scenarioRefs.forEach(function(item) {
+					item.tagEl.textContent = dpiAvail ? item.def.tagDpi : item.def.tagHw;
+					item.descEl.textContent = dpiAvail ? item.def.descDpi : item.def.descHw;
+				});
+			}
 
-			var scenarioCard = qos.card(_('One-Click Smart SQM Scenarios'), qos.badge(_('Zero Reboot'), 'good'), [
-				E('div', { class: 'bcm-qos-preset-grid' }, scenarios.map(function(sc) {
-					return E('div', { class: 'bcm-qos-card bcm-qos-preset-card' }, [
-						E('div', { class: 'bcm-qos-card-head' }, [E('h3', {}, [sc.title])]),
-						E('div', { class: 'bcm-qos-card-body' }, [
-							E('p', { class: 'bcm-qos-note bcm-qos-preset-tagline' }, [sc.tag]),
-							E('p', { class: 'bcm-qos-note bcm-qos-preset-desc' }, [sc.desc]),
-							E('button', {
-								type: 'button',
-								class: 'btn cbi-button bcm-qos-preset-action' + (sc.id === 'clear' ? ' is-danger' : ''),
-								disabled: !canWrite ? 'disabled' : null,
-								click: function() { applyScenario(sc.id, sc.title, lastRefresh); }
-							}, [sc.id === 'clear' ? _('Reset Now') : _('Apply Scenario')])
-						])
-					]);
-				}))
-			]);
-
-			dom.content(liveMount, [
-				E('div', { class: 'bcm-qos-grid' }, [dpiCard, feCard, pipeCard, arCard]),
-				tcamStrip,
-				qCard,
-				pillCard,
-				scenarioCard
-			]);
+			dom.content(kpiMount, [dpiCard, feCard, pipeCard, arCard]);
+			dom.content(tcamMount, [tcamStrip]);
+			dom.content(pillMount, [pillCard]);
 		}
 
 		return qos.setupLivePage(

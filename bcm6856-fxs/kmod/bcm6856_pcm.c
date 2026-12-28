@@ -408,13 +408,15 @@ int bcm6856_pcm_alloc_rings(struct bcm6856_fxs *fxs)
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 	if (fxs->irq > 0) {
-		ret = devm_request_irq(fxs->dev, fxs->irq, bcm6856_pcm_irq,
-				       0, BCM6856_FXS_DRV_NAME, fxs);
+		ret = request_irq(fxs->irq, bcm6856_pcm_irq,
+				  0, BCM6856_FXS_DRV_NAME, fxs);
 		if (ret) {
 			dev_warn(fxs->dev,
 				 "PCM IUDMA IRQ %d request failed (%d), using hrtimer fallback\n",
 				 fxs->irq, ret);
 			fxs->irq = 0;
+		} else {
+			fxs->irq_requested = true;
 		}
 	}
 
@@ -427,6 +429,10 @@ err_free:
 
 void bcm6856_pcm_free_rings(struct bcm6856_fxs *fxs)
 {
+	if (fxs->irq_requested) {
+		free_irq(fxs->irq, fxs);
+		fxs->irq_requested = false;
+	}
 	if (fxs->tx_buf) {
 		dma_free_coherent(fxs->dev, BCM6856_PCM_DMA_SLAB_BYTES,
 				  fxs->tx_buf, fxs->tx_buf_dma);

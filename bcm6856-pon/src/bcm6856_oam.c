@@ -113,6 +113,7 @@ void oam_apply_config(struct oam_state *st, const struct pon_daemon_config *cfg)
 	st->cfg = *cfg;
 	st->loid_challenge_since_ms = 0;
 	st->loid_recovery_retries = 0;
+	st->last_auth_failure[0] = '\0';
 	if (st->cfg.force_service_ready && st->disc_state == OAM_DISC_SEND_ANY)
 		st->service_ready = true;
 }
@@ -122,6 +123,21 @@ bool oam_consume_dereg_request(struct oam_state *st)
 	if (!st || !st->dereg_requested)
 		return false;
 	st->dereg_requested = false;
+	return true;
+}
+
+bool oam_consume_churn_key(struct oam_state *st, uint8_t *llid_idx,
+			   uint8_t *key_idx, uint8_t key[3])
+{
+	if (!st || !st->churn_key_pending)
+		return false;
+	if (llid_idx)
+		*llid_idx = st->churn_llid_idx;
+	if (key_idx)
+		*key_idx = st->last_churn_key_idx;
+	if (key)
+		memcpy(key, st->last_churn_key, 3);
+	st->churn_key_pending = false;
 	return true;
 }
 
@@ -407,6 +423,7 @@ static size_t handle_ctc_auth(struct oam_state *st, const uint8_t oui[3],
 		st->auth_state = OAM_AUTH_LOID_OK;
 		st->loid_challenge_since_ms = 0;
 		st->loid_recovery_retries = 0;
+		st->last_auth_failure[0] = '\0';
 		st->service_ready = true;
 		oam_emit_event(st, "info", "oam_auth_ok", "CTC LOID authentication succeeded");
 		return 0;
@@ -614,17 +631,24 @@ static void handle_get_leaf(struct oam_state *st, uint32_t obj_inst,
 			return;
 		}
 		case 0x0005u: { /* ONU Auth Info / Optical Diag (10B, NEVER 0x87!) */
-			int32_t temp_mc = st->ddm ? st->ddm->temp_mc : 40000;
-			uint32_t vcc_uv = st->ddm ? st->ddm->vcc_uv : 3300000u;
-			uint32_t bias_ua = st->ddm ? st->ddm->tx_bias_ua : 10000u;
+			if (st->cfg.has_oam_auth_info) {
+				append_var(out, pos, cap, branch, leaf,
+					   st->cfg.oam_auth_info, 10u);
+				return;
+			}
+			int32_t temp_mc = (st->ddm && st->ddm->valid) ? st->ddm->temp_mc : 40000;
+			uint32_t vcc_uv = (st->ddm && st->ddm->valid) ? st->ddm->vcc_uv : 3300000u;
+			uint32_t bias_ua = (st->ddm && st->ddm->valid) ? st->ddm->tx_bias_ua : 10000u;
+			uint16_t tx_0p1uw = (st->ddm && st->ddm->valid) ? st->ddm->tx_power_0p1uw : 0x2710u;
+			uint16_t rx_0p1uw = (st->ddm && st->ddm->valid) ? st->ddm->rx_power_0p1uw : 0x0064u;
 			uint16_t temp_256 = (uint16_t)(int16_t)((temp_mc * 256) / 1000);
 			uint16_t vcc_100uv = (uint16_t)(vcc_uv / 100u);
 			uint16_t bias_2ua = (uint16_t)(bias_ua / 2u);
 			pon_put_be16(&val[0], temp_256);
 			pon_put_be16(&val[2], vcc_100uv);
 			pon_put_be16(&val[4], bias_2ua);
-			pon_put_be16(&val[6], 0x2710u);
-			pon_put_be16(&val[8], 0x0064u);
+			pon_put_be16(&val[6], tx_0p1uw);
+			pon_put_be16(&val[8], rx_0p1uw);
 			append_var(out, pos, cap, branch, leaf, val, 10u);
 			return;
 		}
@@ -800,7 +824,7 @@ static size_t handle_ctc_get(struct oam_state *st, const uint8_t oui[3],
 				break;
 			obj_inst = body[in_pos + 4u];
 			append_var(pdu, &out_pos, sizeof(pdu) - 1u,
-				   0x36u, leaf, &body[in_pos + 4u], body[in_pos + 3u]);
+				   0x36u, leaf, &body[in_pos + 4u], 1u);
 			in_pos += 5u;
 			continue;
 		}
@@ -812,7 +836,7 @@ static size_t handle_ctc_get(struct oam_state *st, const uint8_t oui[3],
 			if (obj_inst == 0)
 				obj_inst = 1u;
 			append_var(pdu, &out_pos, sizeof(pdu) - 1u,
-				   0x37u, leaf, &body[in_pos + 4u], body[in_pos + 3u]);
+				   0x37u, leaf, &body[in_pos + 4u], 4u);
 			in_pos += 8u;
 			continue;
 		}
@@ -974,6 +998,7 @@ static size_t handle_ctc_set(struct oam_state *st, const uint8_t oui[3],
 					st->auth_state = OAM_AUTH_HUAWEI_E7_OK;
 					st->loid_challenge_since_ms = 0;
 					st->loid_recovery_retries = 0;
+					st->last_auth_failure[0] = '\0';
 					st->service_ready = true;
 					oam_emit_event(st, "info", "oam_e7_auth_ok",
 						       "Huawei 0xE7 dynamic auth passed");
@@ -1008,6 +1033,7 @@ static size_t handle_ctc_set(struct oam_state *st, const uint8_t oui[3],
 		    st->auth_state != OAM_AUTH_HUAWEI_E7_OK &&
 		    st->auth_state != OAM_AUTH_FAILED) {
 			st->auth_state = OAM_AUTH_MAC_3SET;
+			st->last_auth_failure[0] = '\0';
 			st->service_ready = true;
 			oam_emit_event(st, "info", "oam_auth_mac_3set",
 				       "EPON MAC auth completed via 3 eligible CTC SETs");
@@ -1036,6 +1062,8 @@ static size_t handle_ctc_churning(struct oam_state *st, const uint8_t oui[3],
 		if (st->last_churn_key[i] == 0)
 			st->last_churn_key[i] = (uint8_t)(0xA1u + i);
 	}
+	st->churn_llid_idx = st->last_rx_llid_idx;
+	st->churn_key_pending = true;
 	st->churning_count++;
 
 	pdu[pos++] = 0x03u;
@@ -1128,6 +1156,8 @@ bool oam_process_frame(struct oam_state *st, const uint8_t *rx, size_t rx_len,
 
 	st->rx_frames++;
 	st->last_rx_ms = now_ms;
+	/* Kernel oam_ring_push() stamps llid_idx into OAMPDU flags[15:11] (pdu[1] bits [7:3]) */
+	st->last_rx_llid_idx = (uint8_t)((pdu[1] >> 3) & 0x1Fu);
 	code = pdu[3];
 
 	if (code == OAM_CODE_INFO) {
@@ -1222,6 +1252,7 @@ bool oam_tick(struct oam_state *st, uint64_t now_ms,
 	    st->send_any_since_ms != 0 &&
 	    now_ms - st->send_any_since_ms >= OAM_MAC_QUIET_MS) {
 		st->auth_state = OAM_AUTH_MAC_QUIET;
+		st->last_auth_failure[0] = '\0';
 		st->service_ready = true;
 		oam_emit_event(st, "info", "oam_auth_mac_quiet",
 			       "Quiet pure-MAC EPON auth completed after 5s settled SEND_ANY");

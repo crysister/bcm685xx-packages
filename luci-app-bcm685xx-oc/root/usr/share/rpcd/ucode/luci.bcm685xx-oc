@@ -15,7 +15,7 @@ const ALLOWED_MHZ = [ 1700, 1675, 1650, 1625, 1600, 1575, 1550, 1525, 1500, 1000
 const ALLOWED_GOVS = [ 'schedutil', 'ondemand', 'conservative', 'performance', 'powersave', 'userspace' ];
 const OC_MAX_MHZ = 1700;
 const VCORE_MIN_MV = 900;
-const VCORE_MAX_MV = 1035;
+const VCORE_MAX_MV = 1034;
 
 /* Exact SHA-256 of 64 MiB (1024 x 64 KiB) of zero bytes. */
 const ZERO_64M_SHA256 = '3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332385e5af7c01c421351';
@@ -34,6 +34,32 @@ function write_str(path, val) {
 	return n != null && n >= 0;
 }
 
+function kv_val(line, key) {
+	let needle = key + '=';
+	let pos = index(line, needle);
+	if (pos < 0)
+		return null;
+	if (pos > 0) {
+		let prev = substr(line, pos - 1, 1);
+		if (prev != ' ' && prev != '\t' && prev != '(') {
+			let off = pos + length(needle);
+			let p2 = index(substr(line, off), ' ' + needle);
+			if (p2 < 0)
+				return null;
+			pos = off + p2 + 1;
+		}
+	}
+	let tail = substr(line, pos + length(needle));
+	let sp = index(tail, ' ');
+	let rp = index(tail, ')');
+	let end = length(tail);
+	if (sp >= 0 && sp < end)
+		end = sp;
+	if (rp >= 0 && rp < end)
+		end = rp;
+	return substr(tail, 0, end);
+}
+
 function parse_pvt() {
 	let raw = read_str(SYS_DIR + '/pvt_status');
 	let out = {
@@ -46,25 +72,41 @@ function parse_pvt() {
 		return out;
 
 	for (let line in split(raw, '\n')) {
-		let m = match(line, /^DieTemp:\s+(-?[0-9]+\.[0-9]+)\s+C\s+\(adc=([0-9]+)\)/);
-		if (m) {
-			out.die_temp_c = +m[1];
-			out.die_adc = int(m[2]);
+		let l = trim(line);
+		if (!length(l))
+			continue;
+		if (substr(l, 0, 8) == 'DieTemp:') {
+			let rest = trim(substr(l, 8));
+			if (rest == 'err')
+				continue;
+			let sp = index(rest, ' ');
+			if (sp > 0)
+				out.die_temp_c = +substr(rest, 0, sp);
+			let adc_s = kv_val(rest, 'adc');
+			if (adc_s != null)
+				out.die_adc = int(adc_s);
 			continue;
 		}
-		let r = match(line, /^([A-Za-z0-9._]+)\s+([0-9]+)\s+mV\s+\(adc=([0-9]+)\)/);
-		if (r) {
-			let mv = int(r[2]);
-			let adc = int(r[3]);
-			if (r[1] == 'VIN')
-				out.vin_mv = mv;
-			if (adc >= 32) {
-				push(out.rails, {
-					name: r[1],
-					mv,
-					adc
-				});
-			}
+		let mvi = index(l, ' mV ');
+		if (mvi <= 0)
+			continue;
+		let sp = index(l, ' ');
+		if (sp <= 0 || sp >= mvi)
+			continue;
+		let name = substr(l, 0, sp);
+		let mv = int(trim(substr(l, sp + 1, mvi - sp - 1)));
+		let adc_s = kv_val(l, 'adc');
+		if (adc_s == null)
+			continue;
+		let adc = int(adc_s);
+		if (name == 'VIN')
+			out.vin_mv = mv;
+		if (adc >= 32) {
+			push(out.rails, {
+				name,
+				mv,
+				adc
+			});
 		}
 	}
 	return out;
@@ -72,9 +114,9 @@ function parse_pvt() {
 
 function parse_reset_reason() {
 	let raw = read_str(SYS_DIR + '/reset_reason') || '';
-	let m = match(raw, /cause=([A-Z0-9_]+)/);
+	let cause = kv_val(raw, 'cause');
 	return {
-		cause: m ? m[1] : 'UNKNOWN',
+		cause: cause || 'UNKNOWN',
 		raw
 	};
 }
@@ -106,11 +148,12 @@ function parse_turbo_ctrl() {
 	if (!raw)
 		return out;
 
-	for (let tok in split(raw, /\s+/)) {
-		let m = match(tok, /^([a-z0-9_]+)=(.+)$/);
-		if (!m)
+	for (let tok in split(raw, ' ')) {
+		let eq = index(tok, '=');
+		if (eq <= 0)
 			continue;
-		let k = m[1], v = m[2];
+		let k = substr(tok, 0, eq);
+		let v = substr(tok, eq + 1);
 		if (k == 'gov')
 			out.gov = v;
 		else if (k == 'cpufreq' || k == 'boost' || k == 'auto' || k == 'engaged')
@@ -128,7 +171,7 @@ function parse_cpufreq(turbo) {
 
 	let gov = read_str(CPUFREQ_DIR + '/scaling_governor') || turbo.gov || 'schedutil';
 	let govs_raw = read_str(CPUFREQ_DIR + '/scaling_available_governors') || '';
-	let avail_govs = filter(split(govs_raw, /\s+/), x => length(x) > 0);
+	let avail_govs = filter(split(govs_raw, ' '), x => length(x) > 0);
 	let boost = (read_str(BOOST_FILE) == '1');
 	let smin_khz = int(read_str(CPUFREQ_DIR + '/scaling_min_freq') || 500000);
 	let smax_khz = int(read_str(CPUFREQ_DIR + '/scaling_max_freq') || 1500000);
@@ -136,17 +179,20 @@ function parse_cpufreq(turbo) {
 	let cmin_khz = int(read_str(CPUFREQ_DIR + '/cpuinfo_min_freq') || 500000);
 	let cmax_khz = int(read_str(CPUFREQ_DIR + '/cpuinfo_max_freq') || 1500000);
 	let setspeed_raw = read_str(CPUFREQ_DIR + '/scaling_setspeed');
-	let setspeed_mhz = (setspeed_raw && match(setspeed_raw, /^[0-9]+$/)) ? int(int(setspeed_raw) / 1000) : null;
+	let setspeed_mhz = (setspeed_raw && setspeed_raw != '<unsupported>') ? int(int(setspeed_raw) / 1000) : null;
+	if (setspeed_mhz != null && setspeed_mhz <= 0)
+		setspeed_mhz = null;
 
 	/* Parse Linux cpufreq_stats time_in_state (units: 10 ms user_hz ticks) */
 	let tis_raw = read_str(CPUFREQ_DIR + '/stats/time_in_state') || '';
 	let tis = [];
 	let total_ticks = 0;
 	for (let line in split(tis_raw, '\n')) {
-		let m = match(line, /^([0-9]+)\s+([0-9]+)/);
-		if (m) {
-			let mhz = int(int(m[1]) / 1000);
-			let ticks = int(m[2]);
+		let l = trim(line);
+		let sp = index(l, ' ');
+		if (sp > 0) {
+			let mhz = int(int(substr(l, 0, sp)) / 1000);
+			let ticks = int(trim(substr(l, sp + 1)));
 			total_ticks += ticks;
 			push(tis, { mhz, ticks, ms: ticks * 10, pct: 0 });
 		}
@@ -221,82 +267,116 @@ function parse_cpu_clk() {
 	};
 
 	for (let line in split(raw, '\n')) {
-		let m;
-		if ((m = match(line, /^measured_cpu_khz=([0-9]+)/))) {
-			out.measured_khz = int(m[1]);
-		} else if ((m = match(line, /^biu_pll id=.*resets=(0x[0-9a-fA-F]+)\s+stat=(0x[0-9a-fA-F]+)\s+lock=([01])/))) {
-			out.resets_hex = m[1];
-			out.stat_hex = m[2];
-			out.lock = (m[3] == '1');
-		} else if ((m = match(line, /^biu_pll ndiv=(0x[0-9a-fA-F]+)\s+pdiv=(0x[0-9a-fA-F]+)/))) {
-			out.ndiv_hex = m[1];
-			out.pdiv_hex = m[2];
-		} else if ((m = match(line, /^biu_pll vco_khz=([0-9]+)\s+\(ndiv_int=([0-9]+)\s+frac=[0-9]+\s+pdiv=([0-9]+)\)/))) {
-			out.vco_khz = int(m[1]);
-			out.ndiv_int = int(m[2]);
-			out.pdiv = int(m[3]);
-		} else if ((m = match(line, /^biu_pll_ch0 en=[01] mdiv=([0-9]+) freq_khz=([0-9]+)/))) {
-			out.ch0_mdiv = int(m[1]);
-			out.ch0_khz = int(m[2]);
-		} else if ((m = match(line, /^biu_pll_ch2 en=[01] mdiv=([0-9]+) freq_khz=([0-9]+)/))) {
-			out.ch2_mdiv = int(m[1]);
-			out.ch2_khz = int(m[2]);
-		} else if ((m = match(line, /^pmc_maestro core_en=(0x[0-9a-fA-F]+).*state=([0-9]+)/))) {
-			out.maestro_alive = (m[1] != '0x00000000' && int(m[2]) == 6);
-			out.maestro_state = int(m[2]);
-		} else if ((m = match(line, /^pmc_dqm ok=([01]) rev=([0-9.]+) tracktemp=([01])/))) {
-			out.pmc_dqm_ok = (m[1] == '1');
-			out.pmc_rev = m[2];
-			out.pmc_tracktemp = (m[3] == '1');
-		} else if ((m = match(line, /^swreg([0-3])_([A-Za-z0-9.]+)\s+r0=(0x[0-9a-fA-F]+)\s+r3=(0x[0-9a-fA-F]+)\s+r6=(0x[0-9a-fA-F]+)\s+r7=(0x[0-9a-fA-F]+)/))) {
-			let rec = {
-				index: int(m[1]),
-				rail: m[2],
-				r0: m[3],
-				r3: m[4],
-				r6: m[5],
-				r7: m[6],
-				dac: null,
-				target_mv: null
-			};
-			let dm = match(line, /dac=([0-9]+)\s+\((0x[0-9a-fA-F]+)\)\s+target_mv=([0-9]+\.[0-9]+)/);
-			if (dm) {
-				rec.dac = int(dm[1]);
-				rec.dac_hex = dm[2];
-				rec.target_mv = +dm[3];
-				if (rec.index == 0) {
-					out.swreg_dac = rec.dac;
-					out.swreg_dac_hex = rec.dac_hex;
-					out.swreg_mv = rec.target_mv;
+		if (!length(line))
+			continue;
+		if (substr(line, 0, 17) == 'measured_cpu_khz=') {
+			let tail = substr(line, 17);
+			let sp = index(tail, ' ');
+			out.measured_khz = int(sp >= 0 ? substr(tail, 0, sp) : tail);
+		} else if (substr(line, 0, 11) == 'biu_pll id=') {
+			out.resets_hex = kv_val(line, 'resets');
+			out.stat_hex = kv_val(line, 'stat');
+			out.lock = (kv_val(line, 'lock') == '1');
+		} else if (substr(line, 0, 13) == 'biu_pll ndiv=') {
+			out.ndiv_hex = kv_val(line, 'ndiv');
+			out.pdiv_hex = kv_val(line, 'pdiv');
+		} else if (substr(line, 0, 16) == 'biu_pll vco_khz=') {
+			let vco_s = kv_val(line, 'vco_khz');
+			let nd_s = kv_val(line, 'ndiv_int');
+			let pd_s = kv_val(line, 'pdiv');
+			if (vco_s != null) out.vco_khz = int(vco_s);
+			if (nd_s != null) out.ndiv_int = int(nd_s);
+			if (pd_s != null) out.pdiv = int(pd_s);
+		} else if (substr(line, 0, 12) == 'biu_pll_ch0 ') {
+			let md = kv_val(line, 'mdiv');
+			let fk = kv_val(line, 'freq_khz');
+			if (md != null) out.ch0_mdiv = int(md);
+			if (fk != null) out.ch0_khz = int(fk);
+		} else if (substr(line, 0, 12) == 'biu_pll_ch2 ') {
+			let md = kv_val(line, 'mdiv');
+			let fk = kv_val(line, 'freq_khz');
+			if (md != null) out.ch2_mdiv = int(md);
+			if (fk != null) out.ch2_khz = int(fk);
+		} else if (substr(line, 0, 12) == 'pmc_maestro ') {
+			let ce = kv_val(line, 'core_en');
+			let st = kv_val(line, 'state');
+			if (ce != null && st != null) {
+				let st_i = int(st);
+				out.maestro_alive = (ce != '0x00000000' && st_i == 6);
+				out.maestro_state = st_i;
+			}
+		} else if (substr(line, 0, 8) == 'pmc_dqm ') {
+			out.pmc_dqm_ok = (kv_val(line, 'ok') == '1');
+			out.pmc_rev = kv_val(line, 'rev') || '';
+			out.pmc_tracktemp = (kv_val(line, 'tracktemp') == '1');
+		} else if (substr(line, 0, 5) == 'swreg' && substr(line, 6, 1) == '_') {
+			let sp = index(line, ' ');
+			let r0 = kv_val(line, 'r0');
+			if (sp > 7 && r0 != null) {
+				let idx = int(substr(line, 5, 1));
+				let rail = substr(line, 7, sp - 7);
+				let rec = {
+					index: idx,
+					rail,
+					r0,
+					r3: kv_val(line, 'r3'),
+					r6: kv_val(line, 'r6'),
+					r7: kv_val(line, 'r7'),
+					dac: null,
+					target_mv: null
+				};
+				let dac_s = kv_val(line, 'dac');
+				let tmv_s = kv_val(line, 'target_mv');
+				if (dac_s != null && tmv_s != null) {
+					let lp = index(line, '(0x');
+					let dac_hex = null;
+					if (lp >= 0) {
+						let hx = substr(line, lp + 1);
+						let rp = index(hx, ')');
+						if (rp > 0)
+							dac_hex = substr(hx, 0, rp);
+					}
+					rec.dac = int(dac_s);
+					rec.dac_hex = dac_hex;
+					rec.target_mv = +tmv_s;
+					if (rec.index == 0) {
+						out.swreg_dac = rec.dac;
+						out.swreg_dac_hex = rec.dac_hex;
+						out.swreg_mv = rec.target_mv;
+					}
 				}
+				push(out.swregs, rec);
 			}
-			push(out.swregs, rec);
-		} else if ((m = match(line, /^vcore_ctrl user_mv=([0-9]+) active_min_mv=([0-9]+) boot_mv=([0-9]+) max_mv=([0-9]+)/))) {
-			out.vcore_user_mv = int(m[1]);
-			out.vcore_active_min_mv = int(m[2]);
-			out.vcore_boot_mv = int(m[3]);
-			out.vcore_max_mv = int(m[4]);
-			let sm = match(line, /sp_score=([0-9]+) headroom_mv=([0-9]+) rec_max_mhz=([0-9]+)/);
-			if (sm) {
-				out.sp_score = int(sm[1]);
-				out.headroom_mv = int(sm[2]);
-				out.rec_max_mhz = int(sm[3]);
-			}
-			let cm = match(line, /curve=([a-z0-9_]+)/);
-			if (cm)
-				out.vcore_curve = cm[1];
-		} else if ((m = match(line, /^cpu_freq_ctrl user_mhz=([0-9]+) active_mhz=([0-9]+) user_mdiv0=[0-9]+ active_mdiv0=[0-9]+ therm_throttled=([01])/))) {
-			out.user_mhz = int(m[1]);
-			out.active_mhz = int(m[2]);
-			out.therm_throttled = (m[3] == '1');
-			let tm = match(line, /therm_stage=([0-9]+) therm_cap_mhz=([0-9]+)/);
-			if (tm) {
-				out.therm_stage = int(tm[1]);
-				out.therm_cap_mhz = int(tm[2]);
-			}
-			let om = match(line, /oc_max_mhz=([0-9]+)/);
-			if (om)
-				out.oc_max_mhz = int(om[1]);
+		} else if (substr(line, 0, 11) == 'vcore_ctrl ') {
+			let u_s = kv_val(line, 'user_mv');
+			let a_s = kv_val(line, 'active_min_mv');
+			let b_s = kv_val(line, 'boot_mv');
+			let m_s = kv_val(line, 'max_mv');
+			if (u_s != null) out.vcore_user_mv = int(u_s);
+			if (a_s != null) out.vcore_active_min_mv = int(a_s);
+			if (b_s != null) out.vcore_boot_mv = int(b_s);
+			if (m_s != null) out.vcore_max_mv = int(m_s);
+			let sp_s = kv_val(line, 'sp_score');
+			let hr_s = kv_val(line, 'headroom_mv');
+			let rm_s = kv_val(line, 'rec_max_mhz');
+			let cv_s = kv_val(line, 'curve');
+			if (sp_s != null) out.sp_score = int(sp_s);
+			if (hr_s != null) out.headroom_mv = int(hr_s);
+			if (rm_s != null) out.rec_max_mhz = int(rm_s);
+			if (cv_s != null) out.vcore_curve = cv_s;
+		} else if (substr(line, 0, 14) == 'cpu_freq_ctrl ') {
+			let um_s = kv_val(line, 'user_mhz');
+			let am_s = kv_val(line, 'active_mhz');
+			let tt_s = kv_val(line, 'therm_throttled');
+			let ts_s = kv_val(line, 'therm_stage');
+			let tc_s = kv_val(line, 'therm_cap_mhz');
+			let om_s = kv_val(line, 'oc_max_mhz');
+			if (um_s != null) out.user_mhz = int(um_s);
+			if (am_s != null) out.active_mhz = int(am_s);
+			if (tt_s != null) out.therm_throttled = (tt_s == '1');
+			if (ts_s != null) out.therm_stage = int(ts_s);
+			if (tc_s != null) out.therm_cap_mhz = int(tc_s);
+			if (om_s != null) out.oc_max_mhz = int(om_s);
 		}
 	}
 	return out;
@@ -385,7 +465,7 @@ const VF_SPECS = [
 
 function build_vf_table(sil, manual_vcore) {
 	let base = sil.boot_mv || 919;
-	let cap = VCORE_MAX_MV - 1;
+	let cap = VCORE_MAX_MV;
 	let out = [];
 	for (let s in VF_SPECS) {
 		let raw_mv = manual_vcore ? manual_vcore : (base + s.delta);
@@ -490,27 +570,34 @@ function run_stress() {
 
 	/*
 	 * Deterministic dual-core 64 MiB x 2 = 128 MiB SHA-256 verification.
-	 * Long enough (~1.5-2.0s) to trigger dynamic PL2 Turbo Boost automatically
-	 * when in schedutil dynamic mode, while checking bit-exact digest equality
-	 * across both Brahma-B53 cores + L2/CCI-400.
+	 * Launches two parallel workers via direct stdout pipes (zero predictable
+	 * /tmp files) to trigger dynamic PL2 Turbo Boost while checking bit-exact
+	 * digest equality across both Brahma-B53 cores + L2/CCI-400.
 	 */
 	let t0 = clock(true);
-	let cmd = 'sh -c \'(dd if=/dev/zero bs=65536 count=1024 2>/dev/null | sha256sum > /tmp/.bcm_oc_h0) & p0=$!; ' +
-		'(dd if=/dev/zero bs=65536 count=1024 2>/dev/null | sha256sum > /tmp/.bcm_oc_h1) & p1=$!; ' +
-		'wait $p0 $p1\'';
-	let rc = system(cmd);
+	let worker = 'dd if=/dev/zero bs=65536 count=1024 2>/dev/null | sha256sum';
+	let w0 = fs.popen(worker, 'r');
+	let w1 = fs.popen(worker, 'r');
+	if (!w0 || !w1) {
+		if (w0) w0.close();
+		if (w1) w1.close();
+		return { ok: false, error: 'Failed to launch dual-core stress workers' };
+	}
+	let h0_raw = trim(w0.read('all') || '');
+	let h1_raw = trim(w1.read('all') || '');
+	let rc0 = w0.close();
+	let rc1 = w1.close();
+	let rc = (rc0 === 0 && rc1 === 0) ? 0 : (rc0 !== 0 ? rc0 : rc1);
 	let t1 = clock(true);
 
 	let c1 = parse_cpu_clk();
 	let p1 = parse_pvt();
 	let turbo1 = parse_turbo_ctrl();
-	let h0_raw = read_str('/tmp/.bcm_oc_h0') || '';
-	let h1_raw = read_str('/tmp/.bcm_oc_h1') || '';
-	fs.unlink('/tmp/.bcm_oc_h0');
-	fs.unlink('/tmp/.bcm_oc_h1');
 
-	let h0 = split(h0_raw, /\s+/)[0] || '';
-	let h1 = split(h1_raw, /\s+/)[0] || '';
+	let s0 = index(h0_raw, ' ');
+	let s1 = index(h1_raw, ' ');
+	let h0 = s0 >= 0 ? substr(h0_raw, 0, s0) : h0_raw;
+	let h1 = s1 >= 0 ? substr(h1_raw, 0, s1) : h1_raw;
 
 	let dur_ms = (t1[0] - t0[0]) * 1000.0 + (t1[1] - t0[1]) / 1000000.0;
 	if (dur_ms < 1.0)

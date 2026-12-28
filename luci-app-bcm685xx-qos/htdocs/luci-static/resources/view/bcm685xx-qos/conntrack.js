@@ -4,6 +4,7 @@
 'require rpc';
 'require ui as luciUi';
 'require view';
+'require bcm685xx-ui.ui as ui';
 'require bcm685xx-qos.common as qos';
 
 var callRnrTcamAddRule = (qos && typeof qos.callRnrTcamAddRule === 'function')
@@ -48,11 +49,17 @@ return view.extend({
 		var searchQuery = initQuery;
 		var queueFilter = 'all';
 		var sortBy = 'rate';
+		var pageIdx = 0;
+		var PAGE_SIZE = 50;
 		var prevBytes = {};
 		var prevPkts = {};
 		var prevTsMs = 0;
 		var lastData = null;
+		var enrichedFlows = [];
+		var lastCounts = { total: 0, natc: 0, ft: 0, cpu: 0, dpi: 0, bt: 0 };
 		var lastRefresh = null;
+		var rowCache = {};
+		var canWrite = L.hasViewPermission();
 
 		function resolveClient(flow) {
 			var srcIp = String(flow.src || '').toLowerCase();
@@ -212,17 +219,34 @@ return view.extend({
 		function setFilter(val) {
 			queueFilter = val;
 			filterSel.value = val;
-			if (lastData) renderTable(lastData);
+			pageIdx = 0;
+			if (lastData) {
+				renderFilterChips(lastCounts, !!(lastData && lastData.dpi_available) || lastCounts.dpi > 0 || lastCounts.bt > 0);
+				renderFilteredTable();
+			}
 		}
+
+		var onSearchDebounced = ui.debounce(function(val) {
+			searchQuery = val;
+			pageIdx = 0;
+			if (lastData) renderFilteredTable();
+		}, 150);
 
 		var searchInput = E('input', {
 			type: 'search',
 			value: initQuery,
 			placeholder: _('Multi-token filter: IP, port, SNI, app, MAC, natc, tbl0, tbl1, eth0, Q6…'),
-			input: function(ev) { searchQuery = ev.target.value; if (lastData) renderTable(lastData); }
+			input: function(ev) { onSearchDebounced(ev.target.value); }
 		});
 		var filterSel = E('select', {
-			change: function(ev) { queueFilter = ev.target.value; if (lastData) renderTable(lastData); }
+			change: function(ev) {
+				queueFilter = ev.target.value;
+				pageIdx = 0;
+				if (lastData) {
+					renderFilterChips(lastCounts, !!(lastData && lastData.dpi_available) || lastCounts.dpi > 0 || lastCounts.bt > 0);
+					renderFilteredTable();
+				}
+			}
 		}, [
 			E('option', { value: 'all' }, [_('All Connections')]),
 			E('option', { value: 'natc' }, [_('NATC HW Only')]),
@@ -239,7 +263,7 @@ return view.extend({
 			E('option', { value: 'q0' }, ['Q0'])
 		]);
 		var sortSel = E('select', {
-			change: function(ev) { sortBy = ev.target.value; if (lastData) renderTable(lastData); }
+			change: function(ev) { sortBy = ev.target.value; pageIdx = 0; if (lastData) renderFilteredTable(); }
 		}, [
 			E('option', { value: 'rate' }, [_('Sort: Live Rate')]),
 			E('option', { value: 'bytes' }, [_('Sort: Total Bytes')]),
@@ -249,7 +273,39 @@ return view.extend({
 
 		var natcSummaryMount = E('div');
 		var filterChipsMount = E('div', { style: 'margin-bottom:10px' });
-		var tableWrap = E('div');
+		var tbodyEl = E('tbody');
+		var emptyRowEl = E('tr', {}, [E('td', { colspan: '6', class: 'bcm-qos-note' }, [_('No matching active connections.')])]);
+		var pagerInfoEl = E('span', { class: 'bcm-qos-note', style: 'margin:0' });
+		var prevPageBtn = E('button', {
+			type: 'button',
+			class: 'btn cbi-button bcm-qos-btn-sm',
+			click: function() { if (pageIdx > 0) { pageIdx--; renderFilteredTable(); } }
+		}, [_('← Previous')]);
+		var nextPageBtn = E('button', {
+			type: 'button',
+			class: 'btn cbi-button bcm-qos-btn-sm',
+			click: function() { pageIdx++; renderFilteredTable(); }
+		}, [_('Next →')]);
+		var pagerBar = E('div', { class: 'bcm-qos-pager', style: 'display:none' }, [
+			pagerInfoEl,
+			E('div', { style: 'display:flex;gap:6px;align-items:center' }, [prevPageBtn, nextPageBtn])
+		]);
+		var tableWrap = E('div', {}, [
+			E('div', { class: 'bcm-qos-table-wrap' }, [
+				E('table', { class: 'bcm-qos-table' }, [
+					E('thead', {}, [E('tr', {}, [
+						E('th', {}, [_('LAN Client')]),
+						E('th', {}, [_('Remote Endpoint / App & SNI')]),
+						E('th', {}, [_('Offload / Path')]),
+						E('th', {}, [_('Queue / Engine')]),
+						E('th', {}, [_('Live Rate / Total')]),
+						E('th', {}, [_('Instant Actions')])
+					])]),
+					tbodyEl
+				])
+			]),
+			pagerBar
+		]);
 		var summaryBadge = E('span', { class: 'bcm-qos-badge' }, ['0']);
 		var tipNote = E('p', { class: 'bcm-qos-note', style: 'margin-top:10px' }, [
 			_('Tip: NATC Tbl0 (IPv4) / Tbl1 (IPv6) badges identify flows accelerated directly in BCM6856 Runner NATC hardware tables. For IPv4 flows, TCAM Q6 Boost programs a Core 0 hardware TCAM entry into Core 1 Q6 (Games / Voice / EF 46) and TCAM HW Drop installs a wire-speed 0% CPU drop rule. Game boosts Console UDP traffic and Limit applies Core 0 TCAM proxy_bypass + nftables per-MAC metering.')
@@ -321,7 +377,7 @@ return view.extend({
 							E('div', { class: 'bcm-qos-drill-kpi' }, [
 								E('div', { class: 'bcm-qos-drill-kpi-lbl' }, [_('Runner Core 2 L7 DPI')]),
 								E('div', { class: 'bcm-qos-drill-kpi-val' }, [
-									dpiAvail ? _('%d Tagged').format(counts.dpi) : _('Standby')
+									dpiAvail ? _('%d Tagged').format(counts.dpi) : _('Engine Standby')
 								]),
 								E('div', { class: 'bcm-qos-drill-kpi-sub' }, [
 									dpiAvail ? _('SNI / Host / App joined') : _('Enable Core 2 for L7 tagging')
@@ -354,18 +410,183 @@ return view.extend({
 			]);
 		}
 
-		function renderTable(data) {
+		function getOrUpdateRow(item) {
+			var f = item.flow;
+			var cli = item.cli;
+			var fid = item.fid;
+			var entry = rowCache[fid];
+			if (!entry) {
+				var cliNameEl = E('div', { style: 'font-weight:600' });
+				var cliSubEl = E('div', { class: 'bcm-qos-mono bcm-qos-note', style: 'margin:0' });
+				var remMainEl = E('div', { class: 'bcm-qos-mono' });
+				var remAppEl = E('div', { style: 'display:none;flex-wrap:wrap;gap:6px;margin-top:2px;font-size:11.5px' });
+				var appNameEl = E('strong');
+				var appHostEl = E('span', { class: 'bcm-qos-mono', style: 'color:var(--bcm-qos-accent)' });
+				remAppEl.appendChild(appNameEl);
+				remAppEl.appendChild(appHostEl);
+				var offloadTd = E('td', { class: 'bcm-qos-wrap' });
+				var queueTd = E('td');
+				var rateMainEl = E('div', { style: 'font-weight:600' });
+				var rateSubEl = E('div', { class: 'bcm-qos-note', style: 'margin:0' });
+				var btnQ6 = null, btnDrop = null, btnGame = null, btnLim = null, actsTd;
+
+				entry = {
+					flow: f,
+					cli: cli,
+					offloadKey: '',
+					queueKey: '',
+					tr: null,
+					cliNameEl: cliNameEl,
+					cliSubEl: cliSubEl,
+					remMainEl: remMainEl,
+					remAppEl: remAppEl,
+					appNameEl: appNameEl,
+					appHostEl: appHostEl,
+					offloadTd: offloadTd,
+					queueTd: queueTd,
+					rateMainEl: rateMainEl,
+					rateSubEl: rateSubEl,
+					btnQ6: null,
+					btnDrop: null,
+					btnLim: null
+				};
+
+				if (canWrite) {
+					btnQ6 = E('button', {
+						type: 'button',
+						class: 'bcm-qos-btn-xs',
+						title: _('Program Core 0 TCAM Q6 Boost rule (Games/Voice · DSCP EF 46)'),
+						click: function() { doTcamQuickAction(entry.flow, 'qos_classify'); }
+					}, [_('TCAM Q6 Boost')]);
+					btnDrop = E('button', {
+						type: 'button',
+						class: 'bcm-qos-btn-xs',
+						style: 'color:var(--bcm-qos-danger)',
+						title: _('Program Core 0 TCAM wire-speed HW Drop rule (0% CPU)'),
+						click: function() { doTcamQuickAction(entry.flow, 'hw_drop'); }
+					}, [_('TCAM HW Drop')]);
+					btnGame = E('button', {
+						type: 'button',
+						class: 'bcm-qos-btn-xs',
+						title: _('One-Click Console Game UDP Boost (≠80,443 → Q6)'),
+						click: function() { doConsoleBoost(entry.cli); }
+					}, [_('Game')]);
+					btnLim = E('button', {
+						type: 'button',
+						class: 'bcm-qos-btn-xs',
+						title: _('Per-MAC Rate Limit (Core 0 TCAM + nftables)'),
+						click: function() { openHostLimitModal(entry.cli); }
+					}, [_('HW Rate Limit')]);
+					entry.btnQ6 = btnQ6;
+					entry.btnDrop = btnDrop;
+					entry.btnLim = btnLim;
+					actsTd = E('td', {}, [E('div', { class: 'bcm-qos-inline-acts' }, [btnQ6, btnDrop, btnGame, btnLim])]);
+				} else {
+					actsTd = E('td', {}, ['—']);
+				}
+
+				entry.tr = E('tr', {}, [
+					E('td', { class: 'bcm-qos-wrap' }, [cliNameEl, cliSubEl]),
+					E('td', { class: 'bcm-qos-wrap' }, [remMainEl, remAppEl]),
+					offloadTd,
+					queueTd,
+					E('td', { class: 'bcm-qos-mono' }, [rateMainEl, rateSubEl]),
+					actsTd
+				]);
+				rowCache[fid] = entry;
+			}
+
+			entry.flow = f;
+			entry.cli = cli;
+
+			entry.cliNameEl.textContent = cli.name || f.src;
+			entry.cliSubEl.textContent = f.src + ':' + f.sport + (cli.mac ? (' · ' + cli.mac) : '');
+			entry.remMainEl.textContent = String(f.proto || 'ip').toUpperCase() + ' ' + f.dst + ':' + f.dport;
+
+			if (f.app_name || f.host) {
+				entry.remAppEl.style.display = 'flex';
+				entry.appNameEl.textContent = f.app_name || '';
+				entry.appNameEl.style.display = f.app_name ? '' : 'none';
+				entry.appHostEl.textContent = f.host || '';
+				entry.appHostEl.style.display = f.host ? '' : 'none';
+			} else {
+				entry.remAppEl.style.display = 'none';
+			}
+
+			var offloadKey;
+			if (f.natc_offloaded) {
+				var isTbl1 = (Number(f.natc_tbl) === 1) || (Number(f.family) === 6);
+				var iface = f.natc_iface || (f.natc_port != null ? ('port' + f.natc_port) : '—');
+				var idxStr = f.natc_idx != null ? String(f.natc_idx) : '—';
+				offloadKey = 'n|' + (isTbl1 ? 1 : 0) + '|' + idxStr + '|' + iface + '|' + Number(f.natc_pkts || 0) + '|' + Number(f.natc_bytes || 0);
+				if (entry.offloadKey !== offloadKey) {
+					entry.offloadKey = offloadKey;
+					var hwTip = _('DDR #%s · %s · %d pkts / %s').format(
+						idxStr, iface, Number(f.natc_pkts || 0), qos.formatBytes(Number(f.natc_bytes || 0))
+					);
+					var natcBadge = qos.badge(isTbl1 ? _('NATC Tbl1 (IPv6)') : _('NATC Tbl0 (IPv4)'), 'good');
+					natcBadge.setAttribute('title', hwTip);
+					dom.content(entry.offloadTd, [
+						E('div', {}, [
+							natcBadge,
+							E('div', { class: 'bcm-qos-mono bcm-qos-note', style: 'margin:2px 0 0;font-size:11px', title: hwTip }, [
+								'DDR #' + idxStr + ' · ' + iface + ' · ' + Number(f.natc_pkts || 0) + 'p / ' + qos.formatBytes(Number(f.natc_bytes || 0))
+							])
+						])
+					]);
+				}
+			} else if (f.offloaded) {
+				offloadKey = 'ft';
+				if (entry.offloadKey !== offloadKey) {
+					entry.offloadKey = offloadKey;
+					dom.content(entry.offloadTd, [qos.badge(_('Linux Flowtable'), 'info')]);
+				}
+			} else {
+				offloadKey = 'cpu';
+				if (entry.offloadKey !== offloadKey) {
+					entry.offloadKey = offloadKey;
+					dom.content(entry.offloadTd, [qos.badge(_('CPU'), '')]);
+				}
+			}
+
+			var queueKey = String(f.cos) + '|' + String(f.source || '') + '|' + (f.bt ? '1' : '0');
+			if (entry.queueKey !== queueKey) {
+				entry.queueKey = queueKey;
+				var qChildren = [
+					qos.queueTag(f.cos, ((f.cos == null || Number(f.cos) < 0) && (!f.source || f.source === 'none')) ? { unclassified: true } : null),
+					E('span', { class: 'bcm-qos-note', style: 'margin:0' }, [qos.sourceLabel(f.source)])
+				];
+				if (f.bt) qChildren.push(qos.badge('BT', 'danger'));
+				dom.content(entry.queueTd, [E('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap' }, qChildren)]);
+			}
+
+			entry.rateMainEl.textContent = item.bps > 0 ? qos.formatBps(item.bps) : '0 bps';
+			entry.rateSubEl.textContent = '%s pps · %s'.format(item.pps.toFixed(1), qos.formatBytes(item.effBytes));
+
+			if (canWrite) {
+				var isV4 = isIpv4Flow(f);
+				var protoNum = Number(f.proto_num || (f.proto === 'udp' ? 17 : (f.proto === 'tcp' ? 6 : 0)));
+				var canTcam = isV4 && (protoNum === 6 || protoNum === 17);
+				entry.btnQ6.style.display = canTcam ? '' : 'none';
+				entry.btnDrop.style.display = canTcam ? '' : 'none';
+				entry.btnLim.style.display = cli.mac ? '' : 'none';
+			}
+
+			return entry.tr;
+		}
+
+		function ingestData(data) {
 			lastData = data;
 			var dpiAvail = !!(data && data.dpi_available);
 			var nowMs = data.uptime_ms || Date.now();
 			var dtSec = (prevTsMs > 0 && nowMs > prevTsMs) ? ((nowMs - prevTsMs) / 1000) : 0;
 			var nextBytes = {}, nextPkts = {};
-			var tokens = String(searchQuery || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-
 			var counts = { total: 0, natc: 0, ft: 0, cpu: 0, dpi: 0, bt: 0 };
+			var activeFids = {};
 
-			var enriched = (data.flows || []).map(function(f) {
+			enrichedFlows = (data.flows || []).map(function(f) {
 				var fid = f.id || (f.family + '|' + f.proto_num + '|' + f.src + '|' + f.sport + '|' + f.dst + '|' + f.dport);
+				activeFids[fid] = true;
 				var effBytes = Math.max(Number(f.bytes_total || 0), Number(f.natc_bytes || 0));
 				var effPkts = Math.max(Number(f.pkts_total || 0), Number(f.natc_pkts || 0));
 				nextBytes[fid] = effBytes;
@@ -385,18 +606,44 @@ return view.extend({
 				if (f.bt) counts.bt++;
 
 				var cli = resolveClient(f);
-				return { flow: f, cli: cli, bps: bps, pps: pps, effBytes: effBytes, effPkts: effPkts };
+				var isV6 = (Number(f.natc_tbl) === 1) || (Number(f.family) === 6);
+				var offloadTokens = f.natc_offloaded
+					? ('hw offload natc ' + (isV6 ? 'tbl1 ipv6' : 'tbl0 ipv4') + ' ' + (f.natc_iface || '') + ' ddr#' + (f.natc_idx != null ? f.natc_idx : ''))
+					: (f.offloaded ? 'hw offload flowtable linux' : 'cpu');
+				var hay = [
+					f.proto, f.src, f.sport, f.dst, f.dport,
+					cli.name, cli.mac, f.app_name, f.host, f.source,
+					f.cos >= 0 ? ('q' + f.cos) : '',
+					offloadTokens,
+					f.bt ? 'bt p2p' : ''
+				].join(' ').toLowerCase();
+
+				return { fid: fid, flow: f, cli: cli, bps: bps, pps: pps, effBytes: effBytes, effPkts: effPkts, hay: hay };
 			});
 
-			syncDpiControls(dpiAvail, counts.dpi > 0 || counts.bt > 0);
-			renderNatcStrip(data, counts);
-			renderFilterChips(counts, dpiAvail || counts.dpi > 0 || counts.bt > 0);
+			/* Evict expired flows from rowCache to keep memory bounded */
+			var cacheKeys = Object.keys(rowCache);
+			if (cacheKeys.length > 240) {
+				for (var ck = 0; ck < cacheKeys.length; ck++) {
+					if (!activeFids[cacheKeys[ck]])
+						delete rowCache[cacheKeys[ck]];
+				}
+			}
 
+			lastCounts = counts;
 			prevBytes = nextBytes;
 			prevPkts = nextPkts;
 			prevTsMs = nowMs;
 
-			var filtered = enriched.filter(function(item) {
+			syncDpiControls(dpiAvail, counts.dpi > 0 || counts.bt > 0);
+			renderNatcStrip(data, counts);
+			renderFilterChips(counts, dpiAvail || counts.dpi > 0 || counts.bt > 0);
+			renderFilteredTable();
+		}
+
+		function renderFilteredTable() {
+			var tokens = String(searchQuery || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+			var filtered = enrichedFlows.filter(function(item) {
 				var f = item.flow;
 				if (queueFilter === 'natc' && !f.natc_offloaded) return false;
 				if (queueFilter === 'dpi' && !f.app_name && !f.host) return false;
@@ -405,19 +652,8 @@ return view.extend({
 				if (/^q[0-7]$/.test(queueFilter) && f.cos !== parseInt(queueFilter.slice(1), 10)) return false;
 
 				if (tokens.length) {
-					var isV6 = (Number(f.natc_tbl) === 1) || (Number(f.family) === 6);
-					var offloadTokens = f.natc_offloaded
-						? ('hw offload natc ' + (isV6 ? 'tbl1 ipv6' : 'tbl0 ipv4') + ' ' + (f.natc_iface || '') + ' ddr#' + (f.natc_idx != null ? f.natc_idx : ''))
-						: (f.offloaded ? 'hw offload flowtable linux' : 'cpu');
-					var hay = [
-						f.proto, f.src, f.sport, f.dst, f.dport,
-						item.cli.name, item.cli.mac, f.app_name, f.host, f.source,
-						f.cos >= 0 ? ('q' + f.cos) : '',
-						offloadTokens,
-						f.bt ? 'bt p2p' : ''
-					].join(' ').toLowerCase();
 					for (var i = 0; i < tokens.length; i++) {
-						if (hay.indexOf(tokens[i]) < 0) return false;
+						if (item.hay.indexOf(tokens[i]) < 0) return false;
 					}
 				}
 				return true;
@@ -430,108 +666,40 @@ return view.extend({
 				return b.effBytes - a.effBytes;
 			});
 
-			summaryBadge.textContent = _('%d / %d flows').format(filtered.length, (data.flows || []).length);
+			var totalMatched = filtered.length;
+			var totalPages = Math.max(1, Math.ceil(totalMatched / PAGE_SIZE));
+			if (pageIdx >= totalPages) pageIdx = totalPages - 1;
+			if (pageIdx < 0) pageIdx = 0;
 
-			var canWrite = L.hasViewPermission();
-			var rows = filtered.slice(0, 160).map(function(item) {
-				var f = item.flow;
-				var cli = item.cli;
-				var isV4 = isIpv4Flow(f);
-				var protoNum = Number(f.proto_num || (f.proto === 'udp' ? 17 : (f.proto === 'tcp' ? 6 : 0)));
-				var canTcam = isV4 && (protoNum === 6 || protoNum === 17);
+			summaryBadge.textContent = _('%d / %d flows').format(totalMatched, enrichedFlows.length);
 
-				var offloadCell;
-				if (f.natc_offloaded) {
-					var isTbl1 = (Number(f.natc_tbl) === 1) || (Number(f.family) === 6);
-					var iface = f.natc_iface || (f.natc_port != null ? ('port' + f.natc_port) : '—');
-					var idxStr = f.natc_idx != null ? String(f.natc_idx) : '—';
-					var hwTip = _('DDR #%s · %s · %d pkts / %s').format(
-						idxStr, iface, Number(f.natc_pkts || 0), qos.formatBytes(Number(f.natc_bytes || 0))
-					);
-					var natcBadge = qos.badge(isTbl1 ? _('NATC Tbl1 (IPv6)') : _('NATC Tbl0 (IPv4)'), 'good');
-					natcBadge.setAttribute('title', hwTip);
-					offloadCell = E('div', {}, [
-						natcBadge,
-						E('div', { class: 'bcm-qos-mono bcm-qos-note', style: 'margin:2px 0 0;font-size:11px', title: hwTip }, [
-							'DDR #' + idxStr + ' · ' + iface + ' · ' + Number(f.natc_pkts || 0) + 'p / ' + qos.formatBytes(Number(f.natc_bytes || 0))
-						])
-					]);
-				} else if (f.offloaded) {
-					offloadCell = qos.badge(_('Linux Flowtable'), 'info');
-				} else {
-					offloadCell = qos.badge(_('CPU'), '');
+			var start = pageIdx * PAGE_SIZE;
+			var pageItems = filtered.slice(start, start + PAGE_SIZE);
+
+			if (!pageItems.length) {
+				if (tbodyEl.children.length !== 1 || tbodyEl.firstChild !== emptyRowEl)
+					dom.content(tbodyEl, [emptyRowEl]);
+			} else {
+				var targetRows = pageItems.map(getOrUpdateRow);
+				for (var r = 0; r < targetRows.length; r++) {
+					var tr = targetRows[r];
+					if (tbodyEl.children[r] !== tr)
+						tbodyEl.insertBefore(tr, tbodyEl.children[r] || null);
 				}
+				while (tbodyEl.children.length > targetRows.length)
+					tbodyEl.removeChild(tbodyEl.lastChild);
+			}
 
-				var flags = [];
-				if (f.bt) flags.push(qos.badge('BT', 'danger'));
-
-				var appLine = [];
-				if (f.app_name) appLine.push(E('strong', {}, [f.app_name]));
-				if (f.host) appLine.push(E('span', { class: 'bcm-qos-mono', style: 'color:var(--bcm-qos-accent)' }, [f.host]));
-
-				return E('tr', {}, [
-					E('td', { class: 'bcm-qos-wrap' }, [
-						E('div', { style: 'font-weight:600' }, [cli.name || f.src]),
-						E('div', { class: 'bcm-qos-mono bcm-qos-note', style: 'margin:0' }, [
-							f.src + ':' + f.sport + (cli.mac ? (' · ' + cli.mac) : '')
-						])
-					]),
-					E('td', { class: 'bcm-qos-wrap' }, [
-						E('div', { class: 'bcm-qos-mono' }, [String(f.proto || 'ip').toUpperCase() + ' ' + f.dst + ':' + f.dport]),
-						appLine.length ? E('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;font-size:11.5px' }, appLine) : null
-					]),
-					E('td', { class: 'bcm-qos-wrap' }, [offloadCell]),
-					E('td', {}, [
-						E('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap' }, [
-							qos.queueTag(f.cos, ((f.cos == null || Number(f.cos) < 0) && (!f.source || f.source === 'none')) ? { unclassified: true } : null),
-							E('span', { class: 'bcm-qos-note', style: 'margin:0' }, [qos.sourceLabel(f.source)])
-						].concat(flags))
-					]),
-					E('td', { class: 'bcm-qos-mono' }, [
-						E('div', { style: 'font-weight:600' }, [item.bps > 0 ? qos.formatBps(item.bps) : '0 bps']),
-						E('div', { class: 'bcm-qos-note', style: 'margin:0' }, [
-							'%s pps · %s'.format(item.pps.toFixed(1), qos.formatBytes(item.effBytes))
-						])
-					]),
-					E('td', {}, [
-						canWrite ? E('div', { class: 'bcm-qos-inline-acts' }, [
-							canTcam ? E('button', {
-								type: 'button',
-								class: 'bcm-qos-btn-xs',
-								title: _('Program Core 0 TCAM Q6 Boost rule (Games/Voice · DSCP EF 46)'),
-								click: function() { doTcamQuickAction(f, 'qos_classify'); }
-							}, [_('TCAM Q6 Boost')]) : null,
-							canTcam ? E('button', {
-								type: 'button',
-								class: 'bcm-qos-btn-xs',
-								style: 'color:var(--bcm-qos-danger)',
-								title: _('Program Core 0 TCAM wire-speed HW Drop rule (0% CPU)'),
-								click: function() { doTcamQuickAction(f, 'hw_drop'); }
-							}, [_('TCAM HW Drop')]) : null,
-							E('button', { type: 'button', class: 'bcm-qos-btn-xs', title: _('One-Click Console Game UDP Boost (≠80,443 → Q6)'), click: function() { doConsoleBoost(cli); } }, [_('Game')]),
-							cli.mac ? E('button', { type: 'button', class: 'bcm-qos-btn-xs', title: _('Per-MAC Rate Limit (Core 0 TCAM + nftables)'), click: function() { openHostLimitModal(cli); } }, [_('HW Rate Limit')]) : null
-						]) : '—'
-					])
-				]);
-			});
-
-			dom.content(tableWrap, [
-				E('div', { class: 'bcm-qos-table-wrap' }, [
-					E('table', { class: 'bcm-qos-table' }, [
-						E('thead', {}, [E('tr', {}, [
-							E('th', {}, [_('LAN Client')]),
-							E('th', {}, [_('Remote Endpoint / App & SNI')]),
-							E('th', {}, [_('Offload / Path')]),
-							E('th', {}, [_('Queue / Engine')]),
-							E('th', {}, [_('Live Rate / Total')]),
-							E('th', {}, [_('Instant Actions')])
-						])]),
-						E('tbody', {}, rows.length ? rows : [
-							E('tr', {}, [E('td', { colspan: '6', class: 'bcm-qos-note' }, [_('No matching active connections.')])])
-						])
-					])
-				])
-			]);
+			if (totalMatched > PAGE_SIZE) {
+				pagerBar.style.display = 'flex';
+				pagerInfoEl.textContent = _('Showing %d–%d of %d matching flows (Page %d / %d)').format(
+					start + 1, start + pageItems.length, totalMatched, pageIdx + 1, totalPages
+				);
+				prevPageBtn.disabled = (pageIdx <= 0);
+				nextPageBtn.disabled = (pageIdx >= totalPages - 1);
+			} else {
+				pagerBar.style.display = 'none';
+			}
 		}
 
 		dom.content(liveMount, [
@@ -558,10 +726,10 @@ return view.extend({
 			_('Live Connection & L7 DPI Inspector'),
 			_('Linux nf_conntrack + BCM6856 NATC Dual-Stack Hardware Flow Table + Runner Core 2 L7 DPI inspection with Core 0 TCAM hardware actions, console UDP game boost, and per-MAC rate limiting.'),
 			liveMount,
-			function(data) { renderTable(data); },
+			function(data) { ingestData(data); },
 			null,
 			{
-				interval: 2,
+				interval: 3,
 				cacheKey: 'bcm_qos_s_v1_conntrack',
 				fetcher: function() { return qos.callConntrack(120); },
 				extraControls: [

@@ -386,7 +386,8 @@ static void epon_write_llid_hw(struct bcm6856_pon_dev *pon, u8 llid_idx,
 		writel(regval, pon->epon_top + xif_llid_reg_off(llid_idx));
 }
 
-static int epon_send_register_req(struct bcm6856_pon_dev *pon, u8 llid_idx)
+static int epon_send_register_req(struct bcm6856_pon_dev *pon, u8 llid_idx,
+				  u8 flags)
 {
 	u8 frame[MPCP_FRAME_MIN_LEN] = { 0 };
 	u16 disc_info;
@@ -400,11 +401,11 @@ static int epon_send_register_req(struct bcm6856_pon_dev *pon, u8 llid_idx)
 	put_unaligned_be16(0x8808U, frame + 12);
 	put_unaligned_be16(MPCP_OPCODE_REGISTER_REQ, frame + 14);
 	put_unaligned_be32(pon->mac.local_mpcp_tq, frame + 16);
-	frame[20] = 0x01U; /* flags: REGISTER */
+	frame[20] = flags; /* 1=REGISTER, 2=DEREGISTER */
 	frame[21] = 0x04U; /* pending_grants = 4 */
-	/* IEEE 802.3av: bit 0 = 1G cap, bit 2 = 10G DS / 1G US Asym cap */
+	/* IEEE 802.3av Table 77-1: bit 0 = 1G cap, bit 4 = 10G DS / 1G US Asym */
 	disc_info = (pon->mac.hw_mode == BCM6856_PON_MODE_EPON_D10G) ?
-		    0x0005U : 0x0001U;
+		    0x0011U : 0x0001U;
 	put_unaligned_be16(disc_info, frame + 22);
 	frame[24] = 32U; /* laser_on_time (TQ) */
 	frame[25] = 32U; /* laser_off_time (TQ) */
@@ -669,8 +670,8 @@ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
 	}
 
 	is_10g_asym = (mode == BCM6856_PON_MODE_EPON_D10G);
-	pon->mac.hw_mode = mode;
-	pon->mac.mac_regs_safe = true;
+	WRITE_ONCE(pon->mac.hw_mode, mode);
+	WRITE_ONCE(pon->mac.mac_regs_safe, true);
 	smp_wmb();
 
 	/* Hold all EPON sub-blocks cleanly in reset before programming mux */
@@ -688,7 +689,7 @@ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
 
 	for (i = 0; i < BCM6856_MAX_LLIDS; i++) {
 		pon->mac.llid_val[i] = 0;
-		pon->mac.llid_registered[i] = false;
+		WRITE_ONCE(pon->mac.llid_registered[i], false);
 	}
 
 	pon->mac.us_fec_active = false;
@@ -697,6 +698,7 @@ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
 	pon->mac.rx_frame_sync = false;
 	pon->mac.epon_fec_poll_ticks = 0;
 	pon->mac.mpcp_contention_streak = 0;
+	pon->mac.mpcp_last_gate_jiffies = jiffies;
 	pon->mac.sync_retries = 0;
 	pon->mpcp_timeout_streak = 0;
 	pon->onu_id = 0xffffU;
@@ -750,11 +752,11 @@ void bcm6856_pon_epon_stop(struct bcm6856_pon_dev *pon)
 	}
 
 	for (i = 0; i < BCM6856_MAX_LLIDS; i++) {
-		pon->mac.llid_registered[i] = false;
+		WRITE_ONCE(pon->mac.llid_registered[i], false);
 		pon->mac.llid_val[i] = 0;
 	}
 
-	pon->mac.mac_regs_safe = false;
+	WRITE_ONCE(pon->mac.mac_regs_safe, false);
 	pon->mac.hw_active = false;
 	pon->mac.rx_frame_sync = false;
 	pon->mac.loopback_active = false;
@@ -801,7 +803,7 @@ static void epon_soft_reset_llid_locked(struct bcm6856_pon_dev *pon,
 		writel(val | BIT(llid_idx), pon->epon_top + EPN_PASS_GATES);
 	}
 
-	pon->mac.llid_registered[llid_idx] = false;
+	WRITE_ONCE(pon->mac.llid_registered[llid_idx], false);
 	pon->mac.llid_val[llid_idx] = 0;
 	pon->mac.llid_epoch[llid_idx]++;
 	pon->mpcp_dereg_cnt++;
@@ -850,8 +852,9 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
 			    hw_llid != EPON_LLID_DISC_10G &&
 			    hw_llid != EPON_LLID_DISC_1G) {
 				pon->mac.llid_val[llid_idx] = hw_llid;
-				pon->mac.llid_registered[llid_idx] = true;
+				WRITE_ONCE(pon->mac.llid_registered[llid_idx], true);
 				pon->mac.llid_epoch[llid_idx]++;
+				pon->mac.mpcp_last_gate_jiffies = jiffies;
 				pon->onu_id = hw_llid;
 				pon->link_up = true;
 				bcm6856_pon_set_state_locked(pon, PON_STATE_E3,
@@ -889,7 +892,7 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
 			pon->tdma_ready = true;
 			bcm6856_pon_sync_laser_gate_locked(pon);
 
-			if (!epon_send_register_req(pon, llid_idx)) {
+			if (!epon_send_register_req(pon, llid_idx, 1U)) {
 				pon->mac.mpcp_contention_streak++;
 				if (pon->state == PON_STATE_E1)
 					bcm6856_pon_set_state_locked(
@@ -939,13 +942,19 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
 
 			pon->tdma_ready = true;
 			bcm6856_pon_sync_laser_gate_locked(pon);
-			epon_send_register_ack(pon, llid_idx, 1U,
-					       assigned_port, sync_time);
+			if (epon_send_register_ack(pon, llid_idx, 1U,
+						   assigned_port,
+						   sync_time) != 0) {
+				epon_soft_reset_llid_locked(
+					pon, llid_idx, "mpcp_reg_ack_failed");
+				break;
+			}
 
 			pon->mac.llid_val[llid_idx] = assigned_port;
-			pon->mac.llid_registered[llid_idx] = true;
+			WRITE_ONCE(pon->mac.llid_registered[llid_idx], true);
 			pon->mac.llid_epoch[llid_idx]++;
 			pon->mac.mpcp_contention_streak = 0;
+			pon->mac.mpcp_last_gate_jiffies = jiffies;
 			pon->mpcp_timeout_streak = 0;
 			pon->onu_id = assigned_port;
 			pon->link_up = true;
@@ -1051,10 +1060,13 @@ void bcm6856_pon_epon_read_counters(struct bcm6856_pon_dev *pon)
 void bcm6856_pon_epon_poll(struct bcm6856_pon_dev *pon)
 {
 	bool pcs_locked = false;
-	bool mpcp_in_sync = false;
+	bool mpcp_not_in_sync = false;
+	u64 prev_gates;
 
 	if (!pon || !epon_regs_safe(pon))
 		return;
+
+	prev_gates = pon->mac.epon_mpcp_gates;
 
 	if (pon->mac.hw_mode == BCM6856_PON_MODE_EPON_D10G) {
 		if (epon_subblock_ready(pon, EPON_RST_XPCSRX_N)) {
@@ -1119,7 +1131,9 @@ void bcm6856_pon_epon_poll(struct bcm6856_pon_dev *pon)
 	else
 		pon->mac.sync_retries++;
 
-	/* Check EPN MPCP sync & grant watchdogs */
+	bcm6856_pon_epon_read_counters(pon);
+
+	/* Check EPN MPCP sync & grant watchdogs (IEEE 802.3 1000 ms timeout) */
 	if (epon_subblock_ready(pon, EPON_RST_EPN_N)) {
 		u32 mist = readl(pon->epon_top + EPN_MAIN_INT_STATUS);
 		u32 gpres = readl(pon->epon_top + EPN_GNT_PRES_INT_STATUS);
@@ -1130,28 +1144,37 @@ void bcm6856_pon_epon_poll(struct bcm6856_pon_dev *pon)
 		if (gmiss)
 			writel(gmiss, pon->epon_top + EPN_GNT_MISS_INT_STATUS);
 
-		if ((mist & EPN_INT_NOT_IN_SYNC) || !(mist & EPN_INT_IN_SYNC)) {
-			writel(EPN_INT_IN_SYNC | EPN_INT_NOT_IN_SYNC,
+		/* Only W1C NOT_IN_SYNC; NEVER clear EPN_INT_IN_SYNC on idle polls */
+		if (mist & EPN_INT_NOT_IN_SYNC) {
+			writel(EPN_INT_NOT_IN_SYNC,
 			       pon->epon_top + EPN_MAIN_INT_STATUS);
-			mpcp_in_sync = false;
-		} else {
-			mpcp_in_sync = true;
+			mpcp_not_in_sync = true;
 		}
 
-		/*
-		 * R-MAC-08: Apply MPCP recovery threshold 3 on true
-		 * MPCP_TIMEOUT vs threshold 30 on discovery contention.
-		 */
 		if (pon->mac.llid_registered[0]) {
-			if (!pcs_locked || (!mpcp_in_sync && !(gpres & BIT(0)))) {
-				pon->mpcp_timeout_streak++;
-				if (pon->mpcp_timeout_streak >= 3U) {
-					pon->mpcp_timeout_streak = 0;
+			bool gate_seen = !!(gpres & BIT(0)) ||
+					 (pon->mac.epon_mpcp_gates != prev_gates);
+
+			if (pcs_locked && !mpcp_not_in_sync && gate_seen) {
+				pon->mac.mpcp_last_gate_jiffies = jiffies;
+				pon->mpcp_timeout_streak = 0;
+			} else if (!pcs_locked || mpcp_not_in_sync ||
+				   time_after_eq(jiffies,
+						 pon->mac.mpcp_last_gate_jiffies +
+						 msecs_to_jiffies(1000))) {
+				if (!pcs_locked || mpcp_not_in_sync) {
+					if (time_after_eq(jiffies,
+							  pon->mac.mpcp_last_gate_jiffies +
+							  msecs_to_jiffies(1000))) {
+						pon->mpcp_timeout_streak++;
+						bcm6856_pon_epon_deregister(
+							pon, 0, 0, false);
+					}
+				} else {
+					pon->mpcp_timeout_streak++;
 					bcm6856_pon_epon_deregister(pon, 0, 0,
 								    false);
 				}
-			} else {
-				pon->mpcp_timeout_streak = 0;
 			}
 		} else if (pon->state == PON_STATE_E2 &&
 			   pon->mac.mpcp_contention_streak >= 30U) {
@@ -1160,8 +1183,6 @@ void bcm6856_pon_epon_poll(struct bcm6856_pon_dev *pon)
 						    "mpcp_contention_30");
 		}
 	}
-
-	bcm6856_pon_epon_read_counters(pon);
 }
 
 int bcm6856_pon_epon_deregister(struct bcm6856_pon_dev *pon, u8 llid_idx,
@@ -1173,10 +1194,9 @@ int bcm6856_pon_epon_deregister(struct bcm6856_pon_dev *pon, u8 llid_idx,
 	if (check_epoch && pon->mac.llid_epoch[llid_idx] != expected_epoch)
 		return -ESTALE;
 
-	if (pon->mac.llid_registered[llid_idx]) {
-		epon_send_register_ack(pon, llid_idx, MPCP_REG_FLAG_DEREG,
-				       pon->mac.llid_val[llid_idx], 0);
-	}
+	if (pon->mac.llid_registered[llid_idx])
+		(void)epon_send_register_req(pon, llid_idx,
+					     MPCP_REG_FLAG_DEREG);
 
 	epon_soft_reset_llid_locked(pon, llid_idx, "epon_deregister");
 	return 0;

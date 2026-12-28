@@ -222,12 +222,12 @@ return view.extend({
 		var hw = (st.hardware && typeof st.hardware === 'object') ? st.hardware : {};
 		var serdes = Object.assign({}, diag.wan_top || {}, st.serdes || {}, diag.serdes || {}, diag.wan_serdes || {});
 		var pmi = Object.assign({}, serdes, serdes.pmi || {}, diag.pmi || {});
-		var bbh = Object.assign({}, hw, serdes, diag.xrdp_wan || {}, diag.bbh || {}, diag.wan || {});
+		var bbh = Object.assign({}, hw, serdes, st.xrdp_wan || {}, diag.xrdp_wan || {}, diag.bbh || {}, diag.wan || {});
 		var mac = Object.assign({}, st.mac || {}, diag.mac || {});
 		var mcnt = Object.assign({}, st.mac_counters || {}, diag.mac_counters || {});
 		var p0 = Object.assign({}, st.pon0 || {}, diag.pon0 || {});
 		var ploam = Object.assign({}, st.ploam || {}, diag.ploam || {});
-		var omci = Object.assign({}, diag.omci || {}, omciRes && omciRes.omci ? omciRes.omci : (omciRes || {}));
+		var omci = Object.assign({}, st.omci || {}, diag.omci || {}, omciRes && omciRes.omci ? omciRes.omci : (omciRes || {}));
 		var es = (omci && typeof omci.enhanced_security === 'object') ? omci.enhanced_security : {};
 		var oam = (omci && typeof omci.oam === 'object') ? omci.oam : {};
 
@@ -489,7 +489,10 @@ return view.extend({
 			})
 		}, [ _('Run Hardware & OMCI Self-Test') ]);
 
-		var supportedModes = pon.supportedModesFrom(diag && diag.status, diag && diag.factory_identity);
+		var supportedModes = pon.supportedModesFrom(
+			diag && diag.status,
+			diag && (diag.factory_identity || (diag.status && diag.status.factory_identity))
+		);
 		if (self._hwSelftestMode !== 'run' && supportedModes.indexOf(self._hwSelftestMode) === -1)
 			self._hwSelftestMode = 'run';
 
@@ -692,7 +695,7 @@ return view.extend({
 		var rawSnapshot = diag ? JSON.stringify(pon.redactObject(diag), null, 2) : _('Not provided');
 
 		return E('div', {}, [
-			st ? pon.ponLinkPanel(st, diag.optical, { onRefresh: refreshFn }) : E('p', { class: 'alert-message warning' }, [ _('Unable to query luci.bcm6856-pon diagnostics RPC.') ]),
+			st ? pon.ponLinkPanel(st, diag.optical || st.optical, { onRefresh: refreshFn }) : E('p', { class: 'alert-message warning' }, [ _('Unable to query luci.bcm6856-pon diagnostics RPC.') ]),
 			this.buildLayerVerdictCard(data && data.verdict),
 			this.buildTelemetryGrid(diag, data && data.omci),
 			this.buildSelftestCard(diag, refreshFn),

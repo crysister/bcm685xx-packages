@@ -211,9 +211,12 @@ struct pon_daemon_config {
 	uint8_t omci_psk[16];
 	bool has_omci_psk;
 	uint8_t omcc_version;
+	bool omci_extended;
 	uint16_t vendor_product_code;
 	uint16_t veip_entity_id;
 	bool disable_enhanced_security;
+	uint8_t oam_auth_info[10];
+	bool has_oam_auth_info;
 	enum pon_auth_mode auth_mode;
 	enum pon_carrier carrier;
 	enum pon_onu_type onu_type;
@@ -258,10 +261,15 @@ struct omci_me332_state {
 	uint8_t msk[16];
 	uint8_t msk_name[16];
 	uint8_t ploam_ik[16];
+	uint8_t omci_ik[16];
+	uint8_t kek[16];
 	bool authenticated;
 	bool msk_ready;
+	bool omci_ik_valid;
 	bool ploam_ik_pending;
 	bool ploam_ik_installed;
+	bool kek_pending;
+	bool kek_installed;
 	struct omci_me332_bcast_key bcast_keys[OMCI_ME332_MAX_BCAST_KEYS];
 };
 
@@ -273,6 +281,8 @@ struct omci_optical_ddm {
 	uint32_t tx_bias_ua;
 	int32_t rx_mdbm;
 	int32_t tx_mdbm;
+	uint16_t rx_power_0p1uw;
+	uint16_t tx_power_0p1uw;
 	int32_t last_good_tx_mdbm;
 	uint8_t tx_dark_retries;
 	uint8_t los;
@@ -374,6 +384,8 @@ struct omci_state {
 
 	uint8_t mib_data_sync;
 	uint8_t active_framing; /* OMCI_DEV_BASELINE or OMCI_DEV_EXTENDED */
+	bool base_44b;		/* true when responding to 44B XG-PON1 Baseline 0x0A */
+	bool dp_synced;		/* true once st->dp has been synced to kernel datapath_ctl */
 	uint8_t loid_auth_code;
 	char last_auth_failure[64]; /* sticky across MIB Reset! */
 	char olt_vendor[8];
@@ -439,6 +451,7 @@ const char *omci_mt_name(uint8_t mt);
 const char *omci_loid_state_name(uint8_t code);
 const char *omci_me332_algo_name(uint8_t algo);
 uint8_t omci_me332_bcast_key_count(const struct omci_state *st);
+uint32_t omci_ext_vlan_rule_count(const struct omci_state *st);
 void omci_dump_mib_json(const struct omci_state *st, FILE *fp);
 
 #endif /* BCM6856_OMCI_H */

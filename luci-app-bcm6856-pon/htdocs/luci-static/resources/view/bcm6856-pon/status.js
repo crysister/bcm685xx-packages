@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 'use strict';
 'require view';
+'require dom';
 'require poll';
 'require uci';
 'require ui';
 'require bcm6856-pon.common as pon';
+
+var STATUS_CACHE_KEY = 'bcm6856_pon_status_v1';
 
 function firewallFlags() {
 	var sec = uci.sections('firewall', 'defaults')[0];
@@ -299,7 +302,7 @@ function buildDatapathFold(st, omci) {
 						E('td', { class: 'tyf-mono' }, [ pon.value(pon.pick(g, [ 'port_id', 'gem_id', 'id' ])) ]),
 						E('td', { class: 'tyf-mono' }, [ pon.fmtAllocId(pon.pick(g, [ 'alloc_id', 'tcont_id', 'tcont' ])) ]),
 						E('td', {}, [ pon.textVal(pon.pick(g, [ 'direction', 'dir' ]), _('Bidirectional')) ]),
-						E('td', {}, [ pon.flag(g.encrypted) ? _('Encrypted') : _('Cleartext') ])
+						E('td', {}, [ pon.flag(g.enc != null ? g.enc : g.encrypted) ? _('Encrypted') : _('Cleartext') ])
 					]);
 				}))
 			])
@@ -353,7 +356,7 @@ function buildDatapathFold(st, omci) {
 		nodes.push(pon.note(_('No active T-CONT, GEM port, or VLAN rules provisioned by OLT yet.')));
 	}
 
-	return pon.fold(_('OMCI / OAM Data-Path (T-CONT / GEM / VLAN)'), 'datapath', nodes);
+	return nodes;
 }
 
 function alarmBadge(label, active, isWarn) {
@@ -367,38 +370,74 @@ return view.extend({
 	_stopCleanup: null,
 	_lastSelftest: null,
 	_pending: null,
+	_staticBoard: null,
+	_fwFlags: null,
+	_latestData: null,
 
+	/* Steady-state 5s poll uses 4 RPCs (status embeds optical/omci; rnr embeds flows_parsed) */
 	fetchSnapshot: function() {
+		var self = this;
 		return Promise.all([
 			pon.callStatus().catch(function() { return null; }),
-			pon.callOptical().catch(function() { return null; }),
-			pon.callOmciStatus().catch(function() { return null; }),
-			pon.callBoard().catch(function() { return {}; }),
 			pon.callInterfaces().catch(function() { return null; }),
 			pon.callNetworkDevices().catch(function() { return null; }),
-			pon.callRnrStatus().catch(function() { return null; }),
-			pon.callRnrFlows().catch(function() { return null; })
+			pon.callRnrStatus().catch(function() { return null; })
 		]).then(function(res) {
-			return {
-				pon: res[0],
-				optical: res[1],
-				omci: res[2],
-				board: res[3] || {},
-				interfaces: res[4],
-				netDevs: res[5],
-				rnr: res[6],
-				rnrFlows: res[7]
+			var st = res[0];
+			var snap = {
+				pon: st,
+				optical: (st && st.optical) || null,
+				omci: (st && st.omci) || null,
+				board: self._staticBoard || {},
+				fw: self._fwFlags || firewallFlags(),
+				interfaces: res[1],
+				netDevs: res[2],
+				rnr: res[3],
+				rnrFlows: null
 			};
+			if (st)
+				pon.cacheSet(STATUS_CACHE_KEY, snap);
+			return snap;
 		});
 	},
 
-	load: function() {
-		pon.ensureCss();
+	loadStaticOnce: function() {
+		var self = this;
 		return Promise.all([
-			uci.load('firewall').catch(function() { return null; }),
-			this.fetchSnapshot()
-		]).then(function(res) {
-			return res[1];
+			uci.load('firewall').then(function() {
+				self._fwFlags = firewallFlags();
+				return self._fwFlags;
+			}).catch(function() {
+				self._fwFlags = self._fwFlags || { sw: false, hw: false };
+				return self._fwFlags;
+			}),
+			self._staticBoard
+				? Promise.resolve(self._staticBoard)
+				: pon.callBoard().then(function(b) {
+					self._staticBoard = b || {};
+					return self._staticBoard;
+				}).catch(function() {
+					self._staticBoard = self._staticBoard || {};
+					return self._staticBoard;
+				})
+		]);
+	},
+
+	load: function() {
+		var self = this;
+		pon.ensureCss();
+		var cached = pon.cacheGet(STATUS_CACHE_KEY, 300000);
+		if (cached && cached.pon) {
+			if (cached.board && cached.board.model)
+				self._staticBoard = cached.board;
+			if (cached.fw)
+				self._fwFlags = cached.fw;
+			return Promise.resolve({ data: cached, fromCache: true });
+		}
+		return self.loadStaticOnce().then(function() {
+			return self.fetchSnapshot().then(function(snap) {
+				return { data: snap, fromCache: false };
+			});
 		});
 	},
 
@@ -420,112 +459,8 @@ return view.extend({
 		});
 	},
 
-	buildBody: function(data, refreshFn) {
+	buildSafetyNodes: function(st, opt, stInfo, lsr, refreshFn) {
 		var self = this;
-		var st = (data && data.pon) || {};
-		var opt = Object.assign({}, st.optical || {}, (data && data.optical) || {});
-		var omci = Object.assign({}, st.omci || {}, (data && data.omci) || {});
-		var oam = (omci && typeof omci.oam === 'object') ? omci.oam : {};
-		var fac = st.factory_identity || {};
-		var rnr = (data && data.rnr) || {};
-		var fp = rnr.fastpath || {};
-		var natc = rnr.natc || {};
-		var board = (data && data.board) || {};
-		var fw = firewallFlags();
-
-		var stInfo = pon.ponState(st, opt);
-		var lsr = pon.getLaserState(st, opt);
-
-		var calValid = fac.bosa_cal_valid;
-		var calStatus = calValid === true ? _('Configured') :
-			(calValid === false ? _('Not Ready') : (opt.present ? _('Configured') : _('Not provided')));
-		var calHint = opt.present
-			? _('ubi_factory primary · DDMI available')
-			: _('ubi_factory NVMEM calibration status');
-
-		var rnrLoaded = !!rnr.driver_loaded;
-		var rnrActive = rnrLoaded && !!rnr.enabled && (!!fp.enabled || !!natc.tables_ready);
-		var rnrVal = !rnrLoaded ? _('Unavailable') : (rnrActive ? _('NATC Fastpath') : _('Disabled'));
-		var rnrHint = rnrLoaded
-			? _('8-Core GEN4 · %s hits / %s flows').format(pon.fmtCompactNum(fp.hits || 0), pon.value(natc.active_flows || 0))
-			: _('bcm6856-rnr-offload not loaded');
-
-		var rxTxStr = pon.fmtDbm(opt.rx_power_dbm) + ' / ' + pon.fmtDbm(opt.tx_power_dbm);
-
-		var hasActiveMode = pon.isSet(st.active_mode) && String(st.active_mode).toLowerCase() !== 'none';
-		var protoTileVal = hasActiveMode ? pon.modeLabel(st.active_mode) : pon.modeLabel(st.mode);
-		var protoTileHint = hasActiveMode
-			? _('Configured: %s').format(pon.modeLabel(st.configured_mode || st.mode))
-			: _('From active driver mode');
-
-		/* 6 KPI Tiles */
-		var tiles = pon.grid([
-			pon.tile(_('Active Protocol'), protoTileVal, protoTileHint),
-			pon.tile(_('Optical Temperature'), pon.fmtTemp(opt.temperature_c), _('From A2h 0x60/0x61')),
-			pon.tile(_('Rx / Tx Power'), rxTxStr, 'A2h 0x66~0x69'),
-			pon.tile(_('Optical TX'), lsr.emitting ? _('Allowed') : _('Shut Off'), 'GPIO 12 · A2h 0x6E · laser_oe'),
-			pon.tile(_('Optical Calibration'), calStatus, calHint),
-			pon.tile(_('Runner Hardware Offload'), rnrVal, rnrHint)
-		]);
-
-		/* Registration & Authentication Card */
-		var omciLive = !!omci.running;
-		var svcReady = pon.flag(st.service_ready) || pon.flag(omci.service_ready);
-		var regBadge = stInfo.o7Stop
-			? pon.badge(_('O7 Emergency Stop'), 'danger')
-			: (svcReady ? pon.badge(_('Service Ready'), 'good') : pon.badge(_('Awaiting Provisioning'), 'muted'));
-
-		var lastFail = pon.pick(omci, [ 'last_auth_failure' ]) || pon.pick(oam, [ 'last_auth_failure' ]);
-		var regRows = [
-			[ _('Activation State'), pon.value(st.onu_state || stInfo.code) ],
-			[ 'ONU-ID', pon.value(st.onu_id) ],
-			[ _('OMCI Status'), pon.badge(omciLive ? _('Valid') : _('Unavailable'), omciLive ? 'good' : 'muted') ],
-			[ _('OMCI Framing'), formatOmciFraming(omci) ],
-			[ _('ME 332 Enhanced Security'), formatEnhancedSecurity(omci) ],
-			[ _('OLT Vendor'), pon.value(omci.olt_vendor) ],
-			[ _('OLT LOID Auth'), formatLoidAuth(omci) ]
-		];
-		if (pon.isSet(lastFail) && String(lastFail).toLowerCase() !== 'none') {
-			regRows.push([ _('Last Auth Failure'), pon.badge(String(lastFail), 'danger') ]);
-		}
-		regRows.push(
-			[ _('OMCI RX / TX'), pon.value(omci.rx_frames != null ? omci.rx_frames : 0) + ' / ' + pon.value(omci.tx_frames != null ? omci.tx_frames : 0) ],
-			[ _('Managed Entities / GEM / T-CONT'), pon.value(omci.me_count != null ? omci.me_count : 0) + ' / ' +
-				pon.value(omci.gem_count != null ? omci.gem_count : 0) + ' / ' +
-				pon.value(omci.alloc_count != null ? omci.alloc_count : 0) ],
-			[ _('EPON CTC OAM'), formatOamSummary(oam) ],
-			[ _('WAN SerDes RESCAL / PMI'), formatSerdesSummary(st.serdes) ],
-			[ _('Front-Panel LEDs'), formatLedSummary(st.leds, stInfo) ]
-		);
-
-		var regCard = pon.card(_('Registration & Authentication'), regBadge, [
-			pon.rows(regRows),
-			pon.note(_('O5 means the optical link is activated; service usability still depends on OLT provisioning and WAN configuration.'))
-		]);
-
-		/* Hardware PON MAC & pon0 Telemetry Card */
-		var hwMacCard = buildHwMacCard(st);
-
-		/* Collapsible Fold: OMCI / OAM Data-Path (T-CONT / GEM / VLAN) */
-		var datapathFold = buildDatapathFold(st, omci);
-
-		/* Hardware Offload Card (BCM68560_B1 XRDP Runner GEN4 animated tyf-fe-visual) */
-		var offloadCard = pon.runnerOffloadCard(rnr, data && data.rnrFlows, st, data && data.netDevs, fw);
-
-		/* Service Networks Card */
-		var netCard = pon.card(_('Service Networks'), null, [
-			pon.networksGrid(data && data.interfaces),
-			pon.link(_('Manage Interfaces'), 'admin/network/network')
-		]);
-
-		/* Collapsible Fold: Physical Ports & Cumulative Traffic */
-		var portsFold = pon.fold(
-			_('Physical Ports & Cumulative Traffic'),
-			'ports',
-			pon.portsGrid(data && data.netDevs, rnr)
-		);
-
-		/* Collapsible Fold: 10G Laser Eye-Safety Interlock & SFF-8472 Alarms */
 		var alarms = opt.alarms || [];
 		var warnings = opt.warnings || [];
 		var hasTempA = pon.hasFlag(alarms, 'temp_high') || pon.hasFlag(alarms, 'temp_low');
@@ -584,50 +519,132 @@ return view.extend({
 			]);
 		}
 
-		var safetyFold = pon.fold(
-			_('10G Laser Eye-Safety Interlock & SFF-8472 Alarms'),
-			'safety',
-			[
-				pon.rows([
-					[ _('GPIO 12 (TX_EN)'), gpioStr ],
-					[ _('GN28L97B Soft TX Disable'), softDisStr ],
-					[ _('WAN_TOP laser_oe'), oeStr ],
-					[ _('Rogue ONU Alarm'), pon.badge(pon.flag(st.rogue_alarm) ? _('Active') : _('Alarm Clear'), pon.flag(st.rogue_alarm) ? 'danger' : 'good') ],
-					[ _('TX Block Reason'), pon.fmtBlockReason(lsr.blockReason) ],
-					[ _('SFF-8472 Alarm / Warning Flags'), pon.value(opt.alarm_flags) + ' / ' + pon.value(opt.warning_flags) ]
-				]),
-				E('div', { class: 'tyf-alarm-row' }, [
-					alarmBadge(_('RX LOS'), stInfo.los === true || pon.hasFlag(alarms, 'rx_los'), false),
-					alarmBadge(_('TX Fault'), stInfo.txFault || pon.hasFlag(alarms, 'tx_fault'), false),
-					alarmBadge(_('Temp'), hasTempA || hasTempW, !hasTempA),
-					alarmBadge(_('Vcc'), hasVccA || hasVccW, !hasVccA),
-					alarmBadge(_('Bias'), hasBiasA || hasBiasW, !hasBiasA),
-					alarmBadge(_('Optical TX Power'), hasTxPA || hasTxPW, !hasTxPA),
-					alarmBadge(_('RX Power'), hasRxPA || hasRxPW, !hasRxPA)
-				]),
-				E('div', { class: 'tyf-actions' }, [ laserActionBtn, selftestBtn ]),
-				selftestInline,
-				pon.note(_('Class 1/1M 1270 nm eye-safety & anti-rogue-ONU protection keeps TX locked OFF until explicitly confirmed and downstream OLT signal is present.'))
-			]
+		return [
+			pon.rows([
+				[ _('GPIO 12 (TX_EN)'), gpioStr ],
+				[ _('GN28L97B Soft TX Disable'), softDisStr ],
+				[ _('WAN_TOP laser_oe'), oeStr ],
+				[ _('Rogue ONU Alarm'), pon.badge(pon.flag(st.rogue_alarm) ? _('Active') : _('Alarm Clear'), pon.flag(st.rogue_alarm) ? 'danger' : 'good') ],
+				[ _('TX Block Reason'), pon.fmtBlockReason(lsr.blockReason) ],
+				[ _('SFF-8472 Alarm / Warning Flags'), pon.value(opt.alarm_flags) + ' / ' + pon.value(opt.warning_flags) ]
+			]),
+			E('div', { class: 'tyf-alarm-row' }, [
+				alarmBadge(_('RX LOS'), stInfo.los === true || pon.hasFlag(alarms, 'rx_los'), false),
+				alarmBadge(_('TX Fault'), stInfo.txFault || pon.hasFlag(alarms, 'tx_fault'), false),
+				alarmBadge(_('Temp'), hasTempA || hasTempW, !hasTempA),
+				alarmBadge(_('Vcc'), hasVccA || hasVccW, !hasVccA),
+				alarmBadge(_('Bias'), hasBiasA || hasBiasW, !hasBiasA),
+				alarmBadge(_('Optical TX Power'), hasTxPA || hasTxPW, !hasTxPA),
+				alarmBadge(_('RX Power'), hasRxPA || hasRxPW, !hasRxPA)
+			]),
+			E('div', { class: 'tyf-actions' }, [ laserActionBtn, selftestBtn ]),
+			selftestInline,
+			pon.note(_('Class 1/1M 1270 nm eye-safety & anti-rogue-ONU protection keeps TX locked OFF until explicitly confirmed and downstream OLT signal is present.'))
+		];
+	},
+
+	buildSections: function(data, refreshFn) {
+		var st = (data && data.pon) || {};
+		var opt = Object.assign({}, st.optical || {}, (data && data.optical) || {});
+		var omci = Object.assign({}, st.omci || {}, (data && data.omci) || {});
+		var oam = (omci && typeof omci.oam === 'object') ? omci.oam : {};
+		var fac = st.factory_identity || {};
+		var rnr = (data && data.rnr) || {};
+		var fp = rnr.fastpath || {};
+		var natc = rnr.natc || {};
+		var fw = (data && data.fw) || this._fwFlags || firewallFlags();
+
+		var stInfo = pon.ponState(st, opt);
+		var lsr = pon.getLaserState(st, opt);
+
+		var calValid = fac.bosa_cal_valid;
+		var calStatus = calValid === true ? _('Configured') :
+			(calValid === false ? _('Not Ready') : (opt.present ? _('Configured') : _('Not provided')));
+		var calHint = opt.present
+			? _('ubi_factory primary · DDMI available')
+			: _('ubi_factory NVMEM calibration status');
+
+		var rnrLoaded = !!rnr.driver_loaded;
+		var rnrActive = rnrLoaded && !!rnr.enabled && (!!fp.enabled || !!natc.tables_ready);
+		var rnrVal = !rnrLoaded ? _('Unavailable') : (rnrActive ? _('NATC Fastpath') : _('Disabled'));
+		var rnrHint = rnrLoaded
+			? _('8-Core GEN4 · %s hits / %s flows').format(pon.fmtCompactNum(fp.hits || 0), pon.value(natc.active_flows || 0))
+			: _('bcm6856-rnr-offload not loaded');
+
+		var rxTxStr = pon.fmtDbm(opt.rx_power_dbm) + ' / ' + pon.fmtDbm(opt.tx_power_dbm);
+
+		var hasActiveMode = pon.isSet(st.active_mode) && String(st.active_mode).toLowerCase() !== 'none';
+		var protoTileVal = hasActiveMode ? pon.modeLabel(st.active_mode) : pon.modeLabel(st.mode);
+		var protoTileHint = hasActiveMode
+			? _('Configured: %s').format(pon.modeLabel(st.configured_mode || st.mode))
+			: _('From active driver mode');
+
+		var tiles = pon.grid([
+			pon.tile(_('Active Protocol'), protoTileVal, protoTileHint),
+			pon.tile(_('Optical Temperature'), pon.fmtTemp(opt.temperature_c), _('From A2h 0x60/0x61')),
+			pon.tile(_('Rx / Tx Power'), rxTxStr, 'A2h 0x66~0x69'),
+			pon.tile(_('Optical TX'), lsr.emitting ? _('Allowed') : _('Shut Off'), 'GPIO 12 · A2h 0x6E · laser_oe'),
+			pon.tile(_('Optical Calibration'), calStatus, calHint),
+			pon.tile(_('Runner Hardware Offload'), rnrVal, rnrHint)
+		]);
+
+		var omciLive = !!omci.running;
+		var svcReady = pon.flag(st.service_ready) || pon.flag(omci.service_ready);
+		var regBadge = stInfo.o7Stop
+			? pon.badge(_('O7 Emergency Stop'), 'danger')
+			: (svcReady ? pon.badge(_('Service Ready'), 'good') : pon.badge(_('Awaiting Provisioning'), 'muted'));
+
+		var lastFail = pon.pick(omci, [ 'last_auth_failure' ]) || pon.pick(oam, [ 'last_auth_failure' ]);
+		var regRows = [
+			[ _('Activation State'), pon.value(st.onu_state || stInfo.code) ],
+			[ 'ONU-ID', pon.value(st.onu_id) ],
+			[ _('OMCI Status'), pon.badge(omciLive ? _('Valid') : _('Unavailable'), omciLive ? 'good' : 'muted') ],
+			[ _('OMCI Framing'), formatOmciFraming(omci) ],
+			[ _('ME 332 Enhanced Security'), formatEnhancedSecurity(omci) ],
+			[ _('OLT Vendor'), pon.value(omci.olt_vendor) ],
+			[ _('OLT LOID Auth'), formatLoidAuth(omci) ]
+		];
+		if (pon.isSet(lastFail) && String(lastFail).toLowerCase() !== 'none') {
+			regRows.push([ _('Last Auth Failure'), pon.badge(String(lastFail), 'danger') ]);
+		}
+		regRows.push(
+			[ _('OMCI RX / TX'), pon.value(omci.rx_frames != null ? omci.rx_frames : 0) + ' / ' + pon.value(omci.tx_frames != null ? omci.tx_frames : 0) ],
+			[ _('Managed Entities / GEM / T-CONT'), pon.value(omci.me_count != null ? omci.me_count : 0) + ' / ' +
+				pon.value(omci.gem_count != null ? omci.gem_count : 0) + ' / ' +
+				pon.value(omci.alloc_count != null ? omci.alloc_count : 0) ],
+			[ _('EPON CTC OAM'), formatOamSummary(oam) ],
+			[ _('WAN SerDes RESCAL / PMI'), formatSerdesSummary(st.serdes) ],
+			[ _('Front-Panel LEDs'), formatLedSummary(st.leds, stInfo) ]
 		);
 
-		var footerModel = board.model || 'Broadcom BCM685xx';
-		var footerRel = (board.release && board.release.description) || _('Firmware info not provided');
+		var regCard = pon.card(_('Registration & Authentication'), regBadge, [
+			pon.rows(regRows),
+			pon.note(_('O5 means the optical link is activated; service usability still depends on OLT provisioning and WAN configuration.'))
+		]);
 
-		return E('div', {}, [
-			data && data.pon
+		var hwMacCard = buildHwMacCard(st);
+
+		var netCard = pon.card(_('Service Networks'), null, [
+			pon.networksGrid(data && data.interfaces),
+			pon.link(_('Manage Interfaces'), 'admin/network/network')
+		]);
+
+		return {
+			st: st,
+			opt: opt,
+			omci: omci,
+			rnr: rnr,
+			fw: fw,
+			stInfo: stInfo,
+			lsr: lsr,
+			linkPanel: data && data.pon
 				? pon.ponLinkPanel(st, opt, { onRefresh: refreshFn })
 				: E('p', { class: 'alert-message warning' }, [ _('Failed to read PON status.') ]),
-			tiles,
-			regCard,
-			hwMacCard,
-			datapathFold,
-			offloadCard,
-			netCard,
-			portsFold,
-			safetyFold,
-			pon.note(footerModel + ' · ' + footerRel)
-		]);
+			tiles: tiles,
+			regCard: regCard,
+			hwMacCard: hwMacCard,
+			netCard: netCard
+		};
 	},
 
 	stopPolling: function() {
@@ -642,24 +659,129 @@ return view.extend({
 		}
 	},
 
-	render: function(initial) {
+	render: function(initialLoaded) {
 		var self = this;
 		pon.ensureCss();
 		self.stopPolling();
 
-		var last = initial ? new Date() : null;
-		var boardModel = (initial && initial.board && initial.board.model) || 'Broadcom BCM685xx';
+		var fromCache = !!(initialLoaded && initialLoaded.fromCache);
+		var initial = (initialLoaded && initialLoaded.data !== undefined) ? initialLoaded.data : initialLoaded;
+		self._latestData = initial;
+
+		var last = (initial && initial.pon && !fromCache) ? new Date() : null;
+		var board = (initial && initial.board) || self._staticBoard || {};
+		var boardModel = board.model || 'Broadcom BCM685xx';
 		var updatedEl = E('span', { class: 'tyf-updated' });
 		var warningEl = E('p', { class: 'alert-message warning', role: 'status', hidden: !!(initial && initial.pon) },
 			[ _('Failed to read status; no live data yet.') ]);
-		var liveEl = E('div', { class: 'tyf-live' });
 		var refreshBtn = null;
+
+		/* Persistent card slots — updated in-place without destroying page DOM */
+		var slotLink = E('div', { class: 'tyf-slot' });
+		var slotTiles = E('div', { class: 'tyf-slot' });
+		var slotReg = E('div', { class: 'tyf-slot' });
+		var slotHwMac = E('div', { class: 'tyf-slot' });
+
+		var datapathBody = E('div', {});
+		var foldDatapath = E('details', { class: 'tyf-fold', 'data-tyf-fold': 'datapath' }, [
+			E('summary', {}, [ _('OMCI / OAM Data-Path (T-CONT / GEM / VLAN)') ]),
+			datapathBody
+		]);
+
+		var slotNets = E('div', { class: 'tyf-slot' });
+
+		var portsBody = E('div', {});
+		var foldPorts = E('details', { class: 'tyf-fold', 'data-tyf-fold': 'ports' }, [
+			E('summary', {}, [ _('Physical Ports & Cumulative Traffic') ]),
+			portsBody
+		]);
+
+		var safetyBody = E('div', {});
+		var foldSafety = E('details', { class: 'tyf-fold', 'data-tyf-fold': 'safety' }, [
+			E('summary', {}, [ _('10G Laser Eye-Safety Interlock & SFF-8472 Alarms') ]),
+			safetyBody
+		]);
+
+		var footerEl = pon.note(boardModel + ' · ' + ((board.release && board.release.description) || _('Firmware info not provided')));
+
+		var offloadCtrl = pon.createRunnerOffloadCard(
+			initial && initial.rnr,
+			initial && initial.rnrFlows,
+			initial && initial.pon,
+			initial && initial.netDevs,
+			(initial && initial.fw) || self._fwFlags || firewallFlags()
+		);
+		var slotOffload = E('div', { class: 'tyf-slot' }, [ offloadCtrl.el ]);
+
+		var liveEl = E('div', { class: 'tyf-live' }, [
+			slotLink,
+			slotTiles,
+			slotReg,
+			slotHwMac,
+			foldDatapath,
+			slotOffload,
+			slotNets,
+			foldPorts,
+			foldSafety,
+			footerEl
+		]);
 
 		function showTime() {
 			updatedEl.textContent = last
 				? _('Updated %s · 5s refresh').format(last.toLocaleTimeString())
-				: _('Awaiting initial read');
+				: (fromCache ? _('Cached · refreshing…') : _('Awaiting initial read'));
 		}
+
+		function updateFoldIfOpen(foldEl, bodyEl, renderFn, force) {
+			if (force || foldEl.open)
+				dom.content(bodyEl, renderFn());
+		}
+
+		function updateSlots(next, forceAllFolds) {
+			self._latestData = next;
+			var sec = self.buildSections(next, refresh);
+			dom.content(slotLink, sec.linkPanel);
+			dom.content(slotTiles, sec.tiles);
+			dom.content(slotReg, sec.regCard);
+			dom.content(slotHwMac, sec.hwMacCard);
+			updateFoldIfOpen(foldDatapath, datapathBody, function() {
+				return buildDatapathFold(sec.st, sec.omci);
+			}, forceAllFolds);
+			offloadCtrl.update(sec.rnr, next && next.rnrFlows, sec.st, next && next.netDevs, sec.fw);
+			dom.content(slotNets, sec.netCard);
+			updateFoldIfOpen(foldPorts, portsBody, function() {
+				return pon.portsGrid(next && next.netDevs, sec.rnr);
+			}, forceAllFolds);
+			updateFoldIfOpen(foldSafety, safetyBody, function() {
+				return self.buildSafetyNodes(sec.st, sec.opt, sec.stInfo, sec.lsr, refresh);
+			}, forceAllFolds);
+			var b = (next && next.board) || self._staticBoard || {};
+			if (b.model || (b.release && b.release.description)) {
+				footerEl.textContent = (b.model || 'Broadcom BCM685xx') + ' · ' +
+					((b.release && b.release.description) || _('Firmware info not provided'));
+			}
+		}
+
+		foldDatapath.addEventListener('toggle', function() {
+			if (foldDatapath.open && self._latestData) {
+				var st = self._latestData.pon || {};
+				var omci = Object.assign({}, st.omci || {}, self._latestData.omci || {});
+				dom.content(datapathBody, buildDatapathFold(st, omci));
+			}
+		});
+		foldPorts.addEventListener('toggle', function() {
+			if (foldPorts.open && self._latestData)
+				dom.content(portsBody, pon.portsGrid(self._latestData.netDevs, self._latestData.rnr));
+		});
+		foldSafety.addEventListener('toggle', function() {
+			if (foldSafety.open && self._latestData) {
+				var st = self._latestData.pon || {};
+				var opt = Object.assign({}, st.optical || {}, self._latestData.optical || {});
+				var stInfo = pon.ponState(st, opt);
+				var lsr = pon.getLaserState(st, opt);
+				dom.content(safetyBody, self.buildSafetyNodes(st, opt, stInfo, lsr, refresh));
+			}
+		});
 
 		function refresh() {
 			if (!document.body.contains(root)) {
@@ -675,34 +797,12 @@ return view.extend({
 					self.stopPolling();
 					return;
 				}
-				var opened = {};
-				liveEl.querySelectorAll('details[data-tyf-fold]').forEach(function(node) {
-					opened[node.getAttribute('data-tyf-fold')] = node.open;
-				});
-				var focusKey = null, selStart = null, selEnd = null;
-				var act = document.activeElement;
-				if (act && liveEl.contains(act) && act.getAttribute) {
-					focusKey = act.getAttribute('data-tyf-focus');
-					if (focusKey && typeof act.selectionStart === 'number') {
-						selStart = act.selectionStart;
-						selEnd = act.selectionEnd;
-					}
-				}
-				liveEl.replaceChildren(self.buildBody(next, refresh));
-				liveEl.querySelectorAll('details[data-tyf-fold]').forEach(function(node) {
-					node.open = !!opened[node.getAttribute('data-tyf-fold')];
-				});
-				if (focusKey) {
-					var nextFocus = liveEl.querySelector('[data-tyf-focus="' + focusKey + '"]');
-					if (nextFocus) {
-						nextFocus.focus();
-						if (selStart != null && typeof nextFocus.setSelectionRange === 'function')
-							try { nextFocus.setSelectionRange(selStart, selEnd); } catch (e) {}
-					}
-				}
+				updateSlots(next, false);
 				warningEl.hidden = !!(next && next.pon);
-				if (next && next.pon)
+				if (next && next.pon) {
+					fromCache = false;
 					last = new Date();
+				}
 			}).catch(function() {
 				warningEl.hidden = false;
 				warningEl.textContent = last
@@ -717,7 +817,7 @@ return view.extend({
 			return self._pending;
 		}
 
-		liveEl.appendChild(self.buildBody(initial, refresh));
+		updateSlots(initial, false);
 		showTime();
 
 		var header = pon.pageHeader(
@@ -734,6 +834,13 @@ return view.extend({
 			warningEl,
 			liveEl
 		]);
+
+		if (fromCache) {
+			self.loadStaticOnce().then(function() {
+				if (document.body.contains(root))
+					return refresh();
+			});
+		}
 
 		self._pollFn = function() {
 			if (typeof document !== 'undefined') {

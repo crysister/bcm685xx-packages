@@ -58,7 +58,22 @@ return view.extend({
 	handleReset: null,
 
 	render: function() {
-		var liveMount = E('div');
+		var dynamicMount = E('div');
+		var guideEl = q.guideCard(_('BCM6856 QoS Hardware Pipeline'), [
+			_('1. Core 0 TCAM (managed slots #32–#63, qos_*) executes wire-speed hw_drop, proxy_bypass, and qos_classify (Q0..Q7 + HW IPv4 DSCP remarking) before NATC fastpath.'),
+			_('2. Core 1 (tx_qos_engine) drives native 8-queue hardware Hybrid SP/WRR (Q7 highest → Q0 lowest) and 96 CNPL trTCM port policers across UNIMAC/PON ports 0–6 at 0% CPU. Presets & inline edits persist directly to UCI.'),
+			_('3. QM 160-Queue structured counters monitor LVL1 throughput, WRED drops, FPM congestion drops, and DQM full events in real time.')
+		]);
+		var navCard = q.card(_('Related Hardware & QoS Views'), null, [
+			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px' }, [
+				E('a', { href: L.url(q.ROUTES.ports), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('Port Shaping (CNPL / Linux tc) & Autorate')]),
+				E('a', { href: L.url(q.ROUTES.dos), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('DoS Shield (Core 5 + Netfilter)')]),
+				E('a', { href: L.url(q.ROUTES.accel_offload), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('NATC Offload & Tuning ↗')]),
+				E('a', { href: L.url(q.ROUTES.accel_runner), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('Runner Offload Control ↗')]),
+				E('a', { href: L.url(q.ROUTES.accel_tcam), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('Core 0 TCAM Rules ↗')])
+			])
+		]);
+		var liveMount = E('div', {}, [guideEl, dynamicMount, navCard]);
 		var rnrBadgeMount = E('span', { style: 'display:inline-flex;align-items:center' });
 		var refreshRnrBadge = rnrHook.mountBadge(rnrBadgeMount, ['qos', 'natc', 'dpi'], _('Runner Core 1'));
 		var canWrite = L.hasViewPermission();
@@ -113,7 +128,7 @@ return view.extend({
 			/* 1. Top 4 Pipeline KPI Cards */
 			var kpiTxQos = q.card(
 				_('Core 1 8-Queue TX QoS'),
-				q.badge(txQosActive ? _('Active') : _('Standby'), txQosActive ? 'good' : ''),
+				q.badge(txQosActive ? _('Active') : _('Engine Standby'), txQosActive ? 'good' : ''),
 				[
 					E('div', { class: 'bcm-qos-kpi' }, [_('%s pkts').format(fmtNum(txQosPkts))]),
 					E('p', { class: 'bcm-qos-note' }, [
@@ -129,7 +144,7 @@ return view.extend({
 
 			var kpiCnpl = q.card(
 				_('CNPL 96-Policer trTCM'),
-				q.badge(cnpl.ready ? _('%d / %d active').format(cnplActive, cnpl.total_policers || 96) : _('Standby'),
+				q.badge(cnpl.ready ? _('%d / %d active').format(cnplActive, cnpl.total_policers || 96) : _('Engine Standby'),
 					cnpl.ready ? 'good' : 'warn'),
 				[
 					E('div', { class: 'bcm-qos-kpi' }, [
@@ -171,7 +186,7 @@ return view.extend({
 
 			var kpiTcam = q.card(
 				_('Core 0 TCAM QoS Offload'),
-				q.badge(tcam.ready && tcam.enabled ? _('%d QoS / %d total').format(qosTcamRules.length, tcamActive) : (tcam.available ? _('Standby') : _('Unavailable')),
+				q.badge(tcam.ready && tcam.enabled ? _('%d QoS / %d total').format(qosTcamRules.length, tcamActive) : (tcam.available ? _('Engine Standby') : _('Unavailable')),
 					tcam.ready && tcam.enabled ? (qosTcamRules.length > 0 ? 'good' : 'info') : (tcam.available ? 'warn' : '')),
 				[
 					E('div', { class: 'bcm-qos-kpi' }, [_('%s FP hits').format(fmtNum(tcam.fp_hits || 0))]),
@@ -458,29 +473,12 @@ return view.extend({
 				]
 			);
 
-			/* 6. Cross-Links */
-			var navCard = q.card(_('Related Hardware & QoS Views'), null, [
-				E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px' }, [
-					E('a', { href: L.url(q.ROUTES.ports), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('Port Shaping (CNPL / Linux tc) & Autorate')]),
-					E('a', { href: L.url(q.ROUTES.dos), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('DoS Shield (Core 5 + Netfilter)')]),
-					E('a', { href: L.url(q.ROUTES.accel_offload), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('NATC Offload & Tuning ↗')]),
-					E('a', { href: L.url(q.ROUTES.accel_runner), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('Runner Offload Control ↗')]),
-					E('a', { href: L.url(q.ROUTES.accel_tcam), class: 'btn cbi-button bcm-qos-btn-sm' }, [_('Core 0 TCAM Rules ↗')])
-				])
-			]);
-
-			dom.content(liveMount, [
-				q.guideCard(_('BCM6856 QoS Hardware Pipeline'), [
-					_('1. Core 0 TCAM (managed slots #32–#63, qos_*) executes wire-speed hw_drop, proxy_bypass, and qos_classify (Q0..Q7 + HW IPv4 DSCP remarking) before NATC fastpath.'),
-					_('2. Core 1 (tx_qos_engine) drives native 8-queue hardware Hybrid SP/WRR (Q7 highest → Q0 lowest) and 96 CNPL trTCM port policers across UNIMAC ports 0–5 at 0% CPU. Presets & inline edits persist directly to UCI.'),
-					_('3. QM 160-Queue structured counters monitor LVL1 throughput, WRED drops, FPM congestion drops, and DQM full events in real time.')
-				]),
+			dom.content(dynamicMount, [
 				E('div', { class: 'bcm-qos-grid' }, [kpiTxQos, kpiCnpl, kpiQm, kpiTcam]),
 				cardCore1,
 				cardQm,
 				cardCnpl,
-				cardTcam,
-				navCard
+				cardTcam
 			]);
 		}
 

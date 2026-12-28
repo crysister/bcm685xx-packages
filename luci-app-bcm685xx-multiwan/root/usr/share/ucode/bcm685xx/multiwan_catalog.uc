@@ -3,7 +3,7 @@
 // dnsmasq 2.93 nftset + per-WAN Split DNS renderer, and China ISP CIDR database manager.
 'use strict';
 
-import { access, readfile, stat } from 'fs';
+import { access, readfile, rename, stat, unlink, writefile } from 'fs';
 import * as topo from 'bcm685xx.multiwan_topo';
 
 export const QOS_V2_APP_CATALOG_PATH = '/usr/share/bcm685xx-qos/app_signatures.json';
@@ -237,6 +237,7 @@ export function load_app_catalog(custom_path) {
 	}
 
 	let base = parsed || FALLBACK_CATALOG;
+	let trusted = (parsed == null) || (path == QOS_V2_APP_CATALOG_PATH);
 	let cats = [];
 	let cat_by_id = {};
 	for (let c in (base.categories || [])) {
@@ -256,21 +257,31 @@ export function load_app_catalog(custom_path) {
 	let app_by_id = {};
 	let apps_by_cat = {};
 	for (let a in (base.apps || [])) {
-		if (!a || !a.id)
+		if (type(a) != 'object' || !a.id)
 			continue;
 		let aid = '' + a.id;
 		let cid = '' + (a.cat || 'custom');
-		let doms = [];
-		let dseen = {};
-		for (let d in (a.domains || [])) {
-			let vd = valid_domain(d);
-			if (vd && !exists(dseen, vd)) {
-				dseen[vd] = true;
-				push(doms, vd);
+		let doms, tcp_p, udp_p;
+		if (trusted) {
+			/* Trusted packaged app_signatures.json / built-in catalog: skip per-domain & per-port
+			 * POSIX regex re-sanitization (~400ms -> <5ms cold load). Rule expansion still runs
+			 * prune_redundant_domains() & merge_port_ranges() on selected apps. */
+			doms = type(a.domains) == 'array' ? a.domains : [];
+			tcp_p = type(a.tcp) == 'array' ? a.tcp : [];
+			udp_p = type(a.udp) == 'array' ? a.udp : [];
+		} else {
+			doms = [];
+			let dseen = {};
+			for (let d in (a.domains || [])) {
+				let vd = valid_domain(d);
+				if (vd && !exists(dseen, vd)) {
+					dseen[vd] = true;
+					push(doms, vd);
+				}
 			}
+			tcp_p = merge_port_ranges(a.tcp || []);
+			udp_p = merge_port_ranges(a.udp || []);
 		}
-		let tcp_p = merge_port_ranges(a.tcp || []);
-		let udp_p = merge_port_ranges(a.udp || []);
 		let item = {
 			id: aid,
 			name: '' + (a.name || aid),
@@ -502,12 +513,23 @@ export function load_isp_entries(isp_id, opts) {
 	};
 }
 
+const ISP_DB_CACHE_PATH = topo.STATE_DIR + '/isp_db_cache.json';
+
 function count_cidr_lines(path) {
 	if (!path || !access(path, 'r'))
 		return 0;
 	let raw = readfile(path);
-	if (!raw)
+	if (!raw || raw == '')
 		return 0;
+	/* Fast C-level path for standard LF-only CIDR files (avoids ~10k ucode trim/substr iterations) */
+	let c0 = ord(raw, 0);
+	if (c0 != 10 && c0 != 32 && c0 != 9 &&
+	    index(raw, '\r') < 0 && index(raw, '\n\n') < 0 &&
+	    index(raw, '\n ') < 0 && index(raw, '\n\t') < 0) {
+		let total = length(split(raw, '\n')) - (ord(raw, length(raw) - 1) == 10 ? 1 : 0);
+		let cmts = (c0 == 35 ? 1 : 0) + (index(raw, '\n#') >= 0 ? (length(split(raw, '\n#')) - 1) : 0);
+		return total > cmts ? (total - cmts) : 0;
+	}
 	let n = 0;
 	for (let line in split(raw, '\n')) {
 		let s = trim(line);
@@ -518,7 +540,7 @@ function count_cidr_lines(path) {
 }
 
 /**
- * Inspect all 5 built-in / custom ISP CIDR databases for UI display (fast line-count O(n)).
+ * Inspect all 5 built-in / custom ISP CIDR databases for UI display (mtime-cached in RAM & /var/run).
  */
 export function inspect_isp_db(opts) {
 	let o = opts || {};
@@ -542,6 +564,20 @@ export function inspect_isp_db(opts) {
 	if (_isp_db_cache.data && _isp_db_cache.sig == sig)
 		return _isp_db_cache.data;
 
+	/* Check persistent /var/run mtime-keyed summary cache across rpcd cold restarts */
+	if (!o.custom_dir && !o.builtin_dir && access(ISP_DB_CACHE_PATH, 'r')) {
+		let craw = readfile(ISP_DB_CACHE_PATH);
+		if (craw) {
+			try {
+				let cobj = json(craw);
+				if (type(cobj) == 'object' && cobj.sig == sig && type(cobj.data) == 'array') {
+					_isp_db_cache = { sig: sig, data: cobj.data };
+					return cobj.data;
+				}
+			} catch (e) {}
+		}
+	}
+
 	let out = [];
 	for (let id in VALID_ISPS) {
 		let meta = ISP_META[id];
@@ -562,6 +598,17 @@ export function inspect_isp_db(opts) {
 		});
 	}
 	_isp_db_cache = { sig: sig, data: out };
+	if (!o.custom_dir && !o.builtin_dir && access(topo.STATE_DIR, 'w')) {
+		let tmp = ISP_DB_CACHE_PATH + '.tmp.' + time();
+		let payload = sprintf('%J', { sig: sig, data: out });
+		let w = writefile(tmp, payload);
+		if (w != null && w == length(payload)) {
+			if (!rename(tmp, ISP_DB_CACHE_PATH))
+				unlink(tmp);
+		} else {
+			unlink(tmp);
+		}
+	}
 	return out;
 }
 

@@ -7,14 +7,10 @@
 'require view';
 'require dom';
 'require poll';
-'require rpc';
-'require ui';
+'require bcm6856-rnr.ui as rui';
 
-var SVG_NS = 'http://www.w3.org/2000/svg';
-var CSS_VER = '20261227f';
 var POLL_SECONDS = 3;
-var CACHE_KEY = 'bcm6856_rnr_status_v12';
-var svgIdSeq = 0;
+var CACHE_KEY = 'bcm6856_rnr_status_v13';
 
 var SCH_NAME_MAP = {
 	0: '2SP+14RR',
@@ -22,86 +18,6 @@ var SCH_NAME_MAP = {
 	2: '8SP+8RR',
 	3: '16RR',
 	4: '16SP'
-};
-
-function popcount16(v) {
-	var n = (toNum(v) || 0) & 0xffff;
-	var c = 0;
-	while (n) { c += n & 1; n >>= 1; }
-	return c;
-}
-
-function threadTaskDesc(rec, t) {
-	if (!rec.powered)
-		return _('T%d · BPCM power-gated OFF (zero leakage)').format(t);
-	var bound = !!((rec.tmask || 0) & (1 << t));
-	if (!bound)
-		return _('T%d · Standby 96B CNTXT hardware context (zero-cycle switch ready)').format(t);
-	if (rec.id === 0) {
-		if (t === 0) return _('T0 · DSPTCHR Ingress RX + Dual-Stack NATC Fastpath + Inter-Core Fan-Out');
-		if (t === 1) return _('T1 · 64-Slot FPM DDR Host TX Ring Drainer (fallback)');
-	}
-	return _('T%d · Active %s packet-plane context').format(t, roleLabel(rec.role_id, rec.role));
-}
-
-/* ==========================================================================
-   RPC Declarations (luci.bcm6856-rnr)
-   ========================================================================== */
-var callStatus = rpc.declare({
-	object: 'luci.bcm6856-rnr',
-	method: 'status',
-	params: []
-});
-
-var callSetCoreRole = rpc.declare({
-	object: 'luci.bcm6856-rnr',
-	method: 'set_core_role',
-	params: ['core', 'role']
-});
-
-var callCoreAction = rpc.declare({
-	object: 'luci.bcm6856-rnr',
-	method: 'core_action',
-	params: ['core', 'action']
-});
-
-var callSleepIdleCores = rpc.declare({
-	object: 'luci.bcm6856-rnr',
-	method: 'sleep_idle_cores',
-	params: []
-});
-
-var callSetProfile = rpc.declare({
-	object: 'luci.bcm6856-rnr',
-	method: 'set_profile',
-	params: ['profile']
-});
-
-var callRunBench = rpc.declare({
-	object: 'luci.bcm6856-rnr',
-	method: 'run_bench',
-	params: ['core']
-});
-
-/* ==========================================================================
-   Monochrome 1.5px Linear SVG Icons (zero decorative emojis)
-   ========================================================================== */
-var ICONS = {
-	activity:        ['M22 12h-4l-3 9L9 3l-3 9H2'],
-	alert:           ['M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z', 'M12 9v4', 'M12 17h.01'],
-	'arrow-up-right':['M7 17L17 7', 'M7 7h10v10'],
-	check:           ['M20 6L9 17l-5-5'],
-	'chevron-right': ['M9 18l6-6-6-6'],
-	cpu:             ['M4 4h16v16H4z', 'M9 9h6v6H9z', 'M9 1v3', 'M15 1v3', 'M9 20v3', 'M15 20v3', 'M20 9h3', 'M20 14h3', 'M1 9h3', 'M1 14h3'],
-	download:        ['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'],
-	layers:          ['M12 2L2 7l10 5 10-5-10-5z', 'M2 17l10 5 10-5', 'M2 12l10 5 10-5'],
-	network:         ['M9 3h6v6H9z', 'M2 15h6v6H2z', 'M16 15h6v6h-6z', 'M12 9v3', 'M5 15v-3h14v3'],
-	power:           ['M18.36 6.64a9 9 0 1 1-12.73 0', 'M12 2v10'],
-	refresh:         ['M23 4v6h-6', 'M1 20v-6h6', 'M3.51 9a9 9 0 0 1 14.85-3.36L23 10', 'M1 14l4.64 4.36A9 9 0 0 0 20.49 15'],
-	server:          ['M2 3h20v7H2z', 'M2 14h20v7H2z', 'M6 6.5h.01', 'M6 17.5h.01'],
-	sliders:         ['M4 21v-7', 'M4 10V3', 'M12 21v-9', 'M12 8V3', 'M20 21v-5', 'M20 12V3', 'M1 14h6', 'M9 8h6', 'M17 16h6'],
-	terminal:        ['M4 17l6-6-6-6', 'M12 19h8'],
-	trash:           ['M3 6h18', 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6', 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2']
 };
 
 var CORE0_ROLES = [
@@ -136,6 +52,12 @@ var ROLE_LABEL_MAP = {
 	silicon_bench:  _('On-Demand Silicon Verify')
 };
 
+function roleLabel(roleId, fallback) {
+	if (roleId && ROLE_LABEL_MAP[roleId])
+		return ROLE_LABEL_MAP[roleId];
+	return fallback || roleId || _('Idle');
+}
+
 function coreRoleOptions(id) {
 	if (id === 0) return CORE0_ROLES;
 	var bound = CORE_BOUND_ROLE[id];
@@ -144,428 +66,19 @@ function coreRoleOptions(id) {
 	return opts;
 }
 
-/* ==========================================================================
-   Low-Level Helpers & De-AI UI Primitives
-   ========================================================================== */
-function ensureCss() {
-	if (typeof document === 'undefined')
-		return;
-	var href = ((typeof L !== 'undefined' && L.resource)
-		? L.resource('bcm6856-rnr/rnr.css')
-		: '/luci-static/resources/bcm6856-rnr/rnr.css') + '?v=' + CSS_VER;
-	var existing = document.getElementById('bcm6856-rnr-css');
-	if (!existing) {
-		var link = document.createElement('link');
-		link.id = 'bcm6856-rnr-css';
-		link.rel = 'stylesheet';
-		link.href = href;
-		document.head.appendChild(link);
-	} else if (existing.getAttribute('href') !== href) {
-		existing.setAttribute('href', href);
+function threadTaskDesc(rec, t) {
+	if (!rec.powered)
+		return _('T%d · BPCM power-gated OFF (zero leakage)').format(t);
+	var bound = !!((rec.tmask || 0) & (1 << t));
+	if (!bound)
+		return _('T%d · Standby 96B CNTXT hardware context (zero-cycle switch ready)').format(t);
+	if (rec.id === 0) {
+		if (t === 0) return _('T0 · DSPTCHR Ingress RX + Dual-Stack NATC Fastpath + Inter-Core Fan-Out');
+		if (t === 1) return _('T1 · 64-Slot FPM DDR Host TX Ring Drainer (fallback)');
 	}
+	return _('T%d · Active %s packet-plane context').format(t, roleLabel(rec.role_id, rec.role));
 }
 
-function cacheGet(key, maxAgeMs) {
-	if (!key || typeof window === 'undefined' || !window.sessionStorage)
-		return null;
-	try {
-		var raw = window.sessionStorage.getItem(key);
-		if (!raw) return null;
-		var obj = JSON.parse(raw);
-		if (!obj || typeof obj !== 'object' || obj.d == null) return null;
-		if (maxAgeMs && (Date.now() - (obj.ts || 0)) > maxAgeMs) return null;
-		return obj.d;
-	} catch (e) {
-		return null;
-	}
-}
-
-function cacheSet(key, data) {
-	if (!key || data == null || typeof window === 'undefined' || !window.sessionStorage)
-		return;
-	try {
-		window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), d: data }));
-	} catch (e) {}
-}
-
-function callSafe(fn) {
-	return Promise.resolve().then(fn).then(null, function (err) {
-		return { __rpcError: (err && err.message) ? err.message : String(err || '') };
-	});
-}
-
-function isSet(v) {
-	return v !== null && v !== undefined && v !== '';
-}
-
-function toNum(v) {
-	if (!isSet(v) || typeof v === 'boolean')
-		return null;
-	if (typeof v === 'string' && /^0x[0-9a-f]+$/i.test(v.trim()))
-		return parseInt(v.trim(), 16);
-	var n = Number(v);
-	return isFinite(n) ? n : null;
-}
-
-function isNum(v) {
-	return typeof v === 'number' && isFinite(v);
-}
-
-function fmtNum(v) {
-	var n = toNum(v);
-	return n === null ? '—' : Math.round(n).toLocaleString();
-}
-
-function fmtCompactHex(v) {
-	var n = toNum(v);
-	if (n === null) return isSet(v) ? String(v) : '—';
-	return '0x' + (n >>> 0).toString(16);
-}
-
-function roleLabel(roleId, fallback) {
-	if (roleId && ROLE_LABEL_MAP[roleId])
-		return ROLE_LABEL_MAP[roleId];
-	return fallback || roleId || _('Idle');
-}
-
-function svgEl(tag, attrs, children) {
-	var el = document.createElementNS(SVG_NS, tag);
-	if (attrs) {
-		Object.keys(attrs).forEach(function (k) {
-			if (attrs[k] != null) el.setAttribute(k, String(attrs[k]));
-		});
-	}
-	if (Array.isArray(children)) {
-		children.forEach(function (c) { if (c) el.appendChild(c); });
-	}
-	return el;
-}
-
-function icon(name, size) {
-	var paths = ICONS[name] || ICONS.activity;
-	var sz = size || 16;
-	var svg = svgEl('svg', {
-		width: sz,
-		height: sz,
-		viewBox: '0 0 24 24',
-		fill: 'none',
-		stroke: 'currentColor',
-		'stroke-width': '1.5',
-		'stroke-linecap': 'round',
-		'stroke-linejoin': 'round',
-		'aria-hidden': 'true'
-	});
-	paths.forEach(function (d) { svg.appendChild(svgEl('path', { d: d })); });
-	return svg;
-}
-
-function dot(tone) {
-	return E('span', { 'class': tone ? ('rnr-dot rnr-dot-' + tone) : 'rnr-dot', 'aria-hidden': 'true' });
-}
-
-function pill(text, tone, opts) {
-	opts = opts || {};
-	var cls = 'rnr-pill' + (tone ? (' rnr-pill-' + tone) : '');
-	var kids = [];
-	if (opts.dot !== false) kids.push(dot(tone));
-	else if (opts.icon) kids.push(icon(opts.icon, 13));
-	var str = String(text == null ? '' : text);
-	kids.push(E('span', { 'class': 'rnr-pill-txt' }, [str]));
-	var attrs = { 'class': cls };
-	if (opts.title) attrs.title = opts.title;
-	return E('span', attrs, kids);
-}
-
-function button(label, opts) {
-	opts = opts || {};
-	var cls = 'rnr-btn';
-	if (opts.kind && opts.kind !== 'secondary') cls += ' rnr-btn-' + opts.kind;
-	if (opts.small) cls += ' rnr-btn-sm';
-	if (opts.className) cls += ' ' + opts.className;
-
-	var attrs = { type: opts.type || 'button', 'class': cls };
-	if (opts.disabled) attrs.disabled = 'disabled';
-	if (opts.title) attrs.title = opts.title;
-	if (opts.onClick) attrs.click = opts.onClick;
-
-	var kids = [];
-	if (opts.icon) kids.push(icon(opts.icon, opts.small ? 13 : 15));
-	if (label != null && label !== '') kids.push(document.createTextNode(String(label)));
-	return E('button', attrs, kids);
-}
-
-function card(title, body, opts) {
-	opts = opts || {};
-	var cls = 'rnr-card' + (opts.compact ? ' rnr-card-compact' : '') + (opts.className ? (' ' + opts.className) : '');
-	var kids = [];
-	if (title || opts.badge || opts.actions) {
-		var left = [];
-		if (opts.icon) left.push(E('span', { 'class': 'rnr-card-icon' }, [icon(opts.icon, 16)]));
-		var titleBlock = [E('h3', { 'class': 'rnr-card-title' }, [String(title || '')])];
-		if (opts.subtitle) titleBlock.push(E('div', { 'class': 'rnr-card-sub' }, [String(opts.subtitle)]));
-		left.push(E('div', {}, titleBlock));
-
-		var right = [];
-		if (opts.badge) right.push(opts.badge);
-		if (Array.isArray(opts.actions)) opts.actions.forEach(function (a) { if (a) right.push(a); });
-
-		kids.push(E('div', { 'class': 'rnr-card-head' }, [
-			E('div', { 'class': 'rnr-card-title-wrap' }, left),
-			right.length ? E('div', { 'class': 'rnr-actions' }, right) : ''
-		]));
-	}
-	if (Array.isArray(body)) {
-		body.forEach(function (b) { if (b != null && b !== '') kids.push(b); });
-	} else if (body != null && body !== '') {
-		kids.push(body);
-	}
-	return E('section', { 'class': cls }, kids);
-}
-
-function kpiCard(opts) {
-	opts = opts || {};
-	var kids = [
-		E('div', { 'class': 'rnr-kpi-top' }, [
-			E('span', { 'class': 'rnr-kpi-label' }, [String(opts.label || '')]),
-			opts.badge || (opts.icon ? E('span', { 'class': 'rnr-card-icon' }, [icon(opts.icon, 15)]) : '')
-		]),
-		E('div', { 'class': 'rnr-kpi-val-row' }, [
-			E('span', { 'class': 'rnr-kpi-val' }, [String(opts.value != null ? opts.value : '—')]),
-			opts.unit ? E('span', { 'class': 'rnr-kpi-unit' }, [String(opts.unit)]) : ''
-		])
-	];
-	if (opts.sub) {
-		kids.push(E('div', { 'class': 'rnr-kpi-sub' }, [
-			E('span', {}, [String(opts.sub)])
-		]));
-	}
-	return E('div', { 'class': 'rnr-kpi' }, kids);
-}
-
-function kvList(rows) {
-	return E('div', { 'class': 'rnr-kv' }, (rows || []).map(function (r) {
-		return E('div', { 'class': 'rnr-kv-row' }, [
-			E('span', { 'class': 'rnr-kv-key' }, [String(r[0])]),
-			E('span', { 'class': 'rnr-kv-val' + (r[2] ? (' ' + r[2]) : '') }, [
-				typeof r[1] === 'object' && r[1] !== null ? r[1] : String(r[1] != null ? r[1] : '—')
-			])
-		]);
-	}));
-}
-
-function table(columns, rows, opts) {
-	opts = opts || {};
-	if (!rows || !rows.length)
-		return E('div', { 'class': 'rnr-empty' }, [String(opts.emptyText || '—')]);
-	var thead = E('thead', {}, [
-		E('tr', {}, columns.map(function (c) {
-			return E('th', { 'class': c.numeric ? 'rnr-num' : '' }, [String(c.label || '')]);
-		}))
-	]);
-	var tbody = E('tbody', {}, rows.map(function (r) {
-		return E('tr', {}, columns.map(function (c, idx) {
-			var cell = Array.isArray(r) ? r[idx] : r[c.key];
-			var cls = (c.numeric ? 'rnr-num' : '') + (c.mono ? ' rnr-mono' : '');
-			return E('td', { 'class': cls.trim() }, [
-				typeof cell === 'object' && cell !== null ? cell : String(cell != null ? cell : '—')
-			]);
-		}));
-	}));
-	return E('div', { 'class': 'rnr-table-wrap' }, [
-		E('table', { 'class': 'rnr-table' }, [thead, tbody])
-	]);
-}
-
-function notice(text, tone, opts) {
-	opts = opts || {};
-	var cls = 'rnr-notice' + (tone ? (' rnr-notice-' + tone) : '');
-	var ic = opts.icon || (tone === 'err' || tone === 'warn' ? 'alert' : tone === 'ok' ? 'check' : 'activity');
-	return E('div', { 'class': cls }, [
-		E('span', { style: 'display:inline-flex;margin-top:2px;flex-shrink:0' }, [icon(ic, 15)]),
-		E('div', {}, [typeof text === 'object' && text !== null ? text : String(text || '')])
-	]);
-}
-
-function topologyFlow(nodes) {
-	var kids = [];
-	(nodes || []).forEach(function (n, idx) {
-		if (idx > 0)
-			kids.push(E('div', { 'class': 'rnr-topo-arrow' }, [icon('chevron-right', 16)]));
-		kids.push(E('div', { 'class': 'rnr-topo-node' + (n.active ? ' is-active' : '') }, [
-			E('div', { 'class': 'rnr-between', style: 'gap:6px' }, [
-				E('span', { style: 'font-size:12px;font-weight:600;color:var(--rnr-text)' }, [String(n.title || '')]),
-				n.tone ? dot(n.tone) : ''
-			]),
-			n.value ? E('div', { 'class': 'rnr-mono rnr-num', style: 'font-size:12px;color:var(--rnr-accent);font-weight:500' }, [String(n.value)]) : '',
-			n.sub ? E('div', { style: 'font-size:11px;color:var(--rnr-text-3)' }, [String(n.sub)]) : ''
-		]));
-	});
-	return E('div', { 'class': 'rnr-topo' }, kids);
-}
-
-function stackedBar(segments, total) {
-	var t = Math.max(1, Number(total) || 1);
-	var usedPct = 0;
-	var segEls = [];
-
-	(segments || []).forEach(function (seg) {
-		var val = Math.max(0, Number(seg.value) || 0);
-		if (!val) return;
-		var segPct = Math.min(100 - usedPct, (val / t) * 100);
-		if (segPct <= 0) return;
-		var color = seg.tone ? ('var(--rnr-' + seg.tone + ')') : 'var(--rnr-accent-fill)';
-		var style = 'width:' + segPct.toFixed(2) + '%;background:' + color;
-		if (seg.opacity != null) style += ';opacity:' + String(seg.opacity);
-		segEls.push(E('div', { 'class': 'rnr-bar-seg', style: style }));
-		usedPct += segPct;
-	});
-
-	var bar = E('div', { 'class': 'rnr-bar-track', 'aria-hidden': 'true' }, segEls);
-	var legendItems = (segments || []).map(function (seg) {
-		var c = seg.tone ? ('var(--rnr-' + seg.tone + ')') : 'var(--rnr-accent-fill)';
-		return E('span', { 'class': 'rnr-row', style: 'gap:6px;font-size:12px;color:var(--rnr-text-2)' }, [
-			E('span', { 'class': 'rnr-dot', style: 'background:' + c }),
-			E('span', {}, [String(seg.label || '')]),
-			seg.text != null ? E('span', { 'class': 'rnr-num', style: 'color:var(--rnr-text);font-weight:500' }, [String(seg.text)]) : ''
-		]);
-	});
-
-	return E('div', { 'class': 'rnr-bar-wrap' }, [
-		bar,
-		E('div', { 'class': 'rnr-row', style: 'gap:16px' }, legendItems)
-	]);
-}
-
-/* Smooth cubic-Bezier SVG sparkline with non-scaling stroke & crisp hollow dot */
-function sparkline(values, opts) {
-	opts = opts || {};
-	var pts = Array.isArray(values) ? values.filter(function (v) { return isFinite(Number(v)); }).map(Number) : [];
-	if (pts.length < 2) pts = [0, 0];
-	var w = 1000;
-	var h = Math.max(16, Number(opts.height) || 44);
-	var padY = Math.min(6, Math.max(4, Math.round(h * 0.12)));
-	var minV = opts.min != null ? opts.min : Math.min.apply(null, pts);
-	var maxV = opts.max != null ? opts.max : Math.max.apply(null, pts);
-	if (maxV <= minV) maxV = minV + 1;
-
-	var coords = pts.map(function (v, idx) {
-		var x = (idx / (pts.length - 1)) * w;
-		var y = padY + (1 - (v - minV) / (maxV - minV)) * (h - padY * 2);
-		return [x, y];
-	});
-
-	var pathD = 'M' + coords[0][0].toFixed(1) + ',' + coords[0][1].toFixed(1);
-	for (var i = 0; i < coords.length - 1; i++) {
-		var p0 = coords[Math.max(0, i - 1)];
-		var p1 = coords[i];
-		var p2 = coords[i + 1];
-		var p3 = coords[Math.min(coords.length - 1, i + 2)];
-		var cp1x = p1[0] + (p2[0] - p0[0]) / 6;
-		var cp1y = Math.max(padY, Math.min(h - padY, p1[1] + (p2[1] - p0[1]) / 6));
-		var cp2x = p2[0] - (p3[0] - p1[0]) / 6;
-		var cp2y = Math.max(padY, Math.min(h - padY, p2[1] - (p3[1] - p1[1]) / 6));
-		pathD += ' C' + cp1x.toFixed(1) + ',' + cp1y.toFixed(1) + ' ' +
-			cp2x.toFixed(1) + ',' + cp2y.toFixed(1) + ' ' +
-			p2[0].toFixed(1) + ',' + p2[1].toFixed(1);
-	}
-
-	var areaD = pathD + ' L' + coords[coords.length - 1][0].toFixed(1) + ',' + (h - 1) +
-		' L' + coords[0][0].toFixed(1) + ',' + (h - 1) + ' Z';
-	var last = coords[coords.length - 1];
-	var lastXPct = ((last[0] / w) * 100).toFixed(3) + '%';
-	var lastYPct = ((last[1] / h) * 100).toFixed(3) + '%';
-	var padYPct = ((padY / h) * 100).toFixed(2) + '%';
-	var gradId = 'rnr-grad-' + (++svgIdSeq);
-	var strokeColor = opts.color || 'var(--rnr-accent)';
-
-	var defs = svgEl('defs', {}, [
-		svgEl('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' }, [
-			svgEl('stop', { offset: '0%', 'stop-color': strokeColor, 'stop-opacity': '0.18' }),
-			svgEl('stop', { offset: '100%', 'stop-color': strokeColor, 'stop-opacity': '0' })
-		])
-	]);
-
-	var svg = svgEl('svg', {
-		'class': 'rnr-sparkline',
-		viewBox: '0 0 ' + w + ' ' + h,
-		preserveAspectRatio: 'none',
-		'aria-hidden': 'true'
-	}, [
-		defs,
-		svgEl('path', { d: areaD, fill: 'url(#' + gradId + ')' }),
-		svgEl('path', {
-			d: pathD,
-			fill: 'none',
-			stroke: strokeColor,
-			'stroke-width': '1.75',
-			'stroke-linecap': 'round',
-			'stroke-linejoin': 'round',
-			'vector-effect': 'non-scaling-stroke'
-		})
-	]);
-
-	return E('div', { 'class': 'rnr-sparkline-wrap', style: 'height:' + h + 'px', 'aria-hidden': 'true' }, [
-		E('div', { 'class': 'rnr-sparkline-stage' }, [
-			svg,
-			E('span', {
-				'class': 'rnr-sparkline-guide',
-				style: 'left:' + lastXPct + ';top:' + padYPct + ';border-left-color:' + strokeColor
-			}),
-			E('span', {
-				'class': 'rnr-sparkline-dot',
-				style: 'left:' + lastXPct + ';top:' + lastYPct + ';border-color:' + strokeColor
-			})
-		])
-	]);
-}
-
-function fold(title, key, body, opts) {
-	opts = opts || {};
-	var storeKey = key ? ('rnr_fold_' + key) : null;
-	var open = opts.defaultOpen === true;
-	if (storeKey && typeof sessionStorage !== 'undefined') {
-		try {
-			var saved = sessionStorage.getItem(storeKey);
-			if (saved === '1') open = true;
-			else if (saved === '0') open = false;
-		} catch (e) {}
-	}
-	var headLeft = E('span', { 'class': 'rnr-row', style: 'gap:8px' }, [
-		opts.icon ? E('span', { 'class': 'rnr-card-icon' }, [icon(opts.icon, 15)]) : '',
-		E('span', {}, [String(title || '')]),
-		opts.badge || ''
-	]);
-	var det = E('details', {
-		'class': 'rnr-fold',
-		open: open ? 'open' : null,
-		toggle: function () {
-			if (storeKey && typeof sessionStorage !== 'undefined') {
-				try { sessionStorage.setItem(storeKey, det.open ? '1' : '0'); } catch (e) {}
-			}
-		}
-	}, [
-		E('summary', { 'class': 'rnr-fold-head' }, [
-			headLeft,
-			E('span', { 'class': 'rnr-fold-chev' }, [icon('chevron-right', 15)])
-		]),
-		E('div', { 'class': 'rnr-fold-body' }, Array.isArray(body) ? body : [body])
-	]);
-	return det;
-}
-
-function downloadJson(obj, filename) {
-	var blob = new Blob([JSON.stringify(obj, null, 2) + '\n'], { type: 'application/json' });
-	var url = URL.createObjectURL(blob);
-	var a = document.createElement('a');
-	a.href = url;
-	a.download = filename;
-	document.body.appendChild(a);
-	a.click();
-	document.body.removeChild(a);
-	setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-}
-
-/* Normalize runner.cores[0..7] with defensive fallbacks */
 function normalizeCores(res) {
 	var rawCores = (res && res.runner && Array.isArray(res.runner.cores)) ? res.runner.cores : [];
 	var fp = (res && res.fastpath) || {};
@@ -586,26 +99,23 @@ function normalizeCores(res) {
 			: (online ? (CORE_BOUND_ROLE[id] || 'idle') : 'idle');
 		var roleId = (ROLE_LABEL_MAP[src.role] ? src.role : defaultRoleId);
 		var stalls = src.stalls != null
-			? (toNum(src.stalls) || 0)
-			: ((toNum(src.ld_stall) || 0) + (toNum(src.acc_stall) || 0) + (toNum(src.ldio_stall) || 0) + (toNum(src.st_stall) || 0));
+			? (rui.toNum(src.stalls) || 0)
+			: ((rui.toNum(src.ld_stall) || 0) + (rui.toNum(src.acc_stall) || 0) +
+				(rui.toNum(src.ldio_stall) || 0) + (rui.toNum(src.st_stall) || 0));
 		var utilPct = null;
-		if (online && clockOn) {
-			if (isNum(src.util_pct))
-				utilPct = Math.max(0, Math.min(100, src.util_pct));
-			else
-				utilPct = 0.0;
-		}
-		var pkts = src.pkts != null ? toNum(src.pkts)
-			: (src.heartbeat != null ? toNum(src.heartbeat)
-			: (id === 0 && online ? (toNum(fp.hits) || 0) + (toNum(fp.v6_hits) || 0) + (toNum(fp.miss) || 0) + (toNum(fp.nonip) || 0) : 0));
-		var ops = src.ops != null ? toNum(src.ops) : (id === 0 ? (toNum(fp.hits) || 0) + (toNum(fp.v6_hits) || 0) : 0);
-		var faults = src.faults != null ? (toNum(src.faults) || 0) : (toNum(src.overrun) || 0);
+		if (online && clockOn)
+			utilPct = rui.isNum(src.util_pct) ? Math.max(0, Math.min(100, src.util_pct)) : 0.0;
+		var pkts = src.pkts != null ? rui.toNum(src.pkts)
+			: (src.heartbeat != null ? rui.toNum(src.heartbeat)
+			: (id === 0 && online ? (rui.toNum(fp.hits) || 0) + (rui.toNum(fp.v6_hits) || 0) +
+				(rui.toNum(fp.miss) || 0) + (rui.toNum(fp.nonip) || 0) : 0));
+		var ops = src.ops != null ? rui.toNum(src.ops) : (id === 0 ? (rui.toNum(fp.hits) || 0) + (rui.toNum(fp.v6_hits) || 0) : 0);
+		var faults = src.faults != null ? (rui.toNum(src.faults) || 0) : (rui.toNum(src.overrun) || 0);
 		var appName = src.app || (id === 0 ? (fp.fw_source || 'rnr_natc_fastpath') : roleId);
 		var appState = src.app_state || (online ? (roleId === 'idle' ? 'idle' : 'active') : 'halted');
-
-		var schVal = src.sch != null ? toNum(src.sch) : (online ? 4 : 0);
-		var tmaskVal = src.tmask != null ? (toNum(src.tmask) || 0) : (online ? (id === 0 ? 3 : 1) : 0);
-		var thrBound = src.threads_bound != null ? (toNum(src.threads_bound) || 0) : popcount16(tmaskVal);
+		var schVal = src.sch != null ? rui.toNum(src.sch) : (online ? 4 : 0);
+		var tmaskVal = src.tmask != null ? (rui.toNum(src.tmask) || 0) : (online ? (id === 0 ? 3 : 1) : 0);
+		var thrBound = src.threads_bound != null ? (rui.toNum(src.threads_bound) || 0) : rui.popcount16(tmaskVal);
 		var poweredVal = src.powered != null ? !!src.powered : online;
 
 		list.push({
@@ -624,22 +134,17 @@ function normalizeCores(res) {
 			magic: src.magic || '0x00000000',
 			util_pct: utilPct,
 			hw_profiler: !!src.hw_profiler,
-			ld_stall: toNum(src.ld_stall) || 0,
-			acc_stall: toNum(src.acc_stall) || 0,
-			ldio_stall: toNum(src.ldio_stall) || 0,
-			st_stall: toNum(src.st_stall) || 0,
-			jmp_miss: toNum(src.jmp_miss) || 0,
+			ld_stall: rui.toNum(src.ld_stall) || 0,
+			acc_stall: rui.toNum(src.acc_stall) || 0,
+			ldio_stall: rui.toNum(src.ldio_stall) || 0,
+			st_stall: rui.toNum(src.st_stall) || 0,
+			jmp_miss: rui.toNum(src.jmp_miss) || 0,
 			pkts: pkts,
 			heartbeat: pkts,
 			ops: ops,
 			faults: faults,
 			stalls: stalls,
 			stats: Array.isArray(src.stats) ? src.stats : [],
-			csum: src.csum,
-			aux0: src.aux0,
-			aux1: src.aux1,
-			aux2: src.aux2,
-			exec_us: src.exec_us,
 			pc: src.pc || (id === 0 ? fp.core0_pc : '0x0000'),
 			ret: src.ret || '0x0000',
 			thr: src.thr != null ? src.thr : 0,
@@ -660,7 +165,7 @@ function normalizeCluster(res, cores) {
 	var fp = (res && res.fastpath) || {};
 	var online = cores.filter(function (c) { return c.online; }).length;
 	var utilVals = cores.filter(function (c) { return c.util_pct != null; }).map(function (c) { return c.util_pct; });
-	var avgUtil = isNum(cl.avg_util_pct)
+	var avgUtil = rui.isNum(cl.avg_util_pct)
 		? cl.avg_util_pct
 		: (utilVals.length ? (utilVals.reduce(function (a, b) { return a + b; }, 0) / utilVals.length) : 0);
 
@@ -668,137 +173,80 @@ function normalizeCluster(res, cores) {
 	var q0On = 0, q1On = 0, q0B = 0, q1B = 0;
 	cores.forEach(function (c) {
 		var tb = c.threads_bound || 0;
-		if (c.online) {
-			if (c.quad === 0) q0On++; else q1On++;
-		}
+		if (c.online) { if (c.quad === 0) q0On++; else q1On++; }
 		if (c.quad === 0) q0B += tb; else q1B += tb;
 		if (!c.powered) thrGated += 16;
 		else { thrBound += tb; thrReady += (16 - tb); }
 	});
 
-	var psramKb = isNum(cl.sram_psram_kb) ? cl.sram_psram_kb : 256;
-	var imemKb = isNum(cl.sram_imem_kb) ? cl.sram_imem_kb : 256;
-	var dmemCtxKb = (isNum(cl.sram_dmem_kb) || isNum(cl.sram_ctx_kb))
-		? ((cl.sram_dmem_kb || 0) + (cl.sram_ctx_kb || 0))
-		: 148;
-	var totalKb = isNum(cl.sram_total_kb) ? cl.sram_total_kb : (psramKb + imemKb + dmemCtxKb);
+	var psramKb = rui.isNum(cl.sram_psram_kb) ? cl.sram_psram_kb : 256;
+	var imemKb = rui.isNum(cl.sram_imem_kb) ? cl.sram_imem_kb : 256;
+	var dmemCtxKb = (rui.isNum(cl.sram_dmem_kb) || rui.isNum(cl.sram_ctx_kb))
+		? ((cl.sram_dmem_kb || 0) + (cl.sram_ctx_kb || 0)) : 148;
+	var totalKb = rui.isNum(cl.sram_total_kb) ? cl.sram_total_kb : (psramKb + imemKb + dmemCtxKb);
 
 	return {
 		soc: cl.soc || 'BCM68560_B1',
 		arch: cl.arch || 'Runner GEN4 v41',
-		quads_total: isNum(cl.quads_total) ? cl.quads_total : 2,
-		cores_total: isNum(cl.cores_total) ? cl.cores_total : 8,
-		cores_online: isNum(cl.cores_online) ? cl.cores_online : online,
-		threads_per_core: isNum(cl.threads_per_core) ? cl.threads_per_core : 16,
-		threads_total: isNum(cl.threads_total) ? cl.threads_total : 128,
-		threads_bound: isNum(cl.threads_bound) ? cl.threads_bound : thrBound,
-		threads_ready: isNum(cl.threads_ready) ? cl.threads_ready : thrReady,
-		threads_gated: isNum(cl.threads_gated) ? cl.threads_gated : thrGated,
+		quads_total: rui.isNum(cl.quads_total) ? cl.quads_total : 2,
+		cores_total: rui.isNum(cl.cores_total) ? cl.cores_total : 8,
+		cores_online: rui.isNum(cl.cores_online) ? cl.cores_online : online,
+		threads_per_core: rui.isNum(cl.threads_per_core) ? cl.threads_per_core : 16,
+		threads_total: rui.isNum(cl.threads_total) ? cl.threads_total : 128,
+		threads_bound: rui.isNum(cl.threads_bound) ? cl.threads_bound : thrBound,
+		threads_ready: rui.isNum(cl.threads_ready) ? cl.threads_ready : thrReady,
+		threads_gated: rui.isNum(cl.threads_gated) ? cl.threads_gated : thrGated,
 		quads: Array.isArray(cl.quads) && cl.quads.length === 2 ? cl.quads : [
 			{ id: 0, base: '0x82d08400', cores_online: q0On, cores_total: 4, threads_bound: q0B, threads_total: 64, sram_kb: 202 },
 			{ id: 1, base: '0x82d09400', cores_online: q1On, cores_total: 4, threads_bound: q1B, threads_total: 64, sram_kb: 202 }
 		],
-		clock_mhz: isNum(cl.clock_mhz) ? cl.clock_mhz : 1400,
+		clock_mhz: rui.isNum(cl.clock_mhz) ? cl.clock_mhz : 1400,
 		fw_name: cl.fw_name || fp.fw_source || 'rnr_natc_fastpath.bin',
-		fw_bytes: isNum(cl.fw_bytes) ? cl.fw_bytes : 4976,
-		fw_words: isNum(cl.fw_words) ? cl.fw_words : 1244,
+		fw_bytes: rui.isNum(cl.fw_bytes) ? cl.fw_bytes : 4976,
+		fw_words: rui.isNum(cl.fw_words) ? cl.fw_words : 1244,
 		sram_psram_kb: psramKb,
 		sram_imem_kb: imemKb,
 		sram_dmem_ctx_kb: dmemCtxKb,
 		sram_total_kb: totalKb,
-		ddr_fpm_mb: isNum(cl.ddr_fpm_mb) ? cl.ddr_fpm_mb : 32,
+		ddr_fpm_mb: rui.isNum(cl.ddr_fpm_mb) ? cl.ddr_fpm_mb : 32,
 		avg_util_pct: avgUtil,
 		worker_ctrl_available: cl.worker_ctrl_available != null ? !!cl.worker_ctrl_available : true
 	};
 }
 
-/* ==========================================================================
-   Main View
-   ========================================================================== */
 return view.extend({
+	load: function () {
+		rui.loadCss();
+		return Promise.resolve(null);
+	},
+
 	render: function () {
-		ensureCss();
+		rui.loadCss();
 
 		var cards = {};
 		var lastKey = '';
 		var lastRes = null;
+		var lastCores = [];
+		var lastProfSig = '';
 		var prevCoreHb = {};
-		var coreUnchanged = {};
 		var coreUtilHistory = {};
 		var benchBusy = false;
 		var profileBusy = false;
 		var refreshInFlight = null;
 		var pollFn = null;
 
-		var headerSlot = E('div', {});
 		var alertSlot = E('div', { 'class': 'rnr-stack' });
 		var msgSlot = E('div', {});
 		var topoSlot = E('div', {});
-		var kpiSlot = E('div', {});
 		var profileBenchSlot = E('div', {});
-		var quad0MetaSlot = E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:wrap' });
-		var quad1MetaSlot = E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:wrap' });
-		var quad0Grid = E('div', { 'class': 'rnr-grid rnr-grid-4' });
-		var quad1Grid = E('div', { 'class': 'rnr-grid rnr-grid-4' });
-		var quadsSlot = E('div', { 'class': 'rnr-stack', style: 'gap:16px' }, [
-			E('section', { 'class': 'rnr-quad-box' }, [
-				E('div', { 'class': 'rnr-quad-head' }, [
-					E('div', { 'class': 'rnr-card-title-wrap' }, [
-						E('span', { 'class': 'rnr-card-icon' }, [icon('layers', 16)]),
-						E('div', {}, [
-							E('h3', { 'class': 'rnr-quad-title' }, [_('Runner Quad 0 · Cores 0–3 (64 HW Threads)')]),
-							E('div', { 'class': 'rnr-quad-sub rnr-mono' }, [_('RNR_QUAD0 0x82d08400 · Primary Packet Pipeline (NATC / TX Burst Pacer / L7 DPI / 128-Slot RX Q0)')])
-						])
-					]),
-					quad0MetaSlot
-				]),
-				quad0Grid
-			]),
-			E('section', { 'class': 'rnr-quad-box' }, [
-				E('div', { 'class': 'rnr-quad-head' }, [
-					E('div', { 'class': 'rnr-card-title-wrap' }, [
-						E('span', { 'class': 'rnr-card-icon' }, [icon('layers', 16)]),
-						E('div', {}, [
-							E('h3', { 'class': 'rnr-quad-title' }, [_('Runner Quad 1 · Cores 4–7 (64 HW Threads)')]),
-							E('div', { 'class': 'rnr-quad-sub rnr-mono' }, [_('RNR_QUAD1 0x82d09400 · L2 HASH FDB / 14-Check DoS Shield / IPTV M2U & VXLAN / 128-Slot RSS Q1')])
-						])
-					]),
-					quad1MetaSlot
-				]),
-				quad1Grid
-			])
-		]);
 		var appStatsSlot = E('div', {});
-		var diagSlot = E('div', {});
 
 		function showGlobalMsg(text, tone) {
-			dom.content(msgSlot, text ? notice(text, tone) : '');
-		}
-
-		function confirmModal(title, desc, confirmLabel, kind, onConfirm) {
-			var okBtn = button(confirmLabel, {
-				kind: kind || 'danger',
-				onClick: function () {
-					ui.hideModal();
-					onConfirm();
-				}
-			});
-			ui.showModal(title, [
-				E('div', { 'class': 'rnr-modal-body' }, [
-					E('p', { style: 'margin:0;font-size:13px;color:var(--rnr-text-2);line-height:1.55' }, [desc]),
-					E('div', { 'class': 'rnr-modal-actions' }, [
-						button(_('Cancel'), { onClick: ui.hideModal }),
-						okBtn
-					])
-				])
-			]);
+			dom.content(msgSlot, text ? rui.notice(text, tone) : '');
 		}
 
 		function setCardMsg(st, text, tone) {
-			if (st.msgTimer) {
-				clearTimeout(st.msgTimer);
-				st.msgTimer = null;
-			}
+			if (st.msgTimer) { clearTimeout(st.msgTimer); st.msgTimer = null; }
 			if (!text) {
 				st.msg.textContent = '';
 				st.msg.removeAttribute('title');
@@ -829,80 +277,175 @@ return view.extend({
 			st.powerBtn.disabled = busy || isCore0;
 		}
 
-		/* Sleep Idle Cores header action */
-		var sleepBtn = button(_('Sleep Idle Cores'), {
+		/* 1. Persistent Header (built ONCE, pills updated in-place) */
+		var hdrSub = E('p', { 'class': 'rnr-subtitle' }, [
+			_('%s XRDP %s · 2 Quads × 4 Cores × 16 HW Threads (128 Contexts)').format('BCM68560_B1', 'Runner GEN4 v41')
+		]);
+		var hdrPillCores = rui.pill(_('2×Quad · 0 / 8 Cores'), 'warn');
+		var hdrPillThr = rui.pill(_('Bound 0 / 128 Threads'), 'accent');
+		var hdrPillClk = rui.pill('1400 MHz', 'ok');
+		var hdrPillTemp = rui.pill('', 'ok');
+		hdrPillTemp.style.display = 'none';
+
+		var sleepBtn = rui.button(_('Sleep Idle Cores'), {
 			icon: 'power',
 			onClick: function () {
-				confirmModal(
+				rui.confirmModal(
 					_('Sleep Idle Cores'),
 					_('Halt all idle Runner worker cores (Cores 1–7) that are not actively serving a role? Core 0 fastpath stays protected.'),
-					_('Sleep Now'),
-					'danger',
-					function () {
-						sleepBtn.disabled = true;
-						showGlobalMsg(_('Putting idle Runner cores to sleep…'), '');
-						callSafe(callSleepIdleCores).then(function (r) {
-							sleepBtn.disabled = false;
-							if (r && r.ok) {
-								var cnt = r.count != null ? r.count : (Array.isArray(r.halted) ? r.halted.length : 0);
-								showGlobalMsg(cnt > 0
-									? _('%d idle Runner core(s) halted cleanly').format(cnt)
-									: _('No active idle worker core needed halting'), 'ok');
-							} else {
-								showGlobalMsg((r && (r.error || r.__rpcError)) || _('Failed to sleep idle cores'), 'err');
-							}
-							refresh();
-						});
-					}
-				);
+					{ confirmLabel: _('Sleep Now'), danger: true }
+				).then(function (ok) {
+					if (!ok) return;
+					sleepBtn.disabled = true;
+					showGlobalMsg(_('Putting idle Runner cores to sleep…'), '');
+					rui.callSafe(rui.callSleepIdleCores).then(function (r) {
+						sleepBtn.disabled = false;
+						if (r && r.ok) {
+							var cnt = r.count != null ? r.count : (Array.isArray(r.halted) ? r.halted.length : 0);
+							showGlobalMsg(cnt > 0
+								? _('%d idle Runner core(s) halted cleanly').format(cnt)
+								: _('No active idle worker core needed halting'), 'ok');
+						} else {
+							showGlobalMsg((r && (r.error || r.__rpcError)) || _('Failed to sleep idle cores'), 'err');
+						}
+						refresh();
+					});
+				});
 			}
 		});
 
-		/* 1. Clean Broadcom XRDP Header */
-		function renderHeader(res, cluster) {
-			var th = (res && res.sys && res.sys.thermals) || {};
-			var badges = [
-				pill(_('2×Quad · %d / %d Cores').format(cluster.cores_online, cluster.cores_total),
-					cluster.cores_online > 0 ? 'ok' : 'warn'),
-				pill(_('Bound %d / %d Threads').format(cluster.threads_bound, cluster.threads_total), 'accent'),
-				pill(String(cluster.clock_mhz) + ' MHz', 'ok')
-			];
-			if (th.die_temp_c != null)
-				badges.push(pill(_('SoC Die') + ' ' + th.die_temp_c.toFixed(1) + ' °C',
-					th.die_temp_c >= 90 ? 'err' : (th.die_temp_c >= 75 ? 'warn' : 'ok')));
+		var headerEl = E('div', { 'class': 'rnr-header' }, [
+			E('div', { 'class': 'rnr-header-main' }, [
+				E('div', { 'class': 'rnr-header-icon' }, [rui.icon('cpu', 18)]),
+				E('div', { 'class': 'rnr-stack', style: 'gap:0' }, [
+					E('h2', { 'class': 'rnr-title vt-repeat' }, [_('Runner Coprocessor')]),
+					hdrSub
+				])
+			]),
+			E('div', { 'class': 'rnr-header-meta' }, [
+				hdrPillCores, hdrPillThr, hdrPillClk, hdrPillTemp,
+				sleepBtn,
+				rui.button(_('Refresh'), { icon: 'refresh', onClick: refresh })
+			])
+		]);
 
-			dom.content(headerSlot, E('div', { 'class': 'rnr-header' }, [
-				E('div', { 'class': 'rnr-header-main' }, [
-					E('div', { 'class': 'rnr-header-icon' }, [icon('cpu', 18)]),
-					E('div', { 'class': 'rnr-stack', style: 'gap:0' }, [
-						E('h2', { 'class': 'rnr-title vt-repeat' }, [_('Runner Coprocessor')]),
-						E('p', { 'class': 'rnr-subtitle' }, [
-							_('%s XRDP %s · 2 Quads × 4 Cores × 16 HW Threads (128 Contexts)').format(cluster.soc, cluster.arch)
-						])
-					])
-				]),
-				E('div', { 'class': 'rnr-header-meta' }, badges.concat([
-					sleepBtn,
-					button(_('Refresh'), { icon: 'refresh', onClick: refresh })
-				]))
-			]));
+		function updateHeader(res, cluster) {
+			var th = (res && res.sys && res.sys.thermals) || {};
+			hdrSub.textContent = _('%s XRDP %s · 2 Quads × 4 Cores × 16 HW Threads (128 Contexts)').format(cluster.soc, cluster.arch);
+			rui.updatePill(hdrPillCores, _('2×Quad · %d / %d Cores').format(cluster.cores_online, cluster.cores_total),
+				cluster.cores_online > 0 ? 'ok' : 'warn');
+			rui.updatePill(hdrPillThr, _('Bound %d / %d Threads').format(cluster.threads_bound, cluster.threads_total), 'accent');
+			rui.updatePill(hdrPillClk, String(cluster.clock_mhz) + ' MHz', 'ok');
+			if (th.die_temp_c != null) {
+				hdrPillTemp.style.display = '';
+				rui.updatePill(hdrPillTemp, _('SoC Die') + ' ' + th.die_temp_c.toFixed(1) + ' °C', rui.tempTone(th.die_temp_c));
+			} else {
+				hdrPillTemp.style.display = 'none';
+			}
 		}
+
+		/* 2. Persistent 4 KPI Cards (built ONCE, values/subs updated via .textContent) */
+		function makeLiveKpi(label, iconName) {
+			var valEl = E('span', { 'class': 'rnr-kpi-val' }, ['—']);
+			var unitEl = E('span', { 'class': 'rnr-kpi-unit' }, ['']);
+			var subEl = E('span', {}, ['—']);
+			var el = E('div', { 'class': 'rnr-kpi' }, [
+				E('div', { 'class': 'rnr-kpi-top' }, [
+					E('span', { 'class': 'rnr-kpi-label' }, [label]),
+					E('span', { 'class': 'rnr-card-icon' }, [rui.icon(iconName, 15)])
+				]),
+				E('div', { 'class': 'rnr-kpi-val-row' }, [valEl, unitEl]),
+				E('div', { 'class': 'rnr-kpi-sub' }, [subEl])
+			]);
+			return { el: el, val: valEl, unit: unitEl, sub: subEl };
+		}
+
+		var kpiCores = makeLiveKpi(_('Dual-Quad Online Cores'), 'cpu');
+		var kpiThr = makeLiveKpi(_('128 HW Thread Contexts'), 'layers');
+		var kpiMem = makeLiveKpi(_('On-Chip + DDR3 HW Pools'), 'server');
+		var kpiLoad = makeLiveKpi(_('HW Profiler Avg Load'), 'activity');
+		var kpiEl = E('div', { 'class': 'rnr-grid rnr-grid-4' }, [
+			kpiCores.el, kpiThr.el, kpiMem.el, kpiLoad.el
+		]);
+
+		function updateKpis(res, cluster, wdogOkCount, activeCount) {
+			var fp = (res && res.fastpath) || {};
+			var sbpm = (res && res.sbpm && res.sbpm.parsed) || {};
+			var glBac = rui.toNum(sbpm.gl_bac);
+			var hits = rui.toNum(fp.hits) || 0;
+			var miss = rui.toNum(fp.miss) || 0;
+			var hitRate = (hits + miss) > 0 ? ((hits / (hits + miss)) * 100).toFixed(1) + '%' : '—';
+			var denom = activeCount > 0 ? activeCount : cluster.cores_total;
+			var q0 = cluster.quads[0] || { cores_online: 0 };
+			var q1 = cluster.quads[1] || { cores_online: 0 };
+
+			kpiCores.val.textContent = String(cluster.cores_online);
+			kpiCores.unit.textContent = '/ ' + cluster.cores_total;
+			kpiCores.sub.textContent = _('Quad 0: %d/4 · Quad 1: %d/4 · %d MHz').format(q0.cores_online, q1.cores_online, cluster.clock_mhz);
+
+			kpiThr.val.textContent = String(cluster.threads_bound);
+			kpiThr.unit.textContent = '/ ' + cluster.threads_total;
+			kpiThr.sub.textContent = _('%d 0-Cycle Standby · %d BPCM Off · 16T/Core').format(cluster.threads_ready, cluster.threads_gated);
+
+			kpiMem.val.textContent = rui.fmtNum(cluster.sram_total_kb) + ' KiB';
+			kpiMem.unit.textContent = '';
+			kpiMem.sub.textContent = _('+32 MiB FPM DDR3 TX · SBPM Used %s').format(glBac !== null ? rui.fmtNum(glBac) : '—');
+
+			kpiLoad.val.textContent = cluster.avg_util_pct.toFixed(1) + '%';
+			kpiLoad.unit.textContent = '';
+			kpiLoad.sub.textContent = _('%d/%d Packet Engines Ready · Hit Rate %s').format(wdogOkCount, denom, hitRate);
+		}
+
+		/* 3. Persistent Quad Header Pills + Grids */
+		var q0PillOn = rui.pill(_('Online 0 / 4'), '');
+		var q0PillThr = rui.pill(_('Bound 0 / 64T'), 'accent');
+		var q0PillSram = rui.pill(_('Private SRAM 202 KiB'), '', { dot: false });
+		var q1PillOn = rui.pill(_('Online 0 / 4'), '');
+		var q1PillThr = rui.pill(_('Bound 0 / 64T'), 'accent');
+		var q1PillSram = rui.pill(_('Private SRAM 202 KiB'), '', { dot: false });
+		var quad0Grid = E('div', { 'class': 'rnr-grid rnr-grid-4' });
+		var quad1Grid = E('div', { 'class': 'rnr-grid rnr-grid-4' });
+
+		var quadsSlot = E('div', { 'class': 'rnr-stack', style: 'gap:16px' }, [
+			E('section', { 'class': 'rnr-quad-box' }, [
+				E('div', { 'class': 'rnr-quad-head' }, [
+					E('div', { 'class': 'rnr-card-title-wrap' }, [
+						E('span', { 'class': 'rnr-card-icon' }, [rui.icon('layers', 16)]),
+						E('div', {}, [
+							E('h3', { 'class': 'rnr-quad-title' }, [_('Runner Quad 0 · Cores 0–3 (64 HW Threads)')]),
+							E('div', { 'class': 'rnr-quad-sub rnr-mono' }, [_('RNR_QUAD0 0x82d08400 · Primary Packet Pipeline (NATC / TX Burst Pacer / L7 DPI / 128-Slot RX Q0)')])
+						])
+					]),
+					E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:wrap' }, [q0PillOn, q0PillThr, q0PillSram])
+				]),
+				quad0Grid
+			]),
+			E('section', { 'class': 'rnr-quad-box' }, [
+				E('div', { 'class': 'rnr-quad-head' }, [
+					E('div', { 'class': 'rnr-card-title-wrap' }, [
+						E('span', { 'class': 'rnr-card-icon' }, [rui.icon('layers', 16)]),
+						E('div', {}, [
+							E('h3', { 'class': 'rnr-quad-title' }, [_('Runner Quad 1 · Cores 4–7 (64 HW Threads)')]),
+							E('div', { 'class': 'rnr-quad-sub rnr-mono' }, [_('RNR_QUAD1 0x82d09400 · L2 HASH FDB / 14-Check DoS Shield / IPTV M2U & VXLAN / 128-Slot RSS Q1')])
+						])
+					]),
+					E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:wrap' }, [q1PillOn, q1PillThr, q1PillSram])
+				]),
+				quad1Grid
+			])
+		]);
 
 		function updateWatchdog(rec) {
 			var id = rec.id;
-			var pkts = isNum(rec.pkts) ? rec.pkts : 0;
+			var pkts = rui.isNum(rec.pkts) ? rec.pkts : 0;
 			if (!rec.online || !rec.clock_on) {
 				prevCoreHb[id] = null;
-				coreUnchanged[id] = 0;
 				return { state: 'off', pps: 0 };
 			}
 			var prev = prevCoreHb[id];
 			var delta = (prev != null && pkts >= prev) ? (pkts - prev) : 0;
 			var pps = Math.round(delta / POLL_SECONDS);
 			prevCoreHb[id] = pkts;
-			/* Packet-driven silicon engines sleep at 0% CPU between packets — only flag real HW faults.
-			 * Core 0 (txfull tail-drops), Core 1 (CNPL red drops), Core 4 (MAC spoof alerts),
-			 * and Core 5 (DoS mitigations) report normal datapath counters in rec.faults. */
 			if (id > 0 && rec.magic && rec.magic !== '0x42434d36' && rec.magic !== '0x00000000')
 				return { state: 'fault', pps: pps };
 			if (id !== 0 && id !== 1 && id !== 4 && id !== 5 && rec.faults > 0)
@@ -910,7 +453,7 @@ return view.extend({
 			return { state: delta > 0 ? 'active' : 'ready', pps: pps };
 		}
 
-		/* 3. Broadcom XRDP 2xQuad · 128-Thread Architecture & 3-Tier Memory Topology */
+		/* Topology Card */
 		function renderTopology(res, cluster, cores) {
 			var natc = (res && res.natc) || {};
 			var fp = (res && res.fastpath) || {};
@@ -919,8 +462,8 @@ return view.extend({
 			var ifaces = (res && res.unimac && Array.isArray(res.unimac.interfaces)) ? res.unimac.interfaces : [];
 			var upCount = ifaces.filter(function (i) { return !!(i && i.carrier); }).length;
 			var totalPorts = ifaces.length || 4;
-			var activeFlows = toNum(natc.active_flows) || 0;
-			var drops = (toNum(fp.txfull) || 0) + (toNum(qm.wred_drops) || 0) + (toNum(qm.fpm_congest_drops) || 0);
+			var activeFlows = rui.toNum(natc.active_flows) || 0;
+			var drops = (rui.toNum(fp.txfull) || 0) + (rui.toNum(qm.wred_drops) || 0) + (rui.toNum(qm.fpm_congest_drops) || 0);
 
 			var flowNodes = [
 				{
@@ -953,8 +496,7 @@ return view.extend({
 				}
 			];
 
-			/* Clean 2xQuad 128-Thread Allocation Summary (smooth continuous bars + active thread chips, zero grid clutter) */
-			function buildQuadSummary(qIdx, titleTxt, qCores) {
+			function buildQuadSummary(titleTxt, qCores) {
 				var qOnline = qCores.filter(function (c) { return c.online; }).length;
 				var qBound = qCores.reduce(function (a, c) { return a + (c.threads_bound || 0); }, 0);
 				var qReady = qCores.reduce(function (a, c) { return a + (c.powered ? (16 - (c.threads_bound || 0)) : 0); }, 0);
@@ -973,10 +515,7 @@ return view.extend({
 					return E('span', {
 						'class': 'rnr-qsum-chip' + (!c.powered ? ' is-off' : ''),
 						title: _('Core %d · %s · %d/16 HW Threads Bound').format(c.id, roleLabel(c.role_id, c.role), c.threads_bound || 0)
-					}, [
-						dot(c.online ? 'ok' : ''),
-						document.createTextNode(txt)
-					]);
+					}, [rui.dot(c.online ? 'ok' : ''), document.createTextNode(txt)]);
 				});
 
 				return E('div', { 'class': 'rnr-qsum-card' }, [
@@ -994,15 +533,10 @@ return view.extend({
 				]);
 			}
 
-			var quadSummaryBox = E('div', { 'class': 'rnr-qsum-grid' }, [
-				buildQuadSummary(0, 'Quad 0 · 0x82d08400 (64T)', cores.slice(0, 4)),
-				buildQuadSummary(1, 'Quad 1 · 0x82d09400 (64T)', cores.slice(4, 8))
-			]);
-
 			var memSegs = [
 				{ label: 'SBPM PSRAM (0x82600000)', value: cluster.sram_psram_kb, text: '255.5 KiB', tone: 'accent' },
-				{ label: '8× IMEM (32K/Core)', value: cluster.sram_imem_kb, text: fmtNum(cluster.sram_imem_kb) + ' KiB', tone: 'ok' },
-				{ label: _('8× DMEM + CNTXT + PRED (18.5K/Core)'), value: cluster.sram_dmem_ctx_kb, text: fmtNum(cluster.sram_dmem_ctx_kb) + ' KiB', tone: 'warn', opacity: 0.85 }
+				{ label: '8× IMEM (32K/Core)', value: cluster.sram_imem_kb, text: rui.fmtNum(cluster.sram_imem_kb) + ' KiB', tone: 'ok' },
+				{ label: _('8× DMEM + CNTXT + PRED (18.5K/Core)'), value: cluster.sram_dmem_ctx_kb, text: rui.fmtNum(cluster.sram_dmem_ctx_kb) + ' KiB', tone: 'warn', opacity: 0.85 }
 			];
 
 			var memBox = E('div', {
@@ -1011,75 +545,34 @@ return view.extend({
 			}, [
 				E('div', { 'class': 'rnr-between', style: 'flex-wrap:wrap;gap:8px' }, [
 					E('span', { style: 'font-size:12px;font-weight:600;color:var(--rnr-text)' }, [
-						_('3-Tier Silicon Memory Hierarchy (%s KiB On-Chip + %d MiB FPM DDR3)').format(fmtNum(cluster.sram_total_kb), cluster.ddr_fpm_mb || 32)
+						_('3-Tier Silicon Memory Hierarchy (%s KiB On-Chip + %d MiB FPM DDR3)').format(rui.fmtNum(cluster.sram_total_kb), cluster.ddr_fpm_mb || 32)
 					]),
 					E('span', { 'class': 'rnr-mono', style: 'font-size:11.5px;color:var(--rnr-text-3)' }, [
-						_('NATC Cache Hits %s · Fastpath Hits %s · Drops %s').format(
-							fmtNum(ctrs0.cache_hit),
-							fmtNum(fp.hits),
-							fmtNum(drops)
-						)
+						_('NATC Cache Hits %s · Fastpath Hits %s · Drops %s').format(rui.fmtNum(ctrs0.cache_hit), rui.fmtNum(fp.hits), rui.fmtNum(drops))
 					])
 				]),
-				stackedBar(memSegs, cluster.sram_total_kb)
+				rui.stackedBar(memSegs, cluster.sram_total_kb, { legend: true })
 			]);
 
-			dom.content(topoSlot, card(_('Broadcom XRDP 2×Quad · 128-Thread Topology & Memory Hierarchy'), [
-				topologyFlow(flowNodes),
-				quadSummaryBox,
+			dom.content(topoSlot, rui.card(_('Broadcom XRDP 2×Quad · 128-Thread Topology & Memory Hierarchy'), [
+				rui.topologyFlow(flowNodes),
+				E('div', { 'class': 'rnr-qsum-grid' }, [
+					buildQuadSummary('Quad 0 · 0x82d08400 (64T)', cores.slice(0, 4)),
+					buildQuadSummary('Quad 1 · 0x82d09400 (64T)', cores.slice(4, 8))
+				]),
 				memBox
 			], { compact: true, icon: 'layers' }));
 		}
 
-		/* 4. Four Broadcom-Native KPI Summary Cards */
-		function renderKpis(res, cluster, wdogOkCount, activeCount) {
-			var fp = (res && res.fastpath) || {};
-			var sbpm = (res && res.sbpm && res.sbpm.parsed) || {};
-			var glBac = toNum(sbpm.gl_bac);
-			var hits = toNum(fp.hits) || 0;
-			var miss = toNum(fp.miss) || 0;
-			var hitRate = (hits + miss) > 0 ? ((hits / (hits + miss)) * 100).toFixed(1) + '%' : '—';
-			var denom = activeCount > 0 ? activeCount : cluster.cores_total;
-			var q0 = cluster.quads[0] || { cores_online: 0, cores_total: 4 };
-			var q1 = cluster.quads[1] || { cores_online: 0, cores_total: 4 };
-
-			dom.content(kpiSlot, E('div', { 'class': 'rnr-grid rnr-grid-4' }, [
-				kpiCard({
-					label: _('Dual-Quad Online Cores'),
-					value: cluster.cores_online,
-					unit: '/ ' + cluster.cores_total,
-					icon: 'cpu',
-					sub: _('Quad 0: %d/4 · Quad 1: %d/4 · %d MHz').format(q0.cores_online, q1.cores_online, cluster.clock_mhz)
-				}),
-				kpiCard({
-					label: _('128 HW Thread Contexts'),
-					value: cluster.threads_bound,
-					unit: '/ ' + cluster.threads_total,
-					icon: 'layers',
-					sub: _('%d 0-Cycle Standby · %d BPCM Off · 16T/Core').format(cluster.threads_ready, cluster.threads_gated)
-				}),
-				kpiCard({
-					label: _('On-Chip + DDR3 HW Pools'),
-					value: fmtNum(cluster.sram_total_kb) + ' KiB',
-					icon: 'server',
-					sub: _('+32 MiB FPM DDR3 TX · SBPM Used %s').format(glBac !== null ? fmtNum(glBac) : '—')
-				}),
-				kpiCard({
-					label: _('HW Profiler Avg Load'),
-					value: cluster.avg_util_pct.toFixed(1) + '%',
-					icon: 'activity',
-					sub: _('%d/%d Packet Engines Ready · Hit Rate %s').format(wdogOkCount, denom, hitRate)
-				})
-			]));
-		}
-
-		/* 4b. Cluster Scenario Profiles & On-Demand Core 7 Silicon Benchmark */
+		/* Cluster Profiles & Core 7 Silicon Bench (memoized — zero DOM rebuild on steady polls) */
 		function applyProfile(profId) {
 			if (profileBusy) return;
 			profileBusy = true;
+			lastProfSig = '';
 			showGlobalMsg(_('Switching cluster profile to %s…').format(profId), '');
-			callSafe(function () { return callSetProfile(profId); }).then(function (r) {
+			rui.callSafe(function () { return rui.callSetProfile(profId); }).then(function (r) {
 				profileBusy = false;
+				lastProfSig = '';
 				if (r && r.ok)
 					showGlobalMsg(_('Cluster profile switched to %s').format(profId), 'ok');
 				else
@@ -1091,10 +584,12 @@ return view.extend({
 		function triggerBench() {
 			if (benchBusy) return;
 			benchBusy = true;
+			lastProfSig = '';
 			showGlobalMsg(_('Waking Core 7 via BPCM and running silicon ALU + NATC benchmark…'), '');
-			if (lastRes) renderProfileBench(lastRes, normalizeCores(lastRes));
-			callSafe(function () { return callRunBench(7); }).then(function (r) {
+			if (lastRes) renderProfileBench(lastRes, lastCores);
+			rui.callSafe(function () { return rui.callRunBench(7); }).then(function (r) {
 				benchBusy = false;
+				lastProfSig = '';
 				if (r && r.ok)
 					showGlobalMsg(_('Core 7 silicon benchmark passed (auto-returned to BPCM sleep)'), 'ok');
 				else
@@ -1109,6 +604,11 @@ return view.extend({
 			var bench = (res && res.bench) || {};
 			var c0 = cores && cores[0];
 			var hwProfActive = !!(c0 && c0.hw_profiler);
+			var sig = [driverLoaded, curProf, profileBusy, benchBusy, hwProfActive,
+				bench.valid ? 1 : 0, bench.pass ? 1 : 0, bench.ts_ms || 0].join('|');
+			if (sig === lastProfSig)
+				return;
+			lastProfSig = sig;
 
 			var profDefs = [
 				{ id: 'balanced',    title: _('2.5G Balanced'),     desc: _('Cores 0–4 active (NATC + Burst Pacer/QoS + L7 DPI + 128-Slot RX Q0 + HASH FDB), Cores 5–7 BPCM off') },
@@ -1120,13 +620,13 @@ return view.extend({
 				var active = curProf === p.id;
 				return E('div', {
 					'class': 'rnr-feat-card',
-					style: active ? 'border-color:var(--rnr-accent);background:var(--rnr-accent-bg)' : ''
+					style: active ? 'border-color:var(--rnr-accent);background:var(--rnr-accent-soft)' : ''
 				}, [
 					E('div', { 'class': 'rnr-between', style: 'gap:8px' }, [
 						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [p.title]),
 						active
-							? pill(_('Active'), 'ok')
-							: button(_('Apply'), {
+							? rui.pill(_('Active'), 'ok')
+							: rui.button(_('Apply'), {
 								small: true,
 								disabled: !driverLoaded || profileBusy,
 								onClick: function () { applyProfile(p.id); }
@@ -1141,29 +641,29 @@ return view.extend({
 				var mpps1 = (bench.natc_kpps_1c / 1000).toFixed(2);
 				var mpps4 = ((bench.natc_kpps_1c * 4) / 1000).toFixed(2);
 				benchBody = E('div', { 'class': 'rnr-grid rnr-grid-4', style: 'gap:10px' }, [
-					kpiCard({
+					rui.kpiCard({
 						label: _('Core 7 ALU / Bitfield'),
-						value: fmtNum(bench.alu_mips),
+						value: rui.fmtNum(bench.alu_mips),
 						unit: 'MIPS',
-						sub: _('%s ops · %s µs').format(fmtNum(bench.alu_ops), fmtNum(bench.alu_us))
+						sub: _('%s ops · %s µs').format(rui.fmtNum(bench.alu_ops), rui.fmtNum(bench.alu_us))
 					}),
-					kpiCard({
+					rui.kpiCard({
 						label: _('NATC Dual-Stack Latency'),
-						value: fmtNum(bench.natc_ns),
+						value: rui.fmtNum(bench.natc_ns),
 						unit: _('ns/lkp'),
-						sub: _('%s lookups · %s faults').format(fmtNum(bench.natc_lookups), fmtNum(bench.faults))
+						sub: _('%s lookups · %s faults').format(rui.fmtNum(bench.natc_lookups), rui.fmtNum(bench.faults))
 					}),
-					kpiCard({
+					rui.kpiCard({
 						label: _('NATC Projected Rate'),
 						value: mpps1,
 						unit: 'Mpps',
 						sub: _('4-Core Pool ~%s Mpps').format(mpps4)
 					}),
-					kpiCard({
+					rui.kpiCard({
 						label: _('Silicon Proof'),
 						value: bench.pass ? _('PASS') : _('FAIL'),
-						badge: pill(_('Auto BPCM Off'), 'accent', { dot: false }),
-						sub: _('v4 %s · v6 %s · %s').format(fmtNum(bench.natc_v4_hits), fmtNum(bench.natc_v6_hits), bench.alu_csum || '—')
+						badge: rui.pill(_('Auto BPCM Off'), 'accent', { dot: false }),
+						sub: _('v4 %s · v6 %s · %s').format(rui.fmtNum(bench.natc_v4_hits), rui.fmtNum(bench.natc_v6_hits), bench.alu_csum || '—')
 					})
 				]);
 			} else {
@@ -1179,21 +679,17 @@ return view.extend({
 				E('div', { 'class': 'rnr-between', style: 'flex-wrap:wrap;gap:8px' }, [
 					E('div', { 'class': 'rnr-row', style: 'gap:8px;flex-wrap:wrap' }, [
 						E('span', { style: 'font-size:12.5px;font-weight:600;color:var(--rnr-text)' }, [_('Core 7 On-Demand Silicon Benchmark')]),
-						pill(hwProfActive ? _('HW Cycle Profiler Active') : _('HW Profiler Standby'), hwProfActive ? 'ok' : '')
+						rui.pill(hwProfActive ? _('HW Cycle Profiler Active') : _('HW Profiler Standby'), hwProfActive ? 'ok' : '')
 					]),
-					button(benchBusy ? _('Running…') : _('Run Core 7 Silicon Bench'), {
-						small: true,
-						icon: 'activity',
-						disabled: !driverLoaded || benchBusy,
-						onClick: triggerBench
+					rui.button(benchBusy ? _('Running…') : _('Run Core 7 Silicon Bench'), {
+						small: true, icon: 'activity', disabled: !driverLoaded || benchBusy, onClick: triggerBench
 					})
 				]),
 				benchBody
 			]);
 
-			dom.content(profileBenchSlot, card(_('Cluster Profiles & Core 7 Silicon Verification'), [
-				profBtns,
-				benchBar
+			dom.content(profileBenchSlot, rui.card(_('Cluster Profiles & Core 7 Silicon Verification'), [
+				profBtns, benchBar
 			], {
 				compact: true,
 				icon: 'cpu',
@@ -1201,34 +697,41 @@ return view.extend({
 			}));
 		}
 
-		/* 6. Quad-Grouped Runner Core Cards with Clean Thread Allocation Strip (built ONCE, updated in-place) */
+		/* 4. Persistent Runner Core Cards (built ONCE, 100% in-place updates on 3s poll!) */
 		function buildCoreCard(rec) {
-			var st = {
-				id: rec.id,
-				selectDirty: false,
-				busy: false,
-				lastRec: null
-			};
+			var st = { id: rec.id, selectDirty: false, busy: false, lastRec: null, lastThrSig: '' };
 
-			st.rolePillSlot = E('span', {});
-			st.stateRow = E('div', { 'class': 'rnr-row', style: 'gap:5px;flex-wrap:nowrap;overflow:hidden' });
+			st.rolePill = rui.pill('', '');
+			st.statePill = rui.pill('', '');
+			st.schPill = rui.pill('', '', { dot: false, title: _('Hardware Scheduler Policy (RNR_SCH_CFG)') });
+			st.pcPill = rui.pill('', '', { dot: false, title: _('Current HW Thread & Program Counter (RNR_PC_STS)') });
 			st.thrChips = E('div', { 'class': 'rnr-thr-chips' });
-			st.thrMeta = E('span', { 'class': 'rnr-mono', style: 'font-size:10.5px;color:var(--rnr-text-3);white-space:nowrap;flex-shrink:0' }, '0/16');
-			st.thrBarFill = E('div', { 'class': 'rnr-thr-bar-fill', style: 'width:0%' });
+			st.thrMeta = E('span', { 'class': 'rnr-mono', style: 'font-size:10.5px;color:var(--rnr-text-3);white-space:nowrap;flex-shrink:0' }, ['0 / 16T']);
+			st.thrBarFill = E('div', { 'class': 'rnr-thr-bar-fill', style: 'transform:scaleX(0)' });
 			st.thrWrap = E('div', { 'class': 'rnr-thr-strip' }, [
-				E('div', { 'class': 'rnr-thr-top' }, [
-					st.thrChips,
-					st.thrMeta
-				]),
+				E('div', { 'class': 'rnr-thr-top' }, [st.thrChips, st.thrMeta]),
 				E('div', { 'class': 'rnr-thr-bar', 'aria-hidden': 'true' }, [st.thrBarFill])
 			]);
-			st.utilVal = E('span', { 'class': 'rnr-num', style: 'font-size:19px;font-weight:600;color:var(--rnr-text)' }, '—');
+			st.utilVal = E('span', { 'class': 'rnr-num', style: 'font-size:19px;font-weight:600;color:var(--rnr-text)' }, ['—']);
+			st.wdogDot = rui.dot('');
+			st.wdogTxt = document.createTextNode(_('Stopped'));
 			st.wdogStatus = E('span', {
 				'class': 'rnr-row',
 				style: 'gap:5px;flex-wrap:nowrap;font-size:11px;font-weight:500;white-space:nowrap;cursor:help;color:var(--rnr-text-3)'
-			});
-			st.sparkSlot = E('div', {});
-			st.kvSlot = E('div', {});
+			}, [st.wdogDot, st.wdogTxt]);
+
+			st.spark = rui.createSparkline({ height: 36, min: 0, max: 100, color: 'var(--rnr-accent)' });
+
+			var sramTip = _('Private Split SRAM: 32 KiB IMEM + 16 KiB DMEM + 1.5 KiB CNTXT (16×96B) + 1 KiB PRED = 50.5 KiB');
+			st.kvPkts = E('span', { 'class': 'rnr-kv-val rnr-num' }, ['—']);
+			st.kvFaultKey = E('span', { 'class': 'rnr-kv-key' }, [_('Stalls / Faults')]);
+			st.kvFaultVal = E('span', { 'class': 'rnr-kv-val rnr-num', style: 'cursor:help' }, ['0 / 0']);
+			st.kvAppVal = E('span', { 'class': 'rnr-kv-val rnr-mono', title: sramTip, style: 'cursor:help' }, ['—']);
+			var kvEl = E('div', { 'class': 'rnr-kv' }, [
+				E('div', { 'class': 'rnr-kv-row' }, [E('span', { 'class': 'rnr-kv-key' }, [_('Packets')]), st.kvPkts]),
+				E('div', { 'class': 'rnr-kv-row' }, [st.kvFaultKey, st.kvFaultVal]),
+				E('div', { 'class': 'rnr-kv-row' }, [E('span', { 'class': 'rnr-kv-key' }, [_('Microcode')]), st.kvAppVal])
+			]);
 			st.msg = E('div', { 'class': 'rnr-core-msg', style: 'display:none' });
 
 			var roleOpts = coreRoleOptions(rec.id);
@@ -1242,14 +745,14 @@ return view.extend({
 					st.applyBtn.classList.toggle('rnr-btn-primary', dirty);
 			});
 
-			st.applyBtn = button(_('Apply'), {
+			st.applyBtn = rui.button(_('Apply'), {
 				small: true,
 				onClick: function () {
 					if (st.busy) return;
 					var role = st.select.value;
 					setBusy(st, true);
 					setCardMsg(st, _('Applying role…'), '');
-					callSafe(function () { return callSetCoreRole(st.id, role); }).then(function (r) {
+					rui.callSafe(function () { return rui.callSetCoreRole(st.id, role); }).then(function (r) {
 						setBusy(st, false);
 						if (r && r.ok) {
 							st.selectDirty = false;
@@ -1264,113 +767,108 @@ return view.extend({
 				}
 			});
 
-			st.resetBtn = button(_('Reset'), {
-				small: true,
-				icon: 'refresh',
-				disabled: rec.id === 0,
+			st.resetBtn = rui.button(_('Reset'), {
+				small: true, icon: 'refresh', disabled: rec.id === 0,
 				title: rec.id === 0 ? _('Core 0 fastpath is protected') : _('Reset Runner core'),
 				onClick: function () {
 					if (st.busy || st.id === 0) return;
-					confirmModal(
+					rui.confirmModal(
 						_('Reset Core %d').format(st.id),
 						_('Reset Runner Core %d now? Its current worker microcode will re-initialize.').format(st.id),
-						_('Reset'),
-						'danger',
-						function () {
-							setBusy(st, true);
-							setCardMsg(st, _('Resetting core…'), '');
-							callSafe(function () { return callCoreAction(st.id, 'reset'); }).then(function (r) {
-								setBusy(st, false);
-								if (r && r.ok) {
-									prevCoreHb[st.id] = null;
-									coreUnchanged[st.id] = 0;
-									setCardMsg(st, _('Core reset completed'), 'ok');
-									refresh();
-								} else {
-									setCardMsg(st, (r && (r.error || r.__rpcError)) || _('Reset failed'), 'err');
-								}
-							});
-						}
-					);
+						{ confirmLabel: _('Reset'), danger: true }
+					).then(function (ok) {
+						if (!ok) return;
+						setBusy(st, true);
+						setCardMsg(st, _('Resetting core…'), '');
+						rui.callSafe(function () { return rui.callCoreAction(st.id, 'reset'); }).then(function (r) {
+							setBusy(st, false);
+							if (r && r.ok) {
+								prevCoreHb[st.id] = null;
+								setCardMsg(st, _('Core reset completed'), 'ok');
+								refresh();
+							} else {
+								setCardMsg(st, (r && (r.error || r.__rpcError)) || _('Reset failed'), 'err');
+							}
+						});
+					});
 				}
 			});
 
-			st.testBtn = button(_('Self-Test'), {
-				small: true,
-				icon: 'activity',
-				disabled: rec.id === 0,
+			st.testBtn = rui.button(_('Self-Test'), {
+				small: true, icon: 'activity', disabled: rec.id === 0,
 				title: rec.id === 0 ? _('Use NATC Hardware Self-Test for Core 0') : _('Run worker core self-test'),
 				onClick: function () {
 					if (st.busy || st.id === 0) return;
-					confirmModal(
+					rui.confirmModal(
 						_('Core %d Self-Test').format(st.id),
 						_('Run pure-source ALU & heartbeat verification on Runner Core %d?').format(st.id),
-						_('Run Test'),
-						'primary',
-						function () {
-							setBusy(st, true);
-							setCardMsg(st, _('Running core self-test…'), '');
-							callSafe(function () { return callCoreAction(st.id, 'selftest'); }).then(function (r) {
-								setBusy(st, false);
-								if (r && r.ok && r.passed !== false) {
-									var parts = [];
-									if (r.exec_us != null) parts.push(r.exec_us + ' µs');
-									if (r.csum != null) parts.push(_('Checksum') + ' ' + fmtCompactHex(r.csum));
-									if (r.hb_delta != null) parts.push('HB +' + r.hb_delta);
-									setCardMsg(st, parts.length
-										? _('Self-test passed (%s)').format(parts.join(' · '))
-										: (r.output || _('Self-test passed')), 'ok');
-								} else {
-									setCardMsg(st, (r && (r.error || r.output || r.__rpcError)) || _('Self-test failed'), 'err');
-								}
-								refresh();
-							});
-						}
-					);
+						{ confirmLabel: _('Run Test'), danger: false }
+					).then(function (ok) {
+						if (!ok) return;
+						setBusy(st, true);
+						setCardMsg(st, _('Running core self-test…'), '');
+						rui.callSafe(function () { return rui.callCoreAction(st.id, 'selftest'); }).then(function (r) {
+							setBusy(st, false);
+							if (r && r.ok && r.passed !== false) {
+								var parts = [];
+								if (r.exec_us != null) parts.push(r.exec_us + ' µs');
+								if (r.csum != null) parts.push(_('Checksum') + ' ' + rui.fmtCompactHex(r.csum));
+								if (r.hb_delta != null) parts.push('HB +' + r.hb_delta);
+								setCardMsg(st, parts.length
+									? _('Self-test passed (%s)').format(parts.join(' · '))
+									: (r.output || _('Self-test passed')), 'ok');
+							} else {
+								setCardMsg(st, (r && (r.error || r.output || r.__rpcError)) || _('Self-test failed'), 'err');
+							}
+							refresh();
+						});
+					});
 				}
 			});
 
-			st.powerBtn = button(rec.id === 0 ? _('Protected') : _('Power On'), {
-				small: true,
-				icon: 'power',
-				disabled: rec.id === 0,
-				onClick: function () {
+			st.powerBtnTxt = document.createTextNode(rec.id === 0 ? _('Protected') : _('Power On'));
+			st.powerBtn = E('button', {
+				type: 'button',
+				'class': 'rnr-btn rnr-btn-sm',
+				disabled: rec.id === 0 ? 'disabled' : null,
+				click: function () {
 					if (st.busy || st.id === 0 || !st.lastRec) return;
 					var haltNow = !!st.lastRec.online;
 					var action = haltNow ? 'halt' : 'start';
-					confirmModal(
+					rui.confirmModal(
 						haltNow ? _('Sleep Core %d').format(st.id) : _('Start Core %d').format(st.id),
 						haltNow
 							? _('Halt Runner Core %d and put it into sleep state?').format(st.id)
 							: _('Wake and start Runner Core %d with its assigned microcode?').format(st.id),
-						haltNow ? _('Sleep') : _('Power On'),
-						haltNow ? 'danger' : 'primary',
-						function () {
-							setBusy(st, true);
-							setCardMsg(st, haltNow ? _('Halting core…') : _('Starting core…'), '');
-							callSafe(function () { return callCoreAction(st.id, action); }).then(function (r) {
-								setBusy(st, false);
-								if (r && r.ok) {
-									setCardMsg(st, haltNow ? _('Core halted') : _('Core started'), 'ok');
-									refresh();
-								} else {
-									setCardMsg(st, (r && (r.error || r.__rpcError)) || _('Action failed'), 'err');
-								}
-							});
-						}
-					);
+						{ confirmLabel: haltNow ? _('Sleep') : _('Power On'), danger: haltNow }
+					).then(function (ok) {
+						if (!ok) return;
+						setBusy(st, true);
+						setCardMsg(st, haltNow ? _('Halting core…') : _('Starting core…'), '');
+						rui.callSafe(function () { return rui.callCoreAction(st.id, action); }).then(function (r) {
+							setBusy(st, false);
+							if (r && r.ok) {
+								setCardMsg(st, haltNow ? _('Core halted') : _('Core started'), 'ok');
+								refresh();
+							} else {
+								setCardMsg(st, (r && (r.error || r.__rpcError)) || _('Action failed'), 'err');
+							}
+						});
+					});
 				}
-			});
+			}, [rui.icon('power', 13), st.powerBtnTxt]);
 
 			st.root = E('section', { 'class': 'rnr-card rnr-card-compact rnr-core-card' }, [
 				E('div', { 'class': 'rnr-card-head rnr-core-head' }, [
 					E('div', { 'class': 'rnr-card-title-wrap' }, [
-						E('span', { 'class': 'rnr-card-icon' }, [icon('cpu', 15)]),
+						E('span', { 'class': 'rnr-card-icon' }, [rui.icon('cpu', 15)]),
 						E('h3', { 'class': 'rnr-card-title rnr-num' }, [_('Core %d').format(rec.id)])
 					]),
-					st.rolePillSlot
+					E('span', {}, [st.rolePill])
 				]),
-				st.stateRow,
+				E('div', { 'class': 'rnr-row', style: 'gap:5px;flex-wrap:nowrap;overflow:hidden' }, [
+					st.statePill, st.schPill, st.pcPill
+				]),
 				st.thrWrap,
 				E('div', { 'class': 'rnr-stack', style: 'gap:3px' }, [
 					E('div', { 'class': 'rnr-between', style: 'gap:6px' }, [
@@ -1378,9 +876,9 @@ return view.extend({
 						st.wdogStatus
 					]),
 					st.utilVal,
-					st.sparkSlot
+					st.spark.el
 				]),
-				st.kvSlot,
+				kvEl,
 				E('div', { 'class': 'rnr-stack rnr-core-ctl', style: 'gap:8px' }, [
 					E('div', { 'class': 'rnr-row', style: 'flex-wrap:nowrap' }, [st.select, st.applyBtn]),
 					E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:nowrap' }, [st.resetBtn, st.testBtn, st.powerBtn])
@@ -1396,108 +894,103 @@ return view.extend({
 			st.lastRec = rec;
 			var isActiveRole = rec.online && rec.role_id !== 'idle';
 			var roleTxt = roleLabel(rec.role_id, rec.role);
-			dom.content(st.rolePillSlot, pill(roleTxt, isActiveRole ? 'accent' : '', { title: roleTxt }));
+			rui.updatePill(st.rolePill, roleTxt, isActiveRole ? 'accent' : '', roleTxt);
 
 			var isBpcmOff = rec.id > 0 && rec.powered === false;
 			var schTxt = rec.powered ? (rec.sch_name || '16SP') : _('Zero Leakage');
 			var pcTxt = rec.online ? ('PC ' + (rec.pc || '0x0000')) : (isBpcmOff ? _('Gated') : _('Halted'));
-			dom.content(st.stateRow, [
-				pill(rec.online ? _('Online') : (isBpcmOff ? _('BPCM Off') : _('Offline')), rec.online ? 'ok' : (isBpcmOff ? 'accent' : '')),
-				pill(schTxt, rec.online ? 'accent' : '', { dot: false, title: _('Hardware Scheduler Policy (RNR_SCH_CFG)') }),
-				pill(pcTxt, '', { dot: false, title: _('Current HW Thread & Program Counter (RNR_PC_STS)') })
-			]);
+			rui.updatePill(st.statePill, rec.online ? _('Online') : (isBpcmOff ? _('BPCM Off') : _('Offline')),
+				rec.online ? 'ok' : (isBpcmOff ? 'accent' : ''));
+			rui.updatePill(st.schPill, schTxt, rec.online ? 'accent' : '');
+			rui.updatePill(st.pcPill, pcTxt, '');
 
-			/* Update clean single-line HW thread allocation strip (active tags + standby count + smooth 3px bar) */
+			/* Update thread strip only when thread signature changes (GPU scaleX bar) */
 			var tb = rec.threads_bound || 0;
-			var chipNodes = [];
-			if (!rec.powered) {
-				chipNodes.push(E('span', { 'class': 'rnr-thr-rest' }, [_('16 HW Threads Gated')]));
-				st.thrMeta.textContent = '0 / 16T';
-				st.thrBarFill.style.width = '0%';
-			} else {
-				for (var t = 0; t < 16; t++) {
-					if ((rec.tmask || 0) & (1 << t)) {
-						var isRun = rec.online && (t === (rec.thr || 0) || (rec.id === 0 && t === 0));
-						chipNodes.push(E('span', {
-							'class': 'rnr-thr-tag ' + (isRun ? 'is-run' : 'is-bound'),
-							title: threadTaskDesc(rec, t)
-						}, ['T' + t]));
+			var thrSig = (rec.powered ? 1 : 0) + '|' + (rec.online ? 1 : 0) + '|' + (rec.tmask || 0) + '|' + (rec.thr || 0) + '|' + tb + '|' + rec.role_id;
+			if (thrSig !== st.lastThrSig) {
+				st.lastThrSig = thrSig;
+				var chipNodes = [];
+				if (!rec.powered) {
+					chipNodes.push(E('span', { 'class': 'rnr-thr-rest' }, [_('16 HW Threads Gated')]));
+					st.thrMeta.textContent = '0 / 16T';
+					st.thrBarFill.style.transform = 'scaleX(0)';
+				} else {
+					for (var t = 0; t < 16; t++) {
+						if ((rec.tmask || 0) & (1 << t)) {
+							var isRun = rec.online && (t === (rec.thr || 0) || (rec.id === 0 && t === 0));
+							chipNodes.push(E('span', {
+								'class': 'rnr-thr-tag ' + (isRun ? 'is-run' : 'is-bound'),
+								title: threadTaskDesc(rec, t)
+							}, ['T' + t]));
+						}
 					}
+					var freeCnt = Math.max(0, 16 - tb);
+					chipNodes.push(E('span', {
+						'class': 'rnr-thr-rest',
+						title: _('%d standby 96B CNTXT hardware slots ready for zero-cycle switch').format(freeCnt)
+					}, [_('+%d standby').format(freeCnt)]));
+					st.thrMeta.textContent = tb + ' / 16T';
+					var frac = Math.max(tb > 0 ? 0.08 : 0, tb / 16);
+					st.thrBarFill.style.transform = 'scaleX(' + frac.toFixed(4) + ')';
 				}
-				var freeCnt = Math.max(0, 16 - tb);
-				chipNodes.push(E('span', {
-					'class': 'rnr-thr-rest',
-					title: _('%d standby 96B CNTXT hardware slots ready for zero-cycle switch').format(freeCnt)
-				}, [_('+%d standby').format(freeCnt)]));
-				st.thrMeta.textContent = tb + ' / 16T';
-				st.thrBarFill.style.width = Math.max(tb > 0 ? 8 : 0, (tb / 16) * 100).toFixed(1) + '%';
+				dom.content(st.thrChips, chipNodes);
 			}
-			dom.content(st.thrChips, chipNodes);
 
 			var utilPct = meta ? meta.utilPct : rec.util_pct;
 			var wdogState = meta ? meta.wdogState : 'off';
 			var pps = meta ? (meta.pps || 0) : 0;
-			var pkts = rec.pkts;
 
-			if (!rec.online || !rec.clock_on) {
+			if (!rec.online || !rec.clock_on || utilPct == null) {
 				st.utilVal.textContent = '—';
 				st.utilVal.style.color = 'var(--rnr-text-3)';
-			} else if (utilPct != null) {
+			} else {
 				st.utilVal.textContent = utilPct.toFixed(1) + '%';
 				st.utilVal.style.color = 'var(--rnr-text)';
-			} else {
-				st.utilVal.textContent = '—';
-				st.utilVal.style.color = 'var(--rnr-text-3)';
 			}
 
-			st.wdogStatus.setAttribute('title', _('Packets handled: %s').format(pkts != null ? fmtNum(pkts) : '—'));
+			st.wdogStatus.setAttribute('title', _('Packets handled: %s').format(rec.pkts != null ? rui.fmtNum(rec.pkts) : '—'));
 			if (wdogState === 'active') {
 				st.wdogStatus.style.color = 'var(--rnr-ok)';
-				dom.content(st.wdogStatus, [dot('ok'), document.createTextNode(
-					pps > 0 ? _('Processing · +%s/s').format(fmtNum(pps)) : _('Processing')
-				)]);
+				st.wdogDot.className = 'rnr-dot rnr-dot-ok';
+				st.wdogTxt.textContent = pps > 0 ? _('Processing · +%s/s').format(rui.fmtNum(pps)) : _('Processing');
 			} else if (wdogState === 'ready') {
 				st.wdogStatus.style.color = 'var(--rnr-ok)';
-				dom.content(st.wdogStatus, [dot('ok'), document.createTextNode(_('Packet-Driven Ready'))]);
+				st.wdogDot.className = 'rnr-dot rnr-dot-ok';
+				st.wdogTxt.textContent = _('Packet-Driven Ready');
 			} else if (wdogState === 'fault') {
 				st.wdogStatus.style.color = 'var(--rnr-err)';
-				dom.content(st.wdogStatus, [dot('err'), document.createTextNode(_('Engine Fault'))]);
+				st.wdogDot.className = 'rnr-dot rnr-dot-err';
+				st.wdogTxt.textContent = _('Engine Fault');
 			} else {
 				st.wdogStatus.style.color = 'var(--rnr-text-3)';
-				dom.content(st.wdogStatus, [dot(''), document.createTextNode(_('Stopped'))]);
+				st.wdogDot.className = 'rnr-dot';
+				st.wdogTxt.textContent = _('Stopped');
 			}
 
 			var hist = coreUtilHistory[rec.id];
-			if (!Array.isArray(hist)) {
-				hist = [];
-				coreUtilHistory[rec.id] = hist;
-			}
+			if (!Array.isArray(hist)) { hist = []; coreUtilHistory[rec.id] = hist; }
 			hist.push(utilPct != null ? utilPct : 0);
 			if (hist.length > 18) hist.shift();
-			var sparkPts = hist.length >= 2 ? hist : [hist[0], hist[0]];
-
 			var strokeColor = wdogState === 'fault'
 				? 'var(--rnr-err)'
 				: (isActiveRole ? 'var(--rnr-accent)' : 'var(--rnr-text-3)');
-			dom.content(st.sparkSlot, sparkline(sparkPts, { color: strokeColor, height: 36, min: 0, max: 100 }));
+			st.spark.update(hist, strokeColor);
 
 			var faultLabel = rec.id === 0 ? _('Stalls / Tail-Drops')
 				: (rec.role_id === 'tx_qos_engine' ? _('Stalls / Red-Drops')
 				: (rec.role_id === 'hash_l2_fdb' ? _('Stalls / Spoof Alerts')
 				: (rec.role_id === 'dos_shield' ? _('Stalls / Mitigations')
 				: _('Stalls / Faults'))));
-
 			var stallTip = _('Pipeline Stalls (RNR_STALL_CNT1/2) · LD %s · ACC %s · IO %s · ST %s · JMP Miss %s').format(
-				fmtNum(rec.ld_stall || 0), fmtNum(rec.acc_stall || 0),
-				fmtNum(rec.ldio_stall || 0), fmtNum(rec.st_stall || 0),
-				fmtNum(rec.jmp_miss || 0));
-			var sramTip = _('Private Split SRAM: 32 KiB IMEM + 16 KiB DMEM + 1.5 KiB CNTXT (16×96B) + 1 KiB PRED = 50.5 KiB');
+				rui.fmtNum(rec.ld_stall || 0), rui.fmtNum(rec.acc_stall || 0),
+				rui.fmtNum(rec.ldio_stall || 0), rui.fmtNum(rec.st_stall || 0),
+				rui.fmtNum(rec.jmp_miss || 0));
 
-			dom.content(st.kvSlot, kvList([
-				[_('Packets'), fmtNum(rec.pkts), 'rnr-num'],
-				[faultLabel, E('span', { 'class': 'rnr-num', title: stallTip, style: 'cursor:help' }, [fmtNum(rec.stalls) + ' / ' + fmtNum(rec.faults)])],
-				[_('Microcode'), E('span', { 'class': 'rnr-mono', title: sramTip, style: 'cursor:help' }, [String(rec.app || '—')])]
-			]));
+			st.kvPkts.textContent = rui.fmtNum(rec.pkts);
+			st.kvFaultKey.textContent = faultLabel;
+			st.kvFaultVal.textContent = rui.fmtNum(rec.stalls) + ' / ' + rui.fmtNum(rec.faults);
+			st.kvFaultVal.setAttribute('title', stallTip);
+			st.kvAppVal.textContent = String(rec.app || '—');
 
 			if (!st.selectDirty && rec.role_id)
 				st.select.value = rec.role_id;
@@ -1506,8 +999,7 @@ return view.extend({
 			st.resetBtn.disabled = st.busy || isCore0;
 			st.testBtn.disabled = st.busy || isCore0;
 			st.powerBtn.disabled = st.busy || isCore0;
-			var pwrLabel = isCore0 ? _('Protected') : (rec.online ? _('Sleep') : _('Power On'));
-			dom.content(st.powerBtn, [icon('power', 13), document.createTextNode(pwrLabel)]);
+			st.powerBtnTxt.textContent = isCore0 ? _('Protected') : (rec.online ? _('Sleep') : _('Power On'));
 			st.powerBtn.setAttribute('title', isCore0
 				? _('Core 0 NATC fastpath cannot be halted')
 				: (rec.online ? _('Halt worker core') : _('Start worker core')));
@@ -1518,37 +1010,30 @@ return view.extend({
 			if (key !== lastKey) {
 				lastKey = key;
 				cards = {};
-				dom.content(quad0Grid, cores.slice(0, 4).map(function (c) { return buildCoreCard(c); }));
-				dom.content(quad1Grid, cores.slice(4, 8).map(function (c) { return buildCoreCard(c); }));
+				dom.content(quad0Grid, cores.slice(0, 4).map(buildCoreCard));
+				dom.content(quad1Grid, cores.slice(4, 8).map(buildCoreCard));
 			}
 			cores.forEach(function (c) {
 				if (cards[c.id]) updateCoreCard(cards[c.id], c, coreMeta[c.id]);
 			});
 			var q0 = (cluster && cluster.quads && cluster.quads[0]) || { cores_online: 0, threads_bound: 0 };
 			var q1 = (cluster && cluster.quads && cluster.quads[1]) || { cores_online: 0, threads_bound: 0 };
-			dom.content(quad0MetaSlot, [
-				pill(_('Online %d / 4').format(q0.cores_online || 0), (q0.cores_online || 0) > 0 ? 'ok' : ''),
-				pill(_('Bound %d / 64T').format(q0.threads_bound || 0), 'accent'),
-				pill(_('Private SRAM 202 KiB'), '', { dot: false })
-			]);
-			dom.content(quad1MetaSlot, [
-				pill(_('Online %d / 4').format(q1.cores_online || 0), (q1.cores_online || 0) > 0 ? 'ok' : ''),
-				pill(_('Bound %d / 64T').format(q1.threads_bound || 0), (q1.threads_bound || 0) > 0 ? 'accent' : ''),
-				pill(_('Private SRAM 202 KiB'), '', { dot: false })
-			]);
+			rui.updatePill(q0PillOn, _('Online %d / 4').format(q0.cores_online || 0), (q0.cores_online || 0) > 0 ? 'ok' : '');
+			rui.updatePill(q0PillThr, _('Bound %d / 64T').format(q0.threads_bound || 0), 'accent');
+			rui.updatePill(q1PillOn, _('Online %d / 4').format(q1.cores_online || 0), (q1.cores_online || 0) > 0 ? 'ok' : '');
+			rui.updatePill(q1PillThr, _('Bound %d / 64T').format(q1.threads_bound || 0), 'accent');
 		}
 
-		/* 7. Pure 8-Core Runner Hardware Telemetry Table (no cross-domain business panels) */
+		/* 5. Hardware Telemetry Table */
 		function renderAppStats(res, cores) {
 			var fp = (res && res.fastpath) || {};
-
 			var rows = cores.map(function (c) {
 				var detail;
 				if (c.id === 0) {
 					detail = _('PC %s · v4 %s · v6 %s · TCAM %s · Freed %s').format(
 						c.pc || '0x0000',
-						fmtNum(fp.hits || 0), fmtNum(fp.v6_hits || 0),
-						fmtNum(fp.tcam_hits || 0), fmtNum(fp.freed || 0));
+						rui.fmtNum(fp.hits || 0), rui.fmtNum(fp.v6_hits || 0),
+						rui.fmtNum(fp.tcam_hits || 0), rui.fmtNum(fp.freed || 0));
 				} else if (c.powered === false) {
 					detail = _('BPCM power-gated OFF (zero leakage)');
 				} else if (!c.online) {
@@ -1556,9 +1041,9 @@ return view.extend({
 				} else {
 					detail = _('PC %s · LD %s · ACC %s · IO %s · ST %s · JMP %s').format(
 						c.pc || '0x0000',
-						fmtNum(c.ld_stall || 0), fmtNum(c.acc_stall || 0),
-						fmtNum(c.ldio_stall || 0), fmtNum(c.st_stall || 0),
-						fmtNum(c.jmp_miss || 0));
+						rui.fmtNum(c.ld_stall || 0), rui.fmtNum(c.acc_stall || 0),
+						rui.fmtNum(c.ldio_stall || 0), rui.fmtNum(c.st_stall || 0),
+						rui.fmtNum(c.jmp_miss || 0));
 				}
 				return [
 					'Q' + c.quad + ' · ' + _('Core %d').format(c.id),
@@ -1566,15 +1051,15 @@ return view.extend({
 					E('span', { 'class': 'rnr-mono', style: 'font-size:11.5px' }, [
 						c.powered ? ('%d/16 · %s · T%d'.format(c.threads_bound || 0, c.sch_name || '16SP', c.thr || 0)) : _('0/16 · BPCM Off')
 					]),
-					pill(c.online ? _('Active') : (c.powered === false ? _('BPCM Off') : _('Sleeping')), c.online ? 'ok' : ''),
-					fmtNum(c.pkts),
-					fmtNum(c.stalls) + ' / ' + fmtNum(c.faults),
+					rui.pill(c.online ? _('Active') : (c.powered === false ? _('BPCM Off') : _('Sleeping')), c.online ? 'ok' : ''),
+					rui.fmtNum(c.pkts),
+					rui.fmtNum(c.stalls) + ' / ' + rui.fmtNum(c.faults),
 					E('span', { 'class': 'rnr-mono', style: 'font-size:11.5px;color:var(--rnr-text-2);overflow-wrap:anywhere' }, [detail])
 				];
 			});
 
-			dom.content(appStatsSlot, card(_('Runner 2×Quad · 128-Thread Hardware Telemetry'), [
-				table([
+			dom.content(appStatsSlot, rui.card(_('Runner 2×Quad · 128-Thread Hardware Telemetry'), [
+				rui.table([
 					{ label: _('Quad / Core'), mono: true },
 					{ label: _('Role') },
 					{ label: _('Threads / Sched'), mono: true },
@@ -1590,64 +1075,70 @@ return view.extend({
 			}));
 		}
 
-		/* 10. Collapsible XRDP Registers & Diagnostic Telemetry Fold Drawer */
-		function renderDiagnostics(res, cores) {
-			var prevPre = diagSlot.querySelector ? diagSlot.querySelector('pre.rnr-pre') : null;
-			var prevScroll = prevPre ? prevPre.scrollTop : 0;
+		/* 6. Persistent Lazy Collapsible Diagnostics Drawer (ZERO JSON.stringify when closed!) */
+		var diagTableSlot = E('div', {});
+		var diagPre = E('pre', { 'class': 'rnr-pre' }, ['']);
+		var diagDlBtn = rui.button(_('Download JSON Snapshot'), {
+			small: true, icon: 'download',
+			onClick: function () {
+				var ts = new Date().toISOString().replace(/[:.]/g, '-');
+				rui.callSafe(function () { return rui.callStatus('all'); }).then(function (full) {
+					var payload = (full && !full.__rpcError) ? full : (lastRes || {});
+					rui.downloadJson({ captured_at: new Date().toISOString(), status: payload }, 'bcm6856-rnr-' + ts + '.json');
+				});
+			}
+		});
+		var diagFold = rui.fold(_('XRDP Registers & Diagnostic Telemetry'), 'bcm_rnr_diag', [
+			E('div', { 'class': 'rnr-stack' }, [
+				diagTableSlot,
+				E('div', { 'class': 'rnr-between' }, [
+					E('span', { style: 'font-size:12px;color:var(--rnr-text-3)' }, [_('Full RPC JSON Telemetry Snapshot')]),
+					diagDlBtn
+				]),
+				diagPre
+			])
+		], { icon: 'terminal', defaultOpen: false });
 
-			var diagRows = cores.map(function (c) {
+		function renderDiagnostics(res, cores) {
+			if (!diagFold.open || !res)
+				return;
+			var diagRows = (cores || []).map(function (c) {
 				return [
 					_('Core %d').format(c.id),
 					roleLabel(c.role_id, c.role),
-					pill(c.online ? _('Online') : _('Offline'), c.online ? 'ok' : ''),
+					rui.pill(c.online ? _('Online') : _('Offline'), c.online ? 'ok' : ''),
 					c.util_pct != null ? (c.util_pct.toFixed(1) + '%') : '—',
-					fmtNum(c.pkts),
+					rui.fmtNum(c.pkts),
 					String(c.pc || '—') + ' / ' + String(c.ret || '—'),
-					fmtNum(c.stalls) + ' / ' + fmtNum(c.faults)
+					rui.fmtNum(c.stalls) + ' / ' + rui.fmtNum(c.faults)
 				];
 			});
-
-			var dlBtn = button(_('Download JSON Snapshot'), {
-				small: true,
-				icon: 'download',
-				onClick: function () {
-					var ts = new Date().toISOString().replace(/[:.]/g, '-');
-					downloadJson({ captured_at: new Date().toISOString(), status: res }, 'bcm6856-rnr-' + ts + '.json');
-				}
-			});
-
-			dom.content(diagSlot, fold(_('XRDP Registers & Diagnostic Telemetry'), 'bcm_rnr_diag', [
-				E('div', { 'class': 'rnr-stack' }, [
-					table([
-						{ label: _('Core'), mono: true },
-						{ label: _('Role') },
-						{ label: _('State') },
-						{ label: _('Core Load'), numeric: true },
-						{ label: _('Packets'), numeric: true },
-						{ label: _('PC / Ret'), mono: true },
-						{ label: _('Stalls / Faults'), numeric: true }
-					], diagRows, { emptyText: _('No core records reported.') }),
-					E('div', { 'class': 'rnr-between' }, [
-						E('span', { style: 'font-size:12px;color:var(--rnr-text-3)' }, [_('Full RPC JSON Telemetry Snapshot')]),
-						dlBtn
-					]),
-					E('pre', { 'class': 'rnr-pre' }, [JSON.stringify(res, null, 2)])
-				])
-			], { icon: 'terminal', defaultOpen: false }));
-
-			if (prevScroll > 0 && diagSlot.querySelector) {
-				var nextPre = diagSlot.querySelector('pre.rnr-pre');
-				if (nextPre) nextPre.scrollTop = prevScroll;
-			}
+			dom.content(diagTableSlot, rui.table([
+				{ label: _('Core'), mono: true },
+				{ label: _('Role') },
+				{ label: _('State') },
+				{ label: _('Core Load'), numeric: true },
+				{ label: _('Packets'), numeric: true },
+				{ label: _('PC / Ret'), mono: true },
+				{ label: _('Stalls / Faults'), numeric: true }
+			], diagRows, { emptyText: _('No core records reported.') }));
+			var prevScroll = diagPre.scrollTop || 0;
+			diagPre.textContent = JSON.stringify(res, null, 2);
+			if (prevScroll > 0) diagPre.scrollTop = prevScroll;
 		}
+
+		diagFold.addEventListener('toggle', function () {
+			if (diagFold.open && lastRes)
+				renderDiagnostics(lastRes, lastCores);
+		});
 
 		/* Master apply(res) */
 		function apply(res) {
 			if (!res || res.__rpcError) {
 				var emptyCores = normalizeCores({});
 				var emptyCluster = normalizeCluster({}, emptyCores);
-				renderHeader({}, emptyCluster);
-				dom.content(alertSlot, notice(
+				updateHeader({}, emptyCluster);
+				dom.content(alertSlot, rui.notice(
 					_('Unable to query luci.bcm6856-rnr RPC backend') + (res && res.__rpcError ? (': ' + res.__rpcError) : ''),
 					'err'
 				));
@@ -1655,13 +1146,13 @@ return view.extend({
 			}
 
 			lastRes = res;
-			if (!res.driver_loaded) {
-				dom.content(alertSlot, notice(_('bcm6856_natc kernel module is not loaded. Hardware offload telemetry and controls are unavailable.'), 'warn'));
-			} else {
+			if (!res.driver_loaded)
+				dom.content(alertSlot, rui.notice(_('bcm6856_natc kernel module is not loaded. Hardware offload telemetry and controls are unavailable.'), 'warn'));
+			else
 				dom.content(alertSlot, '');
-			}
 
 			var cores = normalizeCores(res);
+			lastCores = cores;
 			var cluster = normalizeCluster(res, cores);
 			var coreMeta = {};
 			var wdogOkCount = 0;
@@ -1674,9 +1165,9 @@ return view.extend({
 				coreMeta[c.id] = { wdogState: wd.state, pps: wd.pps, utilPct: c.util_pct };
 			});
 
-			renderHeader(res, cluster);
+			updateHeader(res, cluster);
 			renderTopology(res, cluster, cores);
-			renderKpis(res, cluster, wdogOkCount, activeCount);
+			updateKpis(res, cluster, wdogOkCount, activeCount);
 			renderProfileBench(res, cores);
 			ensureCards(cores, coreMeta, cluster);
 			renderAppStats(res, cores);
@@ -1684,11 +1175,9 @@ return view.extend({
 		}
 
 		function refresh() {
-			if (refreshInFlight)
-				return refreshInFlight;
-			refreshInFlight = callSafe(callStatus).then(function (res) {
-				if (res && !res.__rpcError)
-					cacheSet(CACHE_KEY, res);
+			if (refreshInFlight) return refreshInFlight;
+			refreshInFlight = rui.callSafe(function () { return rui.callStatus('dashboard'); }).then(function (res) {
+				if (res && !res.__rpcError) rui.cacheSetThrottled(CACHE_KEY, res, 15000);
 				apply(res);
 			}).finally(function () {
 				refreshInFlight = null;
@@ -1697,36 +1186,29 @@ return view.extend({
 		}
 
 		var pageRoot = E('div', { 'class': 'bcm-rnr-page' }, [
-			headerSlot,
+			headerEl,
 			alertSlot,
 			msgSlot,
 			topoSlot,
-			kpiSlot,
+			kpiEl,
 			profileBenchSlot,
 			quadsSlot,
 			appStatsSlot,
-			diagSlot
+			diagFold
 		]);
 
-		/* Render immediate cached state (if any) + start 3s live poll */
 		var initialCores = normalizeCores({});
-		renderHeader({}, normalizeCluster({}, initialCores));
-		var cached = cacheGet(CACHE_KEY, 300000);
-		if (cached) {
-			try { apply(cached); } catch (e) {}
-		}
+		updateHeader({}, normalizeCluster({}, initialCores));
+		var cached = rui.cacheGet(CACHE_KEY, 300000);
+		if (cached) { try { apply(cached); } catch (e) {} }
 		refresh();
 
 		function onVisChange() {
-			if (!document.hidden && pollFn)
-				refresh();
+			if (!document.hidden && pollFn) refresh();
 		}
 
 		function stopPoll() {
-			if (pollFn) {
-				try { poll.remove(pollFn); } catch (e) {}
-				pollFn = null;
-			}
+			if (pollFn) { try { poll.remove(pollFn); } catch (e) {} pollFn = null; }
 			if (typeof document !== 'undefined' && document.removeEventListener)
 				document.removeEventListener('visibilitychange', onVisChange);
 			if (typeof window !== 'undefined' && window.removeEventListener) {
@@ -1754,7 +1236,6 @@ return view.extend({
 			window.addEventListener('beforeunload', stopPoll, { once: true });
 		}
 
-		/* Expose apply for automated smoke tests without polluting production DOM */
 		pageRoot._apply = apply;
 		return pageRoot;
 	},

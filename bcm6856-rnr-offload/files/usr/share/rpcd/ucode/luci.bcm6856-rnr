@@ -7,8 +7,9 @@ import * as rnr from 'bcm6856.rnr';
 return {
 	'luci.bcm6856-rnr': {
 		status: {
-			call: function() {
-				return rnr.status();
+			args: { scope: '' },
+			call: function(req) {
+				return rnr.status(req.args ? req.args.scope : null);
 			}
 		},
 		set_enabled: {

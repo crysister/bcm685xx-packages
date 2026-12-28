@@ -203,6 +203,11 @@ body[data-theme="dark"] .bcmmw {
 	padding: 16px 18px;
 	box-shadow: var(--mw-shadow);
 	margin-bottom: 16px;
+	contain: layout style;
+}
+
+.bcmmw .mw-card.is-fullscreen-host {
+	contain: none;
 }
 
 .bcmmw .mw-kpi {
@@ -211,6 +216,7 @@ body[data-theme="dark"] .bcmmw {
 	border-radius: var(--mw-radius);
 	padding: 14px 16px;
 	box-shadow: var(--mw-shadow);
+	contain: layout style;
 }
 
 .bcmmw .mw-kpi-label {
@@ -288,7 +294,6 @@ body[data-theme="dark"] .bcmmw {
 	height: 100%;
 	border-radius: 999px;
 	background: var(--mw-accent-fill);
-	transition: width .25s ease;
 }
 
 .bcmmw .mw-bar-fill.is-warn { background: var(--mw-warn); }
@@ -701,7 +706,6 @@ body[data-theme="dark"] .bcmmw {
 .bcmmw .mw-ratio-fill {
 	height: 100%;
 	border-radius: 4px;
-	transition: width .3s ease;
 }
 
 .bcmmw .mw-ratio-fill.is-target {
@@ -752,14 +756,9 @@ body[data-theme="dark"] .bcmmw {
 	height: 100%;
 }
 
-@keyframes mw-flow-dash {
-	from { stroke-dashoffset: 24; }
-	to { stroke-dashoffset: 0; }
-}
-
 .bcmmw .mw-topo-flow-dash {
-	stroke-dasharray: 5 7;
-	animation: mw-flow-dash 1.25s linear infinite;
+	stroke-dasharray: 6 6;
+	stroke-linecap: round;
 	pointer-events: none;
 }
 
@@ -1086,7 +1085,7 @@ body[data-theme="dark"] .bcmmw {
 	line-height: 1.25;
 	white-space: nowrap;
 	box-shadow: none;
-	transition: background .16s ease, color .16s ease, box-shadow .16s ease;
+	transition: background-color .16s ease, color .16s ease;
 }
 
 .bcmmw .mw-mode-btn:hover:not(.is-active) {
@@ -1139,7 +1138,7 @@ body[data-theme="dark"] .bcmmw {
 	line-height: 1.45;
 	box-shadow: none;
 	user-select: none;
-	transition: border-color .16s ease, background .16s ease, transform .12s ease, box-shadow .16s ease;
+	transition: border-color .16s ease, background-color .16s ease, transform .12s ease;
 }
 
 .bcmmw .mw-scene-card:hover {
@@ -2234,14 +2233,14 @@ body[data-theme="dark"] .bcmmw {
 }
 
 .bcmmw .mw-tcn-flow-up {
-	stroke-dasharray: 4 7;
-	animation: mw-flow-dash 1.3s linear infinite;
+	stroke-dasharray: 5 5;
+	stroke-linecap: round;
 	pointer-events: none;
 }
 
 .bcmmw .mw-tcn-flow-sgd {
 	stroke-dasharray: 3 5;
-	animation: mw-flow-dash 2.2s linear infinite;
+	stroke-linecap: round;
 	pointer-events: none;
 }
 

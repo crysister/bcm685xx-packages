@@ -8,7 +8,17 @@
 'require bcm6856-rnr.ui as rui';
 
 var POLL_SECONDS = 3;
-var CACHE_KEY = 'bcm6856_accel_pipeline_v1';
+var CACHE_KEY = 'bcm6856_accel_pipeline_v2';
+
+var RATE_OPTS = [
+	{ v: 0, label: _('Unlimited') },
+	{ v: 50, label: '50 Mbps' },
+	{ v: 100, label: '100 Mbps' },
+	{ v: 200, label: '200 Mbps' },
+	{ v: 500, label: '500 Mbps' },
+	{ v: 1000, label: '1000 Mbps' },
+	{ v: 2000, label: '2000 Mbps' }
+];
 
 return view.extend({
 	load: function () {
@@ -24,9 +34,7 @@ return view.extend({
 		var msgSlot = E('div');
 		var portsSlot = E('div');
 		var enginesSlot = E('div');
-		var qosHashSlot = E('div');
 		var companionSlot = E('div');
-		var diagSlot = E('div');
 
 		var lastRes = null;
 		var qosBusy = false;
@@ -46,6 +54,7 @@ return view.extend({
 			if (qosBusy) return;
 			var cirKbps = Math.max(0, Math.round((Number(cirMbps) || 0) * 1000));
 			qosBusy = true;
+			syncQosDisabled();
 			flashMsg(cirKbps > 0
 				? _('Applying CNPL trTCM policer on %s (%d Mbps)…').format(ifname, Math.round(cirKbps / 1000))
 				: _('Removing CNPL policer on %s (Unlimited)…').format(ifname), '');
@@ -66,26 +75,26 @@ return view.extend({
 		function runCnplSelftest() {
 			if (cnplTestBusy) return;
 			cnplTestBusy = true;
-			if (lastRes) renderQosHash(lastRes);
+			updateCnplSelftest(lastRes);
 			rui.callSafe(rui.callCnplSelftest).then(function (r) {
 				cnplTestBusy = false;
 				cnplTestOutcome = (r && r.passed)
 					? { label: _('PASS'), tone: 'ok', detail: r.output || 'PASS' }
 					: { label: _('FAIL'), tone: 'err', detail: (r && (r.output || r.__rpcError)) || 'FAIL' };
-				if (lastRes) renderQosHash(lastRes);
+				updateCnplSelftest(lastRes);
 			});
 		}
 
 		function runHashSelftest() {
 			if (hashTestBusy) return;
 			hashTestBusy = true;
-			if (lastRes) renderQosHash(lastRes);
+			updateHashSelftest(lastRes);
 			rui.callSafe(rui.callHashSelftest).then(function (r) {
 				hashTestBusy = false;
 				hashTestOutcome = (r && r.passed)
 					? { label: _('PASS'), tone: 'ok', detail: r.output || 'PASS' }
 					: { label: _('FAIL'), tone: 'err', detail: (r && (r.output || r.__rpcError)) || 'FAIL' };
-				if (lastRes) renderQosHash(lastRes);
+				updateHashSelftest(lastRes);
 			});
 		}
 
@@ -119,10 +128,14 @@ return view.extend({
 				eth0: { desc: _('Port 5 · SGMIIPLUS2 -> YT8821C 2.5G'), led: 'GPIO 14/15' },
 				eth1: { desc: _('Port 2 · Internal QEGPHY 1G'), led: _('HW LED bit 8 (GPIO 53)') },
 				eth2: { desc: _('Port 1 · Internal QEGPHY 1G'), led: _('HW LED bit 6 (GPIO 51)') },
-				eth3: { desc: _('Port 0 · Internal QEGPHY 1G'), led: _('HW LED bit 3 (GPIO 48)') }
+				eth3: { desc: _('Port 0 · Internal QEGPHY 1G'), led: _('HW LED bit 3 (GPIO 48)') },
+				pon0: { desc: _('Port 6 · XRDP PON WAN MAC/SerDes'), led: 'GPIO 17 (PON)' }
 			};
 
-			var tiles = ['eth0', 'eth1', 'eth2', 'eth3'].map(function (name) {
+			var names = ['eth0', 'eth1', 'eth2', 'eth3'];
+			if (ifaceMap.pon0) names.push('pon0');
+
+			var tiles = names.map(function (name) {
 				var it = ifaceMap[name] || {};
 				var up = !!it.carrier;
 				var bound = !!ftSet[name];
@@ -144,7 +157,7 @@ return view.extend({
 				]);
 			});
 
-			dom.content(portsSlot, rui.card(_('UNIMAC Physical Ethernet Ports'), [
+			dom.content(portsSlot, rui.card(_('UNIMAC & PON Physical Interfaces'), [
 				E('div', { 'class': 'rnr-port-strip' }, tiles)
 			], {
 				compact: true,
@@ -255,126 +268,212 @@ return view.extend({
 			}));
 		}
 
-		function renderQosHash(res) {
-			var activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-			if (activeEl && activeEl.tagName === 'SELECT' && qosHashSlot.contains && qosHashSlot.contains(activeEl))
-				return;
+		/* Persistent CNPL QoS & HASH FDB Cards (port <select>/Apply controls stay intact across 3s polls!) */
+		var cnplPerUpPill = rui.pill(_('PER_UP Off'), 'warn');
+		var qosTableSlot = E('div', {});
+		var qosRowsMap = {};
+		var qosSig = '';
+		var cnplTestPill = rui.pill(_('Not Run'), '');
+		var cnplTestDetail = E('span', { 'class': 'rnr-mono', style: 'font-size:11px;color:var(--rnr-text-2);overflow-wrap:anywhere' }, [
+			_('Verifies silicon token-bucket color transition (Green -> Yellow -> Red) and 3.998 ms hardware PER_UP automatic refill.')
+		]);
+		var cnplTestBtnTxt = document.createTextNode(_('Run CNPL Self-Test'));
+		var cnplTestBtn = E('button', {
+			type: 'button', 'class': 'rnr-btn rnr-btn-sm', disabled: 'disabled',
+			click: runCnplSelftest
+		}, [rui.icon('activity', 13), cnplTestBtnTxt]);
+
+		var cnplCard = rui.card(_('CNPL 96-Policer Hardware QoS (trTCM)'), [
+			qosTableSlot,
+			E('div', {
+				'class': 'rnr-between',
+				style: 'flex-wrap:wrap;gap:10px;padding:10px 12px;border-radius:10px;background:var(--rnr-elevated);border:1px solid var(--rnr-line)'
+			}, [
+				E('div', { style: 'min-width:0;flex:1 1 220px;display:flex;flex-direction:column;gap:4px' }, [
+					E('div', { 'class': 'rnr-row' }, [
+						E('span', { style: 'font-size:12.5px;font-weight:600;color:var(--rnr-text)' }, [_('CNPL Hardware Policer Self-Test')]),
+						cnplTestPill
+					]),
+					cnplTestDetail
+				]),
+				cnplTestBtn
+			])
+		], {
+			compact: true,
+			icon: 'sliders',
+			badge: cnplPerUpPill,
+			subtitle: _('RFC 2698 dual-bucket hardware token-bucket shaping (0x82e48000, 12 KiB SRAM, 0% overhead when unlimited)')
+		});
+
+		var hashStatePill = rui.pill(_('Standby'), '');
+		var hashCapPill = rui.pill(_('2048 RAM + 64 CAM = 2112 Entries'), '');
+		var hashCamVal = E('span', {}, ['0 / 64 · 0 verified / 0 miss']);
+		var hashErrPill = rui.pill('0', 'ok');
+		var hashTestPill = rui.pill(_('Not Run'), '');
+		var hashTestDetail = E('span', { 'class': 'rnr-mono', style: 'font-size:11px;color:var(--rnr-text-2);overflow-wrap:anywhere' }, [
+			_('Verifies 60-bit (12b VID + 48b MAC) on-chip CAM match, 6B context readback, RAM engine write, and clean delete.')
+		]);
+		var hashTestBtnTxt = document.createTextNode(_('Run HASH Self-Test'));
+		var hashTestBtn = E('button', {
+			type: 'button', 'class': 'rnr-btn rnr-btn-sm', disabled: 'disabled',
+			click: runHashSelftest
+		}, [rui.icon('activity', 13), hashTestBtnTxt]);
+
+		var hashCard = rui.card(_('HASH 2,112-Entry On-Chip L2 FDB Engine'), [
+			rui.kvList([
+				[_('Hardware Capacity'), hashCapPill],
+				[_('Key Format / Latency'), _('60-bit (12b VID + 48b MAC) · Zero DDR Access')],
+				[_('Active CAM Slots / Audits'), hashCamVal],
+				[_('HW Multi-Hit Errors'), hashErrPill]
+			]),
+			E('div', {
+				'class': 'rnr-between',
+				style: 'flex-wrap:wrap;gap:10px;padding:10px 12px;border-radius:10px;background:var(--rnr-elevated);border:1px solid var(--rnr-line)'
+			}, [
+				E('div', { style: 'min-width:0;flex:1 1 220px;display:flex;flex-direction:column;gap:4px' }, [
+					E('div', { 'class': 'rnr-row' }, [
+						E('span', { style: 'font-size:12.5px;font-weight:600;color:var(--rnr-text)' }, [_('HASH Silicon FDB Self-Test')]),
+						hashTestPill
+					]),
+					hashTestDetail
+				]),
+				hashTestBtn
+			])
+		], {
+			compact: true,
+			icon: 'layers',
+			badge: hashStatePill,
+			subtitle: _('4-engine CRC16 hash RAM + 64-entry overflow CAM (0x82e20000), packet-driven L2 FDB learned directly by Runner Core 4')
+		});
+
+		var qosHashGrid = E('div', { 'class': 'rnr-grid rnr-grid-2' }, [cnplCard, hashCard]);
+
+		function syncQosDisabled() {
+			var ready = !!(lastRes && lastRes.qos && lastRes.qos.ready);
+			Object.keys(qosRowsMap).forEach(function (pid) {
+				var row = qosRowsMap[pid];
+				row.sel.disabled = !ready || qosBusy;
+				row.btn.disabled = !ready || qosBusy;
+			});
+		}
+
+		function updateCnplSelftest(res) {
+			var ready = !!(res && res.qos && res.qos.ready);
+			if (cnplTestBusy) {
+				rui.updatePill(cnplTestPill, _('Running'), 'warn');
+				cnplTestDetail.textContent = _('Testing hardware trTCM Green -> Yellow -> Red & PER_UP refill…');
+				cnplTestBtnTxt.textContent = _('Running…');
+			} else if (cnplTestOutcome) {
+				rui.updatePill(cnplTestPill, cnplTestOutcome.label, cnplTestOutcome.tone);
+				cnplTestDetail.textContent = cnplTestOutcome.detail;
+				cnplTestBtnTxt.textContent = _('Run CNPL Self-Test');
+			} else {
+				rui.updatePill(cnplTestPill, _('Not Run'), '');
+				cnplTestBtnTxt.textContent = _('Run CNPL Self-Test');
+			}
+			cnplTestBtn.disabled = !ready || cnplTestBusy;
+		}
+
+		function updateHashSelftest(res) {
+			var ready = !!(res && res.hash && res.hash.ready);
+			if (hashTestBusy) {
+				rui.updatePill(hashTestPill, _('Running'), 'warn');
+				hashTestDetail.textContent = _('Testing 60-bit L2 FDB CAM write, silicon search, context readback & RAM verify…');
+				hashTestBtnTxt.textContent = _('Running…');
+			} else if (hashTestOutcome) {
+				rui.updatePill(hashTestPill, hashTestOutcome.label, hashTestOutcome.tone);
+				hashTestDetail.textContent = hashTestOutcome.detail;
+				hashTestBtnTxt.textContent = _('Run HASH Self-Test');
+			} else {
+				rui.updatePill(hashTestPill, _('Not Run'), '');
+				hashTestBtnTxt.textContent = _('Run HASH Self-Test');
+			}
+			hashTestBtn.disabled = !ready || hashTestBusy;
+		}
+
+		function updateQosHash(res) {
 			var qos = (res && res.qos) || {};
 			var hash = (res && res.hash) || {};
-			var portOrder = [5, 2, 1, 0];
+			rui.updatePill(cnplPerUpPill, qos.per_up_en ? _('PER_UP %d µs').format(qos.period_us || 3998) : _('PER_UP Off'), qos.per_up_en ? 'ok' : 'warn');
+
+			var portOrder = [6, 5, 2, 1, 0];
 			var portById = {};
 			(Array.isArray(qos.ports) ? qos.ports : []).forEach(function (p) {
 				if (p && p.port != null) portById[p.port] = p;
 			});
 			var ports = portOrder.map(function (id) { return portById[id]; }).filter(Boolean);
-			var rateOpts = [
-				{ v: 0, label: _('Unlimited') },
-				{ v: 50, label: '50 Mbps' },
-				{ v: 100, label: '100 Mbps' },
-				{ v: 200, label: '200 Mbps' },
-				{ v: 500, label: '500 Mbps' },
-				{ v: 1000, label: '1000 Mbps' },
-				{ v: 2000, label: '2000 Mbps' }
-			];
+			var sig = ports.map(function (p) { return p.port + ':' + p.ifname; }).join(',');
 
-			var qosRows = ports.map(function (p) {
-				var curMbps = p.enabled ? Math.round((p.cir_kbps || 0) / 1000) : 0;
-				var selVal = portRateDraft[p.port] != null ? portRateDraft[p.port] : curMbps;
-				var hasCustom = rateOpts.every(function (o) { return o.v !== selVal; });
-				var sel = E('select', {
-					style: 'width:118px',
-					disabled: !qos.ready || qosBusy ? 'disabled' : null,
-					change: function (ev) { portRateDraft[p.port] = Number(ev.target.value) || 0; }
-				}, (hasCustom ? [{ v: selVal, label: selVal + ' Mbps' }].concat(rateOpts) : rateOpts).map(function (o) {
-					return E('option', { value: String(o.v), selected: o.v === selVal ? 'selected' : null }, [o.label]);
-				}));
-				var applyBtn = rui.button(_('Apply'), {
-					small: true,
-					disabled: !qos.ready || qosBusy,
-					onClick: function () {
-						var v = portRateDraft[p.port] != null ? portRateDraft[p.port] : Number(sel.value || 0);
-						applyPortRate(p.port, p.ifname, v);
-					}
-				});
-				return [
-					E('span', { 'class': 'rnr-mono', style: 'font-weight:600' }, [p.ifname]),
-					rui.pill(p.enabled ? (_('%d / %d Mbps').format(Math.round((p.cir_kbps || 0) / 1000), Math.round((p.pir_kbps || 0) / 1000))) : _('Unlimited'), p.enabled ? 'accent' : ''),
-					E('span', { 'class': 'rnr-mono', style: 'font-size:11.5px' }, [
+			if (sig !== qosSig) {
+				qosSig = sig;
+				qosRowsMap = {};
+				var qosRows = ports.map(function (p) {
+					var curMbps = p.enabled ? Math.round((p.cir_kbps || 0) / 1000) : 0;
+					var selVal = portRateDraft[p.port] != null ? portRateDraft[p.port] : curMbps;
+					var hasCustom = RATE_OPTS.every(function (o) { return o.v !== selVal; });
+					var ratePill = rui.pill(p.enabled ? (_('%d / %d Mbps').format(Math.round((p.cir_kbps || 0) / 1000), Math.round((p.pir_kbps || 0) / 1000))) : _('Unlimited'), p.enabled ? 'accent' : '');
+					var gyrEl = E('span', { 'class': 'rnr-mono', style: 'font-size:11.5px' }, [
 						'G:' + rui.fmtNum(p.green || 0) + ' / Y:' + rui.fmtNum(p.yellow || 0) + ' / R:' + rui.fmtNum(p.red || 0)
-					]),
-					E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:nowrap;justify-content:flex-end' }, [sel, applyBtn])
-				];
-			});
-
-			var cnplBadge = cnplTestBusy ? rui.pill(_('Running'), 'warn')
-				: (cnplTestOutcome ? rui.pill(cnplTestOutcome.label, cnplTestOutcome.tone) : rui.pill(_('Not Run'), ''));
-			var cnplDetail = cnplTestBusy ? _('Testing hardware trTCM Green -> Yellow -> Red & PER_UP refill…')
-				: (cnplTestOutcome ? cnplTestOutcome.detail : _('Verifies silicon token-bucket color transition (Green -> Yellow -> Red) and 3.998 ms hardware PER_UP automatic refill.'));
-
-			var hashBadge = hashTestBusy ? rui.pill(_('Running'), 'warn')
-				: (hashTestOutcome ? rui.pill(hashTestOutcome.label, hashTestOutcome.tone) : rui.pill(_('Not Run'), ''));
-			var hashDetail = hashTestBusy ? _('Testing 60-bit L2 FDB CAM write, silicon search, context readback & RAM verify…')
-				: (hashTestOutcome ? hashTestOutcome.detail : _('Verifies 60-bit (12b VID + 48b MAC) on-chip CAM match, 6B context readback, RAM engine write, and clean delete.'));
-
-			var cnplCard = rui.card(_('CNPL 96-Policer Hardware QoS (trTCM)'), [
-				rui.table([
+					]);
+					var sel = E('select', {
+						style: 'width:118px',
+						disabled: !qos.ready || qosBusy ? 'disabled' : null,
+						change: function (ev) { portRateDraft[p.port] = Number(ev.target.value) || 0; }
+					}, (hasCustom ? [{ v: selVal, label: selVal + ' Mbps' }].concat(RATE_OPTS) : RATE_OPTS).map(function (o) {
+						return E('option', { value: String(o.v), selected: o.v === selVal ? 'selected' : null }, [o.label]);
+					}));
+					var applyBtn = rui.button(_('Apply'), {
+						small: true,
+						disabled: !qos.ready || qosBusy,
+						onClick: function () {
+							var v = portRateDraft[p.port] != null ? portRateDraft[p.port] : Number(sel.value || 0);
+							applyPortRate(p.port, p.ifname, v);
+						}
+					});
+					qosRowsMap[p.port] = { ratePill: ratePill, gyrEl: gyrEl, sel: sel, btn: applyBtn };
+					return [
+						E('span', { 'class': 'rnr-mono', style: 'font-weight:600' }, [p.ifname]),
+						ratePill,
+						gyrEl,
+						E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:nowrap;justify-content:flex-end' }, [sel, applyBtn])
+					];
+				});
+				dom.content(qosTableSlot, rui.table([
 					{ label: _('Port') },
 					{ label: _('CIR / PIR Rate') },
 					{ label: _('G / Y / R Packets'), numeric: true },
 					{ label: _('Rate Limit Control') }
-				], qosRows, { emptyText: _('CNPL hardware policer engine not initialized.') }),
-				E('div', {
-					'class': 'rnr-between',
-					style: 'flex-wrap:wrap;gap:10px;padding:10px 12px;border-radius:10px;background:var(--rnr-elevated);border:1px solid var(--rnr-line)'
-				}, [
-					E('div', { style: 'min-width:0;flex:1 1 220px;display:flex;flex-direction:column;gap:4px' }, [
-						E('div', { 'class': 'rnr-row' }, [
-							E('span', { style: 'font-size:12.5px;font-weight:600;color:var(--rnr-text)' }, [_('CNPL Hardware Policer Self-Test')]),
-							cnplBadge
-						]),
-						E('span', { 'class': 'rnr-mono', style: 'font-size:11px;color:var(--rnr-text-2);overflow-wrap:anywhere' }, [cnplDetail])
-					]),
-					rui.button(cnplTestBusy ? _('Running…') : _('Run CNPL Self-Test'), {
-						small: true, icon: 'activity', disabled: !qos.ready || cnplTestBusy, onClick: runCnplSelftest
-					})
-				])
-			], {
-				compact: true,
-				icon: 'sliders',
-				badge: rui.pill(qos.per_up_en ? _('PER_UP %d µs').format(qos.period_us || 3998) : _('PER_UP Off'), qos.per_up_en ? 'ok' : 'warn'),
-				subtitle: _('RFC 2698 dual-bucket hardware token-bucket shaping (0x82e48000, 12 KiB SRAM, 0% overhead when unlimited)')
-			});
+				], qosRows, { emptyText: _('CNPL hardware policer engine not initialized.') }));
+			} else {
+				var activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+				ports.forEach(function (p) {
+					var row = qosRowsMap[p.port];
+					if (!row) return;
+					rui.updatePill(row.ratePill,
+						p.enabled ? (_('%d / %d Mbps').format(Math.round((p.cir_kbps || 0) / 1000), Math.round((p.pir_kbps || 0) / 1000))) : _('Unlimited'),
+						p.enabled ? 'accent' : '');
+					row.gyrEl.textContent = 'G:' + rui.fmtNum(p.green || 0) + ' / Y:' + rui.fmtNum(p.yellow || 0) + ' / R:' + rui.fmtNum(p.red || 0);
+					row.sel.disabled = !qos.ready || qosBusy;
+					row.btn.disabled = !qos.ready || qosBusy;
+					if (portRateDraft[p.port] == null && activeEl !== row.sel) {
+						var curMbps = p.enabled ? Math.round((p.cir_kbps || 0) / 1000) : 0;
+						if (Number(row.sel.value) !== curMbps) {
+							var exists = Array.prototype.some.call(row.sel.options, function (o) { return Number(o.value) === curMbps; });
+							if (!exists)
+								row.sel.insertBefore(E('option', { value: String(curMbps) }, [curMbps + ' Mbps']), row.sel.firstChild);
+							row.sel.value = String(curMbps);
+						}
+					}
+				});
+			}
 
-			var hashCard = rui.card(_('HASH 2,112-Entry On-Chip L2 FDB Engine'), [
-				rui.kvList([
-					[_('Hardware Capacity'), rui.pill(_('%d RAM + %d CAM = %d Entries').format(hash.ram_cap || 2048, hash.cam_cap || 64, hash.total_cap || 2112), hash.ready ? 'ok' : '')],
-					[_('Key Format / Latency'), _('60-bit (12b VID + 48b MAC) · Zero DDR Access')],
-					[_('Active CAM Slots / Audits'), String(hash.cam_used || 0) + ' / ' + String(hash.cam_cap || 64) + ' · ' + _('%s verified / %s miss').format(rui.fmtNum(hash.verify_hits || 0), rui.fmtNum(hash.verify_miss || 0))],
-					[_('HW Multi-Hit Errors'), rui.pill(String(hash.mult_hit_err || 0), (hash.mult_hit_err || 0) === 0 ? 'ok' : 'err')]
-				]),
-				E('div', {
-					'class': 'rnr-between',
-					style: 'flex-wrap:wrap;gap:10px;padding:10px 12px;border-radius:10px;background:var(--rnr-elevated);border:1px solid var(--rnr-line)'
-				}, [
-					E('div', { style: 'min-width:0;flex:1 1 220px;display:flex;flex-direction:column;gap:4px' }, [
-						E('div', { 'class': 'rnr-row' }, [
-							E('span', { style: 'font-size:12.5px;font-weight:600;color:var(--rnr-text)' }, [_('HASH Silicon FDB Self-Test')]),
-							hashBadge
-						]),
-						E('span', { 'class': 'rnr-mono', style: 'font-size:11px;color:var(--rnr-text-2);overflow-wrap:anywhere' }, [hashDetail])
-					]),
-					rui.button(hashTestBusy ? _('Running…') : _('Run HASH Self-Test'), {
-						small: true, icon: 'activity', disabled: !hash.ready || hashTestBusy, onClick: runHashSelftest
-					})
-				])
-			], {
-				compact: true,
-				icon: 'layers',
-				badge: rui.pill(hash.ready ? _('Table 1 Active') : _('Standby'), hash.ready ? 'ok' : ''),
-				subtitle: _('4-engine CRC16 hash RAM + 64-entry overflow CAM (0x82e20000), packet-driven L2 FDB learned directly by Runner Core 4')
-			});
-
-			dom.content(qosHashSlot, E('div', { 'class': 'rnr-grid rnr-grid-2' }, [cnplCard, hashCard]));
+			rui.updatePill(hashStatePill, hash.ready ? _('Table 1 Active') : _('Standby'), hash.ready ? 'ok' : '');
+			rui.updatePill(hashCapPill, _('%d RAM + %d CAM = %d Entries').format(hash.ram_cap || 2048, hash.cam_cap || 64, hash.total_cap || 2112), hash.ready ? 'ok' : '');
+			hashCamVal.textContent = String(hash.cam_used || 0) + ' / ' + String(hash.cam_cap || 64) + ' · ' +
+				_('%s verified / %s miss').format(rui.fmtNum(hash.verify_hits || 0), rui.fmtNum(hash.verify_miss || 0));
+			rui.updatePill(hashErrPill, String(hash.mult_hit_err || 0), (hash.mult_hit_err || 0) === 0 ? 'ok' : 'err');
+			updateCnplSelftest(res);
+			updateHashSelftest(res);
 		}
 
 		function renderCompanion(res) {
@@ -411,7 +510,10 @@ return view.extend({
 			small: true, icon: 'download',
 			onClick: function () {
 				var ts = new Date().toISOString().replace(/[:.]/g, '-');
-				rui.downloadJson({ captured_at: new Date().toISOString(), status: lastRes || {} }, 'bcm6856-xrdp-' + ts + '.json');
+				rui.callSafe(function () { return rui.callStatus('all'); }).then(function (full) {
+					var payload = (full && !full.__rpcError) ? full : (lastRes || {});
+					rui.downloadJson({ captured_at: new Date().toISOString(), status: payload }, 'bcm6856-xrdp-' + ts + '.json');
+				});
 			}
 		});
 		var diagFold = rui.fold(_('Full RPC JSON Telemetry Snapshot'), 'bcm_xrdp_pipe_diag', [
@@ -427,15 +529,12 @@ return view.extend({
 			if (diagFold.open && lastRes)
 				diagPre.textContent = JSON.stringify(lastRes, null, 2);
 		});
-		dom.content(diagSlot, diagFold);
 
 		function renderDiag(res) {
-			if (!diagFold.open)
-				return;
+			if (!diagFold.open) return;
 			var prevScroll = diagPre.scrollTop || 0;
 			diagPre.textContent = JSON.stringify(res, null, 2);
-			if (prevScroll > 0)
-				diagPre.scrollTop = prevScroll;
+			if (prevScroll > 0) diagPre.scrollTop = prevScroll;
 		}
 
 		function apply(res) {
@@ -449,22 +548,22 @@ return view.extend({
 			renderHeader(res);
 			renderPorts(res);
 			renderEngines(res);
-			renderQosHash(res);
+			updateQosHash(res);
 			renderCompanion(res);
 			renderDiag(res);
 		}
 
 		function refresh() {
 			if (refreshInFlight) return refreshInFlight;
-			refreshInFlight = rui.callSafe(rui.callStatus).then(function (res) {
-				if (res && !res.__rpcError) rui.cacheSet(CACHE_KEY, res);
+			refreshInFlight = rui.callSafe(function () { return rui.callStatus('pipeline'); }).then(function (res) {
+				if (res && !res.__rpcError) rui.cacheSetThrottled(CACHE_KEY, res, 15000);
 				apply(res);
 			}).finally(function () { refreshInFlight = null; });
 			return refreshInFlight;
 		}
 
 		var pageRoot = E('div', { 'class': 'bcm-rnr-page' }, [
-			headerSlot, alertSlot, msgSlot, portsSlot, enginesSlot, qosHashSlot, companionSlot, diagSlot
+			headerSlot, alertSlot, msgSlot, portsSlot, enginesSlot, qosHashGrid, companionSlot, diagFold
 		]);
 
 		renderHeader({});

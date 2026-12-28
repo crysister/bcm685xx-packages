@@ -25,19 +25,22 @@
 
 static int bcm6856_isi_xfer_byte(struct bcm6856_fxs *fxs, u8 tx, u8 *rx)
 {
-	u8 rx_tmp = 0;
 	struct spi_transfer t = {
-		.tx_buf = &tx,
-		.rx_buf = &rx_tmp,
+		.tx_buf = &fxs->isi_tx,
+		.rx_buf = &fxs->isi_rx,
 		.len = 1,
 		.speed_hz = fxs->spi->max_speed_hz ? fxs->spi->max_speed_hz :
 						     BCM6856_ISI_SPI_HZ,
 	};
 	int ret;
 
+	lockdep_assert_held(&fxs->slic_lock);
+
+	fxs->isi_tx = tx;
+	fxs->isi_rx = 0;
 	ret = spi_sync_transfer(fxs->spi, &t, 1);
 	if (!ret && rx)
-		*rx = rx_tmp;
+		*rx = fxs->isi_rx;
 	return ret;
 }
 

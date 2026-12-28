@@ -100,7 +100,7 @@ function slugifyId(text, existingIds) {
 	var n = 2;
 	while (existingIds.indexOf(cand) >= 0) {
 		var suf = String(n++);
-		cand = base.slice(0, Math.max(1, 10 - suf.length)) + suf;
+		cand = base.slice(0, Math.max(1, 9 - suf.length)) + suf;
 	}
 	return cand;
 }
@@ -152,6 +152,8 @@ function translateIssue(item) {
 		return _('LAN port %s is assigned untagged to multiple bridges.').format(item.port || '');
 	case 'DUP_PORT_TAGGED':
 		return _('Tagged VLAN port %s is assigned to multiple bridges.').format(item.token || '');
+	case 'PORT_UNTAGGED_TAGGED_OVERLAP':
+		return _('LAN port %s cannot be assigned as both untagged and tagged (%s) on the same or transparent bridge.').format(item.port || '', item.token || item.port || '');
 	case 'IPTV_CONFLICT':
 		return item.vid != null
 			? _('Bridge %s uses VLAN %s which is managed by active BCM685xx IPTV.').format(item.bridge || '', String(item.vid))
@@ -163,7 +165,7 @@ function translateIssue(item) {
 	case 'BRIDGE_NO_PORTS':
 		return _('Bridge %s must have at least one downstream LAN port selected.').format(item.bridge || '');
 	case 'BAD_BRIDGE_ID':
-		return _('Invalid bridge ID. Use 1-10 lowercase letters, digits, or underscore starting with a letter.');
+		return _('Invalid bridge ID. Use 1-9 lowercase letters, digits, or underscore starting with a letter.');
 	case 'DUP_BRIDGE_ID':
 		return _('Duplicate bridge ID "%s".').format(item.bridge || '');
 	case 'BAD_VID':
@@ -749,14 +751,22 @@ return view.extend({
 			if (self._disposed || (self._mounted && (!self.rootEl || !self.rootEl.isConnected)))
 				return;
 			if (res && res.ok) {
+				var prevCfgSig = self.data ? JSON.stringify(self.data.config || null) : null;
+				var prevSnap = !!(self.data && self.data.has_snapshot);
 				ui.cacheSet(PB_CACHE_KEY, res);
 				self.data = res;
-				if (resetDraft || !self.dirty) {
+				var cfgChanged = prevCfgSig !== JSON.stringify(res.config || null);
+				var snapChanged = prevSnap !== !!res.has_snapshot;
+				if (resetDraft || (!self.dirty && cfgChanged)) {
 					self.draft = cloneObj(res.config);
 					self.dirty = false;
 					self.selectedPreset = null;
+					self.renderAll();
+				} else {
+					if (snapChanged)
+						self.renderHeader();
+					self.renderLive();
 				}
-				self.renderAll();
 			}
 		}).catch(function() {}).finally(function() {
 			self._refreshInFlight = null;
@@ -1097,7 +1107,7 @@ return view.extend({
 						E('div', { 'class': 'pb-field' }, [
 							E('label', {}, _('Bridge ID')),
 							idInput,
-							E('small', {}, _('1-10 lowercase letters, digits or underscore (creates br-pb_<id>).'))
+							E('small', {}, _('1-9 lowercase letters, digits or underscore (creates br-pb_<id>).'))
 						]),
 						E('div', { 'class': 'pb-field' }, [
 							E('label', {}, _('Display Name')),
@@ -1194,9 +1204,9 @@ return view.extend({
 							'class': 'pb-btn pb-btn-primary',
 							'click': function() {
 								var bid = idInput.value.trim();
-								if (!/^[a-z][a-z0-9_]{0,9}$/.test(bid)) {
+								if (!/^[a-z][a-z0-9_]{0,8}$/.test(bid)) {
 									errBox.style.display = 'flex';
-									errBox.textContent = _('Invalid bridge ID. Use 1-10 lowercase letters, digits, or underscore starting with a letter.');
+									errBox.textContent = _('Invalid bridge ID. Use 1-9 lowercase letters, digits, or underscore starting with a letter.');
 									return;
 								}
 								if (existingIds.indexOf(bid) >= 0) {
@@ -1428,12 +1438,57 @@ return view.extend({
 		]);
 	},
 
-	renderPresetsAndPorts: function() {
+	buildVlanStripNodes: function() {
 		var self = this;
+		var detectedVlans = this.getDiscoveredVlanItems();
+		return [
+			E('span', { 'class': 'pb-strip-label' }, _('Detected PON VLANs (OLT OMCI / EPON OAM / Local Config):'))
+		].concat(detectedVlans.length ? detectedVlans.map(function(it) {
+			return E('button', {
+				'type': 'button',
+				'class': 'pb-chip',
+				'title': _('Click to create a bridge rule for this VLAN'),
+				'click': function() {
+					self.openBridgeModal(-1, {
+						id: 'v' + it.vid,
+						name: 'VLAN ' + it.vid,
+						service_type: it.source === 'omci_mcast' ? 'iptv' : 'internet',
+						vid: String(it.vid),
+						igmp_snooping: it.source === 'omci_mcast'
+					});
+				}
+			}, '+ VLAN ' + it.vid + ' (' + self.vlanSourceLabel(it) + ')');
+		}) : [ E('span', { 'class': 'pb-card-desc', 'style': 'margin:0;' }, _('No VLAN reported by OLT OMCI or local config (normal for EPON / TR-069); enter your ISP VLAN manually.')) ]);
+	},
+
+	buildPortStripNodes: function() {
 		var d = this.data || {};
 		var ports = d.ports || [];
+		return ports.map(function(p) {
+			var masterLabel = p.master || _('Unassigned');
+			var isPb = masterLabel.indexOf('br-pb_') === 0;
+			return E('div', { 'class': 'pb-port-box' + (p.carrier ? ' is-up' : '') }, [
+				E('div', { 'class': 'pb-port-top' }, [
+					E('span', { 'class': 'pb-port-name' }, [
+						E('span', { 'class': 'pb-led' + (p.carrier ? ' is-up' : '') }),
+						p.name
+					]),
+					pill(formatSpeed(p), p.carrier ? 'good' : '', true)
+				]),
+				E('div', { 'class': 'pb-port-bot' }, [
+					E('span', { 'class': 'pb-port-master' + (isPb ? ' is-pb' : '') }, masterLabel + (p.phy_hint ? (' · ' + p.phy_hint) : '')),
+					E('span', {
+						'class': 'pb-pill no-dot' + (p.in_flowtable ? ' is-good' : ''),
+						'title': p.in_flowtable ? _('Bound in HW flowtable') : _('Not in HW flowtable')
+					}, 'FT')
+				])
+			]);
+		});
+	},
+
+	renderPresetsAndPorts: function() {
+		var self = this;
 		var def = this.detectPresetDefaults();
-		var detectedVlans = this.getDiscoveredVlanItems();
 
 		var presets = [
 			{
@@ -1490,45 +1545,8 @@ return view.extend({
 			]);
 		});
 
-		var vlanStrip = E('div', { 'class': 'pb-strip-row' }, [
-			E('span', { 'class': 'pb-strip-label' }, _('Detected PON VLANs (OLT OMCI / EPON OAM / Local Config):'))
-		].concat(detectedVlans.length ? detectedVlans.map(function(it) {
-			return E('button', {
-				'type': 'button',
-				'class': 'pb-chip',
-				'title': _('Click to create a bridge rule for this VLAN'),
-				'click': function() {
-					self.openBridgeModal(-1, {
-						id: 'v' + it.vid,
-						name: 'VLAN ' + it.vid,
-						service_type: it.source === 'omci_mcast' ? 'iptv' : 'internet',
-						vid: String(it.vid),
-						igmp_snooping: it.source === 'omci_mcast'
-					});
-				}
-			}, '+ VLAN ' + it.vid + ' (' + self.vlanSourceLabel(it) + ')');
-		}) : [ E('span', { 'class': 'pb-card-desc', 'style': 'margin:0;' }, _('No VLAN reported by OLT OMCI or local config (normal for EPON / TR-069); enter your ISP VLAN manually.')) ]));
-
-		var portStrip = E('div', { 'class': 'pb-port-grid' }, ports.map(function(p) {
-			var masterLabel = p.master || _('Unassigned');
-			var isPb = masterLabel.indexOf('br-pb_') === 0;
-			return E('div', { 'class': 'pb-port-box' + (p.carrier ? ' is-up' : '') }, [
-				E('div', { 'class': 'pb-port-top' }, [
-					E('span', { 'class': 'pb-port-name' }, [
-						E('span', { 'class': 'pb-led' + (p.carrier ? ' is-up' : '') }),
-						p.name
-					]),
-					pill(formatSpeed(p), p.carrier ? 'good' : '', true)
-				]),
-				E('div', { 'class': 'pb-port-bot' }, [
-					E('span', { 'class': 'pb-port-master' + (isPb ? ' is-pb' : '') }, masterLabel + (p.phy_hint ? (' · ' + p.phy_hint) : '')),
-					E('span', {
-						'class': 'pb-pill no-dot' + (p.in_flowtable ? ' is-good' : ''),
-						'title': p.in_flowtable ? _('Bound in HW flowtable') : _('Not in HW flowtable')
-					}, 'FT')
-				])
-			]);
-		}));
+		this.vlanStripEl = E('div', { 'class': 'pb-strip-row' }, this.buildVlanStripNodes());
+		this.portStripEl = E('div', { 'class': 'pb-port-grid' }, this.buildPortStripNodes());
 
 		return E('div', { 'class': 'pb-card' }, [
 			E('div', { 'class': 'pb-card-head' }, [
@@ -1538,9 +1556,26 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'pb-mode-grid' }, presetCards),
-			vlanStrip,
-			portStrip
+			this.vlanStripEl,
+			this.portStripEl
 		]);
+	},
+
+	buildAccelBadge: function(b, liveById, savedById, defUplink) {
+		var live = liveById[b.id];
+		var sameAsSaved = !this.dirty && savedById[b.id] && bridgesEqual(b, savedById[b.id], defUplink);
+		if (!b.enabled)
+			return pill(_('Disabled'), '');
+		if (!sameAsSaved || !this.draft.global.enabled)
+			return pill(this.draft.global.enabled ? _('Pending Apply') : _('Standby'), 'accent');
+		if (live && live.accel === 'hw_bridge')
+			return E('span', { 'title': hwReasonText(live.hw) }, [ pill(_('HW Bridge Ready'), 'good') ]);
+		if (live && live.accel === 'sw_bridge')
+			return E('div', {}, [
+				pill(_('SW Fallback'), 'warn'),
+				E('div', { 'class': 'pb-sub-mono' }, hwReasonText(live.hw))
+			]);
+		return pill(_('HW Inactive'), '');
 	},
 
 	renderBridgeTable: function() {
@@ -1550,25 +1585,12 @@ return view.extend({
 		((this.data && this.data.bridges) || []).forEach(function(b) { liveById[b.id] = b; });
 		var savedById = {};
 		((this.data && this.data.config && this.data.config.bridges) || []).forEach(function(b) { savedById[b.id] = b; });
+		this.accelCells = {};
 
 		var rows = (this.draft.bridges || []).map(function(b, idx) {
-			var live = liveById[b.id];
-			var sameAsSaved = !self.dirty && savedById[b.id] && bridgesEqual(b, savedById[b.id], defUplink);
-			var accelBadge;
-			if (!b.enabled) {
-				accelBadge = pill(_('Disabled'), '');
-			} else if (!sameAsSaved || !self.draft.global.enabled) {
-				accelBadge = pill(self.draft.global.enabled ? _('Pending Apply') : _('Standby'), 'accent');
-			} else if (live && live.accel === 'hw_bridge') {
-				accelBadge = E('span', { 'title': hwReasonText(live.hw) }, [ pill(_('HW Bridge Ready'), 'good') ]);
-			} else if (live && live.accel === 'sw_bridge') {
-				accelBadge = E('div', {}, [
-					pill(_('SW Fallback'), 'warn'),
-					E('div', { 'class': 'pb-sub-mono' }, hwReasonText(live.hw))
-				]);
-			} else {
-				accelBadge = pill(_('HW Inactive'), '');
-			}
+			var accelBadge = self.buildAccelBadge(b, liveById, savedById, defUplink);
+			var accelTd = E('td', {}, accelBadge);
+			self.accelCells[b.id] = accelTd;
 
 			var sm = serviceMeta(b.service_type || (b.vid ? 'custom' : 'transparent'));
 			var uplinkLabel = b.vid ? ((b.uplink_dev || defUplink) + '.' + b.vid) : ((b.uplink_dev || defUplink) + ' (' + _('Transparent') + ')');
@@ -1597,7 +1619,7 @@ return view.extend({
 				]),
 				E('td', {}, E('div', { 'class': 'pb-chip-row' }, portBadges.length ? portBadges : [ E('span', { 'class': 'pb-sub-mono' }, '—') ])),
 				E('td', {}, E('div', { 'class': 'pb-chip-row' }, optBadges)),
-				E('td', {}, accelBadge),
+				accelTd,
 				E('td', { 'style': 'white-space:nowrap;' }, E('div', { 'class': 'pb-actions' }, [
 					E('button', {
 						'type': 'button',
@@ -1797,9 +1819,9 @@ return view.extend({
 		return E('div', { 'class': 'pb-split-grid' }, [fdbCard, flowCard]);
 	},
 
-	renderAll: function() {
+	renderHeader: function() {
 		var self = this;
-		if (!this.rootEl)
+		if (!this.headerSlot)
 			return;
 		var d = this.data || {};
 		var g = this.draft.global;
@@ -1873,7 +1895,7 @@ return view.extend({
 			'click': function() { self.doSaveAndApply(); }
 		}, this.busy ? _('Applying...') : _('Save & Apply')));
 
-		var header = E('div', { 'class': 'pb-header' }, [
+		dom.content(this.headerSlot, E('div', { 'class': 'pb-header' }, [
 			E('div', { 'class': 'pb-header-top' }, [
 				E('div', { 'class': 'pb-header-title' }, [
 					E('div', { 'class': 'pb-eyebrow' }, _('Broadcom BCM685xx · PON L2 Hardware Bridge')),
@@ -1892,17 +1914,53 @@ return view.extend({
 				E('div', { 'class': 'pb-actions' }, leftActions),
 				E('div', { 'class': 'pb-actions' }, rightActions)
 			])
-		]);
+		]));
+	},
 
-		dom.content(this.rootEl, E('div', { 'class': 'bcm-pb' }, [
-			header,
-			this.renderAlerts(),
-			this.renderKpiStrip(),
+	renderConfig: function() {
+		if (!this.configSlot)
+			return;
+		dom.content(this.configSlot, [
 			this.renderPresetsAndPorts(),
 			this.renderBridgeTable(),
-			this.renderGlobalOptions(),
-			this.renderLiveHardware()
-		]));
+			this.renderGlobalOptions()
+		]);
+	},
+
+	renderLive: function() {
+		if (this.liveTopSlot) {
+			dom.content(this.liveTopSlot, [
+				this.renderAlerts(),
+				this.renderKpiStrip()
+			]);
+		}
+		if (this.vlanStripEl)
+			dom.content(this.vlanStripEl, this.buildVlanStripNodes());
+		if (this.portStripEl)
+			dom.content(this.portStripEl, this.buildPortStripNodes());
+		if (this.accelCells) {
+			var defUplink = this.getDefaultUplink();
+			var liveById = {};
+			((this.data && this.data.bridges) || []).forEach(function(b) { liveById[b.id] = b; });
+			var savedById = {};
+			((this.data && this.data.config && this.data.config.bridges) || []).forEach(function(b) { savedById[b.id] = b; });
+			for (var i = 0; i < (this.draft.bridges || []).length; i++) {
+				var b = this.draft.bridges[i];
+				var td = this.accelCells[b.id];
+				if (td)
+					dom.content(td, this.buildAccelBadge(b, liveById, savedById, defUplink));
+			}
+		}
+		if (this.liveSlot)
+			dom.content(this.liveSlot, this.renderLiveHardware());
+	},
+
+	renderAll: function() {
+		if (!this.rootEl)
+			return;
+		this.renderHeader();
+		this.renderConfig();
+		this.renderLive();
 	},
 
 	render: function(initialLoaded) {
@@ -1929,18 +1987,34 @@ return view.extend({
 		this._mounted = false;
 		this._timers = [];
 		this._menuRoutes = null;
-		this.rootEl = E('div', {});
+		this.headerSlot = E('div', {});
+		this.liveTopSlot = E('div', {});
+		this.configSlot = E('div', {});
+		this.liveSlot = E('div', {});
+		this.rootEl = E('div', {}, [
+			E('div', { 'class': 'bcm-pb' }, [
+				this.headerSlot,
+				this.liveTopSlot,
+				this.configSlot,
+				this.liveSlot
+			])
+		]);
 		this.renderAll();
 
 		if (luciUi.menu && typeof luciUi.menu.load === 'function') {
 			luciUi.menu.load().then(function(tree) {
 				if (self._disposed || (self._mounted && (!self.rootEl || !self.rootEl.isConnected)))
 					return;
+				var prevRnr = self.canOpenRunnerUi();
+				var prevMwan = self.canOpenMultiwanUi();
 				self._menuRoutes = {
 					rnr: hasMenuRoute(tree, 'admin/network/bcm6856_accel/runner'),
 					multiwan: hasMenuRoute(tree, 'admin/network/bcm685xx_multiwan/services')
 				};
-				self.renderAll();
+				if (self._menuRoutes.rnr !== prevRnr)
+					self.renderHeader();
+				if (self._menuRoutes.multiwan !== prevMwan && self.data && self.data.multiwan && self.data.multiwan.enabled)
+					self.renderLive();
 			}).catch(function() {});
 		}
 

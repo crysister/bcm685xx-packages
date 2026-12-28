@@ -8,10 +8,13 @@
 #define _BCM6856_FXS_H_
 
 #include <linux/atomic.h>
+#include <linux/cache.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
+#include <linux/kobject.h>
+#include <linux/kref.h>
 #include <linux/leds.h>
 #include <linux/mutex.h>
 #include <linux/spi/spi.h>
@@ -46,6 +49,7 @@
  *      Ordering: slic_lock -> pcm_lock (NEVER pcm_lock -> slic_lock).
  */
 struct bcm6856_fxs {
+	struct kref kref;
 	struct device *dev;
 	struct spi_device *spi;
 	void __iomem *pcm_base;		/* 0xff860000 (0x2000) */
@@ -53,6 +57,7 @@ struct bcm6856_fxs {
 
 	struct gpio_desc *reset_gpio;
 	int irq;
+	bool irq_requested;
 
 	/* Hardware / runtime configuration */
 	u16 tx_slot_bit;
@@ -127,6 +132,7 @@ struct bcm6856_fxs {
 
 	/* Character device & sysfs class */
 	dev_t devt;
+	struct kobject cdev_kobj;
 	struct cdev cdev;
 	struct class *fxs_class;
 	struct device *fxs_dev;
@@ -151,6 +157,10 @@ struct bcm6856_fxs {
 	u32 alsa_pb_period_acc;
 	u32 alsa_cap_period_acc;
 #endif
+
+	/* DMA-safe cacheline-aligned SPI/ISI transfer buffers (serialized by slic_lock) */
+	u8 isi_tx ____cacheline_aligned;
+	u8 isi_rx ____cacheline_aligned;
 };
 
 /* =========================================================================

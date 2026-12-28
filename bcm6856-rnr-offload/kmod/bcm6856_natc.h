@@ -30,6 +30,10 @@
 #define BCM6856_FPM_SIZE		0x00001000UL
 #define BCM6856_RNR_WORKERS_BASE	0x82c20000UL	/* Cores 1..7 only (Core 0 strictly excluded!) */
 #define BCM6856_RNR_WORKERS_SIZE	0x000e0000UL	/* 7 * 128 KiB (0x82c20000..0x82cfffff) */
+#define BCM6856_CORE0_FP_CTRL_BASE	0x82c00198UL	/* Core 0 FP_INIT_DONE + FP_ENABLE only */
+#define BCM6856_CORE0_FP_CTRL_SIZE	8U
+#define CORE0_FP_INIT_DONE_OFF		0U
+#define CORE0_FP_ENABLE_OFF		4U
 #define BCM6856_RNR_SLICE_STRIDE	0x00020000UL
 #define BCM6856_RNR_SLICE_MEM_OFF	0x00000000UL	/* 16 KiB private Data SRAM */
 #define BCM6856_RNR_SLICE_INST_OFF	0x00010000UL	/* 32 KiB Instruction RAM (8192 words) */
@@ -67,6 +71,13 @@
 #define RNR_WMB_DOS_LAST_ALERT		0x0090U		/* 16B last DoS alert */
 #define RNR_WMB_M2U_LAST_INFO		0x0090U		/* 16B last M2U/tunnel info */
 #define RNR_WMB_M2U_SUB_TBL		0x0200U		/* 16 x 16B M2U subscribers */
+#define RNR_WMB_CNPL_PORT_G(p)		(0x0400U + ((p) * 4U))
+#define RNR_WMB_CNPL_PORT_Y(p)		(0x0420U + ((p) * 4U))
+#define RNR_WMB_CNPL_PORT_R(p)		(0x0440U + ((p) * 4U))
+#define RNR_WMB_SBPM_RECLAIM_LIST	0x0400U		/* up to 128 x BE32 BN list (Role 10) */
+#define RNR_WMB_RXD_IN_RING		0x1200U		/* Core 3 Q0 ingress ring (64 x 16B) */
+#define RNR_WMB_RXD_Q1_IN_RING		0x1600U		/* Core 3 Q1 ingress ring (64 x 16B) */
+#define RNR_WMB_C7_JOB_RING		0x1200U		/* Core 7 job ring (128 x 64B) */
 #define RNR_WMB_KEY_SLOTS		0x0100U		/* 2 x 48B bench NATC keys */
 #define RNR_WMB_KEY_STRIDE		48U
 #define RNR_WMB_MAGIC_RUN		0x42434d36U	/* "BCM6" */
@@ -534,6 +545,7 @@ struct bcm6856_natc_tbl {
 	dma_addr_t key_dma;
 	void *res_va;
 	dma_addr_t res_dma;
+	u64 *slot_cookie;	/* per-slot flow cookie ownership under eng_lock */
 };
 
 struct bcm6856_natc_key {
@@ -576,6 +588,10 @@ struct bcm6856_flow_entry {
 	bool vlan_pop;
 	bool has_dmac_mangle;
 	bool has_smac_mangle;
+	u8 smac_idx;
+	u8 encap_idx;
+	bool has_smac_idx;
+	bool has_encap_idx;
 	u8 new_dmac[ETH_ALEN];
 	u8 new_smac[ETH_ALEN];
 	__be32 new_saddr4;
@@ -606,6 +622,7 @@ enum bcm6856_worker_role {
 	BCM6856_ROLE_PKTGEN_BENCH = 7,
 	BCM6856_ROLE_SELFTEST = 8,
 	BCM6856_ROLE_RX_RSS = 9,
+	BCM6856_ROLE_SBPM_RECLAIM = 10,
 };
 
 struct bcm6856_pktgen_result {
@@ -683,6 +700,8 @@ struct bcm6856_rnr_dev {
 	void __iomem *rnr_quad;
 	void __iomem *rnr_regs;
 	void __iomem *rnr_workers;	/* Cores 1..7 SRAM/IMEM/CNTXT (NEVER Core 0) */
+	void __iomem *core0_fp_ctrl;	/* Core 0 FP_INIT_DONE/FP_ENABLE (8B pause control) */
+	bool fp_paused_by_disable;
 
 	struct kobject *sysfs_kobj;
 	struct dentry *debugfs_dir;

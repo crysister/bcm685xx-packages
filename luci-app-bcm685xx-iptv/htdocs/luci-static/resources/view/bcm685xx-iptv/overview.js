@@ -141,8 +141,45 @@ function findIfaceInfo(data, name) {
 
 var IPTV_OV_CACHE_KEY = 'bcm_iptv_ov_v1';
 
+function createSyncSwitch(initialOn, onToggle, label, disabled) {
+	var isOn = !!initialOn;
+	var isDis = !!disabled;
+	var labelSpan = E('span', {}, [String(label || '')]);
+	var btn = E('button', {
+		type: 'button',
+		role: 'switch',
+		'aria-checked': isOn ? 'true' : 'false',
+		disabled: isDis ? 'disabled' : null,
+		'class': 'bcm-switch' + (isOn ? ' is-on' : '') + (isDis ? ' is-disabled' : ''),
+		style: 'border:0;background:transparent;padding:0;font-family:inherit;color:var(--bcm-text);font-size:13px;'
+	}, [
+		E('span', { 'class': 'bcm-switch-track' }, [
+			E('span', { 'class': 'bcm-switch-thumb' })
+		]),
+		labelSpan
+	]);
+	function sync(nextOn, nextDis, nextLabel) {
+		isOn = !!nextOn;
+		isDis = !!nextDis;
+		btn.setAttribute('aria-checked', isOn ? 'true' : 'false');
+		btn.classList.toggle('is-on', isOn);
+		btn.classList.toggle('is-disabled', isDis);
+		btn.disabled = isDis;
+		if (nextLabel !== undefined)
+			labelSpan.textContent = String(nextLabel);
+	}
+	btn.addEventListener('click', function() {
+		if (isDis) return;
+		var next = !isOn;
+		sync(next, isDis);
+		if (onToggle) onToggle(next, btn, sync);
+	});
+	return { el: btn, sync: sync };
+}
+
 return view.extend({
 	load: function() {
+		ui.loadCss();
 		var cached = ui.cacheGet(IPTV_OV_CACHE_KEY, 300000);
 		if (cached && !cached.__rpcError)
 			return Promise.resolve({ data: cached, fromCache: true });
@@ -204,7 +241,13 @@ return view.extend({
 		var bridgesHost = E('div', {});
 		var bridgesMsg = E('span', { 'class': 'bcm-row' });
 		var formMsg = E('span', { 'class': 'bcm-row' });
-		var updatedBadge = E('span', { 'class': 'bcm-pill bcm-num' }, [_('Waiting')]);
+		var updatedBadge = E('span', { 'class': 'bcm-pill bcm-num' }, [_('Waiting', 'bcm685xx-iptv')]);
+		var headerBadgesHost = E('span', { 'class': 'bcm-row', style: 'gap:6px;flex-wrap:wrap' });
+		var lastHeaderBadgeSig = null;
+		var headerMounted = false;
+		var lastBridgeSig = null;
+		var bridgeRowRefs = {};
+		var topoDebounceTimer = null;
 
 		var refreshBtn = ui.button(_('Refresh'), { icon: 'refresh', small: true });
 		var saveBtn = ui.button(_('Save and apply'), { kind: 'primary', icon: 'check', disabled: !L.hasViewPermission() || fromCache });
@@ -261,15 +304,24 @@ return view.extend({
 				? _('Updated %s · 5s refresh').format(lastUpdated.toLocaleTimeString())
 				: _('Awaiting initial read');
 
-			dom.content(headerHost, [ui.header(_('IPTV'), {
-				icon: 'tv',
-				subtitle: _('Broadcom BCM685xx VLAN topology, DHCP Option 60/61/121/249, Error-1302 bridge guard, and IGMP snooping.'),
-				badges: [
+			var badgeSig = mode + '|' + (mc.enabled ? (mc.engine || 'bcm685xx-iptv-msd') : 'off');
+			if (lastHeaderBadgeSig !== badgeSig) {
+				lastHeaderBadgeSig = badgeSig;
+				dom.content(headerBadgesHost, [
 					ui.pill(_('Mode') + ': ' + modeTitle(mode), mode === 'off' ? '' : 'accent'),
 					ui.pill(mc.enabled ? (mc.engine || 'bcm685xx-iptv-msd') : _('Proxy off'), mc.enabled ? 'ok' : '')
-				],
-				actions: [updatedBadge, refreshBtn]
-			})]);
+				]);
+			}
+
+			if (!headerMounted) {
+				headerMounted = true;
+				dom.content(headerHost, [ui.header(_('IPTV'), {
+					icon: 'tv',
+					subtitle: _('Broadcom BCM685xx VLAN topology, DHCP Option 60/61/121/249, Error-1302 bridge guard, and IGMP snooping.'),
+					badges: [headerBadgesHost],
+					actions: [updatedBadge, refreshBtn]
+				})]);
+			}
 		}
 
 		function renderKpis() {
@@ -634,58 +686,95 @@ return view.extend({
 		function renderBridges() {
 			var box = lastData && lastData.bridges;
 			if (!box || !box.ok) {
-				dom.content(bridgesHost, [ui.notice(_('Bridge configuration unavailable') + ': ' + boxErrorText(box), 'err')]);
+				var errSig = 'err:' + boxErrorText(box);
+				if (lastBridgeSig !== errSig) {
+					lastBridgeSig = errSig;
+					bridgeRowRefs = {};
+					dom.content(bridgesHost, [ui.notice(_('Bridge configuration unavailable') + ': ' + boxErrorText(box), 'err')]);
+				}
 				return;
 			}
 			var list = box.data || [];
 			if (!list.length) {
-				dom.content(bridgesHost, [E('div', { 'class': 'bcm-empty' }, _('No bridge device configured in /etc/config/network.'))]);
+				if (lastBridgeSig !== 'empty') {
+					lastBridgeSig = 'empty';
+					bridgeRowRefs = {};
+					dom.content(bridgesHost, [E('div', { 'class': 'bcm-empty' }, _('No bridge device configured in /etc/config/network.'))]);
+				}
 				return;
 			}
 
-			var rows = list.map(function(b) {
-				var on = (b.igmp_snooping === '1');
-				var isLan = (b.name === 'br-lan' || b.section === 'lan');
-				var sw = ui.toggleSwitch(on, function(targetBool, btnEl) {
-					var target = targetBool ? 1 : 0;
-					if (isLan && target === 1 && !confirm(_('Enabling IGMP snooping on %s may disrupt mDNS/HomeKit. Continue?').format(b.name))) {
-						renderBridges();
-						return;
-					}
-					btnEl.disabled = true;
-					dom.content(bridgesMsg, [ui.pill(_('Applying'), '')]);
-					callSafe(function() { return callSetIgmp(b.name, target); }).then(function(res) {
-						btnEl.disabled = false;
-						if (res && res.ok) {
-							dom.content(bridgesMsg, [ui.pill(res.warning ? (_('Updated with warning') + ': ' + res.warning) : _('IGMP snooping updated'), res.warning ? 'warn' : 'ok')]);
-							refreshLive();
+			var sig = list.map(function(b) {
+				return (b.name || '') + '|' + (b.kind || '') + '|' + ((b.ports && b.ports.length) ? b.ports.join(' ') : '-');
+			}).join(';');
+
+			if (lastBridgeSig !== sig) {
+				lastBridgeSig = sig;
+				bridgeRowRefs = {};
+				var rows = list.map(function(b) {
+					var on = (b.igmp_snooping === '1');
+					var isLan = (b.name === 'br-lan' || b.section === 'lan');
+					var pillSlot = E('span', {});
+					var rowRef = {
+						pillSlot: pillSlot,
+						busy: false,
+						lastOn: null,
+						isLan: isLan
+					};
+					var sw = createSyncSwitch(on, function(targetBool, btnEl, syncFn) {
+						var target = targetBool ? 1 : 0;
+						if (isLan && target === 1 && !confirm(_('Enabling IGMP snooping on %s may disrupt mDNS/HomeKit. Continue?').format(b.name))) {
+							syncFn(false, !L.hasViewPermission(), _('Off'));
+							return;
 						}
-						else {
-							dom.content(bridgesMsg, [ui.pill(_('Failed') + ': ' + (res && res.error ? res.error : _('no response')), 'err')]);
-							renderBridges();
-						}
-					});
-				}, {
-					label: on ? _('On') : _('Off'),
-					disabled: !L.hasViewPermission()
+						rowRef.busy = true;
+						syncFn(targetBool, true, targetBool ? _('On') : _('Off'));
+						dom.content(bridgesMsg, [ui.pill(_('Applying'), '')]);
+						callSafe(function() { return callSetIgmp(b.name, target); }).then(function(res) {
+							rowRef.busy = false;
+							if (res && res.ok) {
+								dom.content(bridgesMsg, [ui.pill(res.warning ? (_('Updated with warning') + ': ' + res.warning) : _('IGMP snooping updated'), res.warning ? 'warn' : 'ok')]);
+								refreshLive();
+							}
+							else {
+								dom.content(bridgesMsg, [ui.pill(_('Failed') + ': ' + (res && res.error ? res.error : _('no response')), 'err')]);
+								syncFn(!targetBool, !L.hasViewPermission(), !targetBool ? _('On') : _('Off'));
+							}
+						});
+					}, on ? _('On') : _('Off'), !L.hasViewPermission());
+					rowRef.sw = sw;
+					bridgeRowRefs[b.name] = rowRef;
+
+					return {
+						name: b.name,
+						type: b.kind === 'device' ? _('Device') : _('Net Interface'),
+						ports: (b.ports && b.ports.length) ? b.ports.join(' ') : '-',
+						snooping: pillSlot,
+						toggle: sw.el
+					};
 				});
 
-				return {
-					name: b.name,
-					type: b.kind === 'device' ? _('Device') : _('Net Interface'),
-					ports: (b.ports && b.ports.length) ? b.ports.join(' ') : '-',
-					snooping: on ? ui.pill(_('Enabled'), isLan ? 'warn' : 'ok') : ui.pill(_('Disabled'), ''),
-					toggle: sw
-				};
-			});
+				dom.content(bridgesHost, [ui.table([
+					{ key: 'name', label: _('Bridge'), mono: true },
+					{ key: 'type', label: _('Type') },
+					{ key: 'ports', label: _('Ports'), mono: true },
+					{ key: 'snooping', label: _('IGMP Snooping') },
+					{ key: 'toggle', label: _('Toggle') }
+				], rows)]);
+			}
 
-			dom.content(bridgesHost, [ui.table([
-				{ key: 'name', label: _('Bridge'), mono: true },
-				{ key: 'type', label: _('Type') },
-				{ key: 'ports', label: _('Ports'), mono: true },
-				{ key: 'snooping', label: _('IGMP Snooping') },
-				{ key: 'toggle', label: _('Toggle') }
-			], rows)]);
+			/* Update bridge snooping pills & switch state in place across 5s polls */
+			list.forEach(function(b) {
+				var r = bridgeRowRefs[b.name];
+				if (!r) return;
+				var on = (b.igmp_snooping === '1');
+				if (r.lastOn !== on) {
+					r.lastOn = on;
+					dom.content(r.pillSlot, [on ? ui.pill(_('Enabled'), r.isLan ? 'warn' : 'ok') : ui.pill(_('Disabled'), '')]);
+				}
+				if (!r.busy)
+					r.sw.sync(on, !L.hasViewPermission(), on ? _('On') : _('Off'));
+			});
 		}
 
 		function configSignature(data) {
@@ -767,11 +856,21 @@ return view.extend({
 			return pending;
 		}
 
+		function scheduleTopologyRender() {
+			if (topoDebounceTimer)
+				window.clearTimeout(topoDebounceTimer);
+			topoDebounceTimer = window.setTimeout(function() {
+				topoDebounceTimer = null;
+				if (!disposed)
+					renderTopology();
+			}, 150);
+		}
+
 		[inIface, inMcastIface, inSvcVlan, inMcastVlan, inSvcPort, inMcastPort, inTable, inStaticFdb, inOpt60, inOpt61].forEach(function(inp) {
 			inp.addEventListener('input', function() {
 				dirty = true;
 				readInputsIntoDraft();
-				renderTopology();
+				scheduleTopologyRender();
 			});
 		});
 
@@ -894,6 +993,10 @@ return view.extend({
 			if (disposed)
 				return;
 			disposed = true;
+			if (topoDebounceTimer) {
+				window.clearTimeout(topoDebounceTimer);
+				topoDebounceTimer = null;
+			}
 			if (pollFn)
 				poll.remove(pollFn);
 			if (stopVisible)

@@ -122,14 +122,31 @@ function to_bool(v) {
 function parse_num(v) {
 	if (v == null)
 		return null;
-	if (type(v) == 'int' || type(v) == 'double')
+	let t = type(v);
+	if (t == 'int' || t == 'double')
 		return v;
 	let s = trim('' + v);
-	if (match(s, /^0[xX][0-9a-fA-F]+$/))
+	let len = length(s);
+	if (len == 0)
+		return null;
+	let c0 = ord(s, 0);
+	if (len > 2 && c0 == 48 && (ord(s, 1) == 120 || ord(s, 1) == 88)) {
+		for (let i = 2; i < len; i++) {
+			let c = ord(s, i);
+			if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
+				return null;
+		}
 		return hex(s);
-	if (match(s, /^-?[0-9]+$/))
-		return int(s);
-	return null;
+	}
+	let start = (c0 == 45) ? 1 : 0;
+	if (start >= len)
+		return null;
+	for (let i = start; i < len; i++) {
+		let c = ord(s, i);
+		if (c < 48 || c > 57)
+			return null;
+	}
+	return int(s);
 }
 
 function normalize_omcc_version(v) {
@@ -193,52 +210,60 @@ export function redact_deep(val) {
 	return val;
 };
 
+function kv_assign(out, k, v) {
+	if (STRING_KV_KEYS[k]) {
+		out[k] = v;
+	} else {
+		let num = parse_num(v);
+		out[k] = num != null ? num : v;
+	}
+}
+
 export function parse_kv(text) {
 	let out = {};
 	if (!text)
 		return out;
-	for (let raw_line in split(text, /[\r\n]+/)) {
+	let lines = split(text, '\n');
+	for (let raw_line in lines) {
 		let line = trim(raw_line);
-		if (!line || substr(line, 0, 1) == '#')
+		let llen = length(line);
+		if (llen == 0 || ord(line, 0) == 35)
 			continue;
 		let first_eq = index(line, '=');
-		let first_key = first_eq > 0 ? trim(substr(line, 0, first_eq)) : '';
+		if (first_eq <= 0)
+			continue;
+		let first_key = trim(substr(line, 0, first_eq));
 		if (first_key == 'last_hw_lpbk_detail' || first_key == 'detail') {
 			out[first_key] = trim(substr(line, first_eq + 1));
 			continue;
 		}
-		let toks = split(line, /\s+/);
-		let eq_toks = 0;
-		for (let t in toks) {
-			if (index(t, '=') > 0)
-				eq_toks++;
+		/* Fast path: single key=value per line (no whitespace or single '=' in line) */
+		if (index(line, '=', first_eq + 1) < 0) {
+			kv_assign(out, first_key, trim(substr(line, first_eq + 1)));
+			continue;
 		}
-		if (eq_toks > 1) {
-			for (let t in toks) {
-				let idx = index(t, '=');
-				if (idx <= 0)
-					continue;
-				let k = substr(t, 0, idx);
-				let v = substr(t, idx + 1);
-				if (STRING_KV_KEYS[k]) {
-					out[k] = v;
-				} else {
-					let num = parse_num(v);
-					out[k] = num != null ? num : v;
-				}
+		/* Multi-token line: scan whitespace-delimited k=v tokens without regex */
+		let i = 0;
+		while (i < llen) {
+			while (i < llen) {
+				let ch = ord(line, i);
+				if (ch != 32 && ch != 9)
+					break;
+				i++;
 			}
-		} else {
-			let idx = index(line, '=');
-			if (idx <= 0)
-				continue;
-			let k = trim(substr(line, 0, idx));
-			let v = trim(substr(line, idx + 1));
-			if (STRING_KV_KEYS[k]) {
-				out[k] = v;
-			} else {
-				let num = parse_num(v);
-				out[k] = num != null ? num : v;
+			if (i >= llen)
+				break;
+			let start = i;
+			while (i < llen) {
+				let ch = ord(line, i);
+				if (ch == 32 || ch == 9)
+					break;
+				i++;
 			}
+			let tok = substr(line, start, i - start);
+			let idx = index(tok, '=');
+			if (idx > 0)
+				kv_assign(out, substr(tok, 0, idx), substr(tok, idx + 1));
 		}
 	}
 	return out;
@@ -578,11 +603,11 @@ function detect_optical_caps(chip, kv) {
 	};
 }
 
-export function factory_identity() {
+export function factory_identity(cfg_in) {
 	let drv = is_dir(SYS_PON);
 	let raw = drv ? read_str(SYS_PON + '/factory_identity') : null;
 	let kv = parse_kv(raw);
-	let cfg = read_uci_pon();
+	let cfg = cfg_in || read_uci_pon();
 	let board = read_str('/tmp/sysinfo/board_name') || 'broadcom,bcm685xx';
 
 	let sn = '' + (kv.gpon_sn || kv.serial_number || '');
@@ -727,8 +752,8 @@ function default_oam_status(cfg) {
 	};
 }
 
-export function omci_status() {
-	let cfg = read_uci_pon();
+export function omci_status(cfg_in) {
+	let cfg = cfg_in || read_uci_pon();
 	let raw = fs.readfile(OMCI_STATUS_PATH);
 	let data = null;
 	if (raw) {
@@ -801,10 +826,10 @@ export function omci_status() {
 	return redact_deep(data);
 };
 
-export function datapath(omci_in) {
+export function datapath(omci_in, cfg_in) {
 	let drv = is_dir(SYS_PON);
 	let raw = drv ? read_str(SYS_PON + '/datapath') : null;
-	let omci = omci_in || omci_status();
+	let omci = omci_in || omci_status(cfg_in);
 	let k_parsed = null;
 	let k_tconts = [];
 	let k_gems = [];
@@ -820,25 +845,46 @@ export function datapath(omci_in) {
 			if (type(k_parsed.gems) == 'array') k_gems = k_parsed.gems;
 			if (type(k_parsed.vlans) == 'array') k_vlans = k_parsed.vlans;
 		} else {
-			for (let raw_line in split(raw, /[\r\n]+/)) {
+			for (let raw_line in split(raw, '\n')) {
 				let line = trim(raw_line);
-				if (!line || substr(line, 0, 1) == '#')
+				if (!line || ord(line, 0) == 35)
 					continue;
+				let sp = index(line, ' ');
+				let head = lc(sp > 0 ? substr(line, 0, sp) : line);
 				let kv = parse_kv(line);
-				if (match(line, /^tcont\b/i))
+				if (head == 'tcont')
 					push(k_tconts, kv);
-				else if (match(line, /^gem\b/i))
+				else if (head == 'gem')
 					push(k_gems, kv);
-				else if (match(line, /^vlan\b/i))
+				else if (head == 'vlan')
 					push(k_vlans, kv);
 			}
 		}
 	}
 
 	let omci_dp = (omci && type(omci.datapath) == 'object') ? omci.datapath : {};
-	let tconts = (type(omci_dp.tconts) == 'array' && length(omci_dp.tconts) > 0) ? omci_dp.tconts : k_tconts;
-	let gems = (type(omci_dp.gems) == 'array' && length(omci_dp.gems) > 0) ? omci_dp.gems : k_gems;
-	let vlans = (type(omci_dp.vlans) == 'array' && length(omci_dp.vlans) > 0) ? omci_dp.vlans : k_vlans;
+	let tconts = length(k_tconts) > 0 ? k_tconts :
+		((type(omci_dp.tconts) == 'array' && length(omci_dp.tconts) > 0)
+			? map(omci_dp.tconts, (v, i) => type(v) == 'object' ? v : { id: i + 1, alloc_id: v })
+			: []);
+	let gems = length(k_gems) > 0 ? k_gems :
+		((type(omci_dp.gems) == 'array' && length(omci_dp.gems) > 0) ? omci_dp.gems : []);
+	for (let g in gems) {
+		if (type(g) == 'object') {
+			if (g.encrypted == null && g.enc != null)
+				g.encrypted = g.enc;
+			else if (g.enc == null && g.encrypted != null)
+				g.enc = g.encrypted;
+			if (g.multicast == null && g.mcast != null)
+				g.multicast = g.mcast;
+			else if (g.mcast == null && g.multicast != null)
+				g.mcast = g.multicast;
+		}
+	}
+	let vlans = length(k_vlans) > 0 ? k_vlans :
+		((type(omci_dp.vlans) == 'array' && length(omci_dp.vlans) > 0)
+			? map(omci_dp.vlans, (v) => type(v) == 'object' ? v : { vid: v })
+			: []);
 	let oam_vlans = (omci && type(omci.oam) == 'object' && type(omci.oam.vlans) == 'array') ? omci.oam.vlans : [];
 	let mcast_vlans = (omci && type(omci.mcast_vlans) == 'array') ? omci.mcast_vlans : [];
 
@@ -859,8 +905,9 @@ function read_led(path) {
 	let trig = read_str(path + '/trigger');
 	let active_trig = null;
 	if (trig) {
-		let m = match(trig, /\[([^\]]+)\]/);
-		active_trig = m ? m[1] : trig;
+		let lb = index(trig, '[');
+		let rb = lb >= 0 ? index(trig, ']', lb + 1) : -1;
+		active_trig = (lb >= 0 && rb > lb) ? substr(trig, lb + 1, rb - lb - 1) : trig;
 	}
 	let val = br != null ? (parse_num(br) ?? 0) : 0;
 	let state = active_trig == 'timer' ? 'blink' : (val > 0 ? 'on' : 'off');
@@ -1065,9 +1112,9 @@ export function status() {
 	let ploam_kv = parse_kv(ploam_raw);
 	let opt = optical();
 	let cfg = read_uci_pon();
-	let omci = omci_status();
-	let fac = factory_identity();
-	let dp = datapath(omci);
+	let omci = omci_status(cfg);
+	let fac = factory_identity(cfg);
+	let dp = datapath(omci, cfg);
 	let caps = detect_optical_caps(fac.bob_chiptype, st_kv);
 
 	let enabled = st_kv.enabled != null ? to_bool(st_kv.enabled) : to_bool(cfg.enabled);
@@ -1397,24 +1444,27 @@ export function apply_config(opts) {
 
 	/* Step 2: Push UCI parameters to kernel sysfs (allowing empty clears for optional fields) */
 	if (drv) {
-		if (write_sysfs_if_present('enabled', en) !== null)
+		let en_wr = write_sysfs_if_present('enabled', en);
+		if (en_wr === true)
 			applied.enabled = en;
-		else if (write_sysfs_if_present('enable', en) !== null)
+		else if (en_wr === null && write_sysfs_if_present('enable', en) === true)
 			applied.enable = en;
 
 		let target_mode = lc(cfg.mode || 'auto');
-		let fac_caps = factory_identity();
+		let fac_caps = factory_identity(cfg);
 		let sup_modes = (fac_caps && type(fac_caps.supported_modes) == 'array') ? fac_caps.supported_modes : null;
 		if (target_mode != 'off' && sup_modes && index(sup_modes, target_mode) == -1) {
 			push(warnings, sprintf('Configured mode "%s" is unsupported by optical transceiver (%s); falling back to auto',
 				target_mode, fac_caps.optical_wavelength || 'unknown'));
 			target_mode = 'auto';
 		}
-		if (write_sysfs_if_present('mode', target_mode) !== null)
+		if (write_sysfs_if_present('mode', target_mode) === true)
 			applied.mode = target_mode;
+		else if (fs.access(SYS_PON + '/mode', 'w'))
+			push(warnings, 'Failed to apply PON mode to kernel sysfs: ' + target_mode);
 
-		if (write_sysfs_if_present('epon_mac', cfg.onu_mac) !== null ||
-		    write_sysfs_if_present('onu_mac', cfg.onu_mac) !== null)
+		let mac_wr = write_sysfs_if_present('epon_mac', cfg.onu_mac);
+		if (mac_wr === true || (mac_wr === null && write_sysfs_if_present('onu_mac', cfg.onu_mac) === true))
 			applied.epon_mac = cfg.onu_mac;
 
 		for (let opt in [ 'serial_number', 'ploam_password', 'registration_id',
@@ -1424,19 +1474,21 @@ export function apply_config(opts) {
 			let wr = write_sysfs_if_present(opt, val);
 			if (wr === false && opt == 'omcc_version' && val == '')
 				wr = write_sysfs_if_present(opt, BOARD_DEFAULTS.omcc_version);
-			if (wr !== null) {
+			if (wr === true) {
 				if (is_secret_key(opt))
 					applied[opt] = val != '' ? '[REDACTED]' : '';
 				else
 					applied[opt] = val;
+			} else if (wr === false) {
+				push(warnings, 'Kernel rejected sysfs write for ' + opt);
 			}
 		}
 
 		if (en == '0') {
-			if (write_sysfs_if_present('service_ready', '0') !== null)
+			if (write_sysfs_if_present('service_ready', '0') === true)
 				applied.service_ready = '0';
 		} else if (to_bool(cfg.force_service_ready)) {
-			if (write_sysfs_if_present('service_ready', '1') !== null)
+			if (write_sysfs_if_present('service_ready', '1') === true)
 				applied.service_ready = '1';
 		}
 	} else {
@@ -1454,11 +1506,9 @@ export function apply_config(opts) {
 			let wr = write_str(allow_path, '1');
 			let st = status();
 			if (!wr || !st.laser_tx_allow) {
-				let cur = uci.cursor();
-				cur.set('pon', 'pon', 'laser_tx_enable', '0');
-				cur.commit('pon');
+				/* Do NOT overwrite UCI laser_tx_enable='0' on boot LOS/TDMA defer */
 				let reason = st.tx_block_reason || 'tdma_not_ready';
-				push(warnings, 'Laser TX blocked by kernel interlock: ' + reason);
+				push(warnings, 'Laser TX deferred by kernel interlock: ' + reason);
 				applied.laser_tx_allow = '0';
 			} else {
 				applied.laser_tx_allow = '1';
@@ -1500,7 +1550,7 @@ export function diagnose() {
 	let oam = (type(omci.oam) == 'object') ? omci.oam : {};
 	let es = (type(omci.enhanced_security) == 'object') ? omci.enhanced_security : {};
 	let ploam = st.ploam || {};
-	let cfg = read_uci_pon();
+	let cfg = st.config || {};
 
 	let eff_mode = lc((st.active_mode && st.active_mode != 'none') ? st.active_mode : (st.mode || 'auto'));
 	let onu_st_up = uc(st.onu_state || 'O1');
@@ -1896,20 +1946,6 @@ export function redacted_snapshot() {
 		ok: true,
 		generated_at: time(),
 		status: st,
-		optical: st.optical,
-		factory_identity: st.factory_identity,
-		serdes: st.serdes,
-		wan_serdes: st.serdes,
-		xrdp_wan: st.xrdp_wan,
-		mac: st.mac,
-		mac_counters: st.mac_counters,
-		hw_selftest: st.hw_selftest,
-		pon0: st.pon0,
-		ploam: st.ploam,
-		omci: st.omci,
-		datapath: st.datapath,
-		leds: st.leds,
-		config: st.config,
 		events: get_events().events
 	});
 };

@@ -24,6 +24,41 @@ let _audit_plan_cache = { key: '', data: null };
 let _applimit_plan_cache = { key: '', data: null };
 let _audit_agg_cache = { key: '', hp_sig: '', alias_sig: '', top_seq: 0, ts: 0, data: null };
 let _audit_evgrp_cache = { key: '', ts: 0, device_groups: null };
+let _nft_cache = { ts_ms: 0, snap: null };
+let _nft_sets_cache = { ts_ms: 0, key: '', data: null };
+let _nft_bridge_cache = { ts_ms: 0, txt: '' };
+let _mirror_cache = { ts: 0, data: null };
+let _eee_cache = {};
+let _pause_cache = {};
+let _ethtool_k_cache = {};
+let _crypto_static_cache = null;
+let _rtnl_checked = false;
+let _rtnl_mod = null;
+
+function now_ms() {
+	let t = clock(true);
+	return t[0] * 1000 + int(t[1] / 1000000);
+}
+
+function get_rtnl() {
+	if (_rtnl_checked)
+		return _rtnl_mod;
+	_rtnl_checked = true;
+	try {
+		let loader = loadstring("import * as m from 'rtnl'; return m;");
+		if (type(loader) == 'function')
+			_rtnl_mod = loader();
+	} catch (e) {
+		_rtnl_mod = null;
+	}
+	return _rtnl_mod;
+}
+
+function invalidate_nft_cache() {
+	_nft_cache = { ts_ms: 0, snap: null };
+	_nft_sets_cache = { ts_ms: 0, key: '', data: null };
+	_nft_bridge_cache = { ts_ms: 0, txt: '' };
+}
 
 function invalidate_catalog_cache() {
 	_catalog_cache = null;
@@ -31,6 +66,7 @@ function invalidate_catalog_cache() {
 	_applimit_plan_cache = { key: '', data: null };
 	_audit_agg_cache = { key: '', hp_sig: '', alias_sig: '', top_seq: 0, ts: 0, data: null };
 	_audit_evgrp_cache = { key: '', ts: 0, device_groups: null };
+	invalidate_nft_cache();
 }
 
 function invalidate_runtime_caches() {
@@ -38,6 +74,8 @@ function invalidate_runtime_caches() {
 	_applimit_plan_cache = { key: '', data: null };
 	_audit_agg_cache = { key: '', hp_sig: '', alias_sig: '', top_seq: 0, ts: 0, data: null };
 	_audit_evgrp_cache = { key: '', ts: 0, device_groups: null };
+	_mirror_cache = { ts: 0, data: null };
+	invalidate_nft_cache();
 }
 
 function load_catalog_cached() {
@@ -368,12 +406,184 @@ function parse_ft_devices(nft_dump) {
 	return devs;
 }
 
-function read_host_block_counters() {
-	let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
-	let inet_txt = nft ? read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'bcm685xx_qos_host_block']) : '';
-	let br_txt = nft ? read_cmd_output([nft, 'list', 'table', 'bridge', 'bcm685xx_qos_br']) : '';
-	let dpi_txt = readfile(qos.dpi_proc_file('blocked_macs')) || '';
-	return qos.parse_host_block_counters(inet_txt, br_txt, dpi_txt);
+function nft_bin() {
+	if (access('/usr/sbin/nft', 'x')) return '/usr/sbin/nft';
+	if (access('/sbin/nft', 'x')) return '/sbin/nft';
+	return null;
+}
+
+function walk_nft_expr_setrefs(node, ref_sets) {
+	if (type(node) == 'string') {
+		if (substr(node, 0, 17) == '@bcm685xx_qos_app') {
+			let sn = substr(node, 1);
+			if (match(sn, /^bcm685xx_qos_app_c[0-7]_v[46]$/))
+				ref_sets[sn] = true;
+		}
+		return;
+	}
+	if (type(node) == 'array') {
+		for (let i = 0; i < length(node); i++)
+			walk_nft_expr_setrefs(node[i], ref_sets);
+		return;
+	}
+	if (type(node) == 'object') {
+		for (let k, v in node)
+			walk_nft_expr_setrefs(v, ref_sets);
+	}
+}
+
+function read_nft_fw4_cached() {
+	let now = now_ms();
+	if (_nft_cache.snap != null && (now - _nft_cache.ts_ms) < 2000)
+		return _nft_cache.snap;
+
+	let nft = nft_bin();
+	let snap = {
+		available: nft != null,
+		json_ok: false,
+		chains_present: {},
+		ft_present: false,
+		ft_devices: [],
+		has_flow_add: false,
+		mangle_rules: {},
+		mangle_total_packets: 0,
+		mangle_total_bytes: 0,
+		mangle_ref_sets: {},
+		chain_lines: {
+			bcm685xx_qos_applimit: [],
+			bcm685xx_qos_host_limit: [],
+			bcm685xx_qos_host_block: [],
+			bcm685xx_qos_dos: []
+		},
+		host_block_has_rules: false
+	};
+	if (!nft) {
+		_nft_cache = { ts_ms: now, snap };
+		return snap;
+	}
+
+	let raw = read_cmd_output([nft, '-j', '-t', 'list', 'table', 'inet', 'fw4']);
+	if (raw == '')
+		raw = read_cmd_output([nft, '-j', 'list', 'table', 'inet', 'fw4']);
+	let parsed = null;
+	if (raw != '') {
+		try { parsed = json(raw); } catch (e) { parsed = null; }
+	}
+	if (type(parsed) == 'object' && type(parsed.nftables) == 'array') {
+		snap.json_ok = true;
+		for (let i = 0; i < length(parsed.nftables); i++) {
+			let entry = parsed.nftables[i];
+			if (type(entry) != 'object')
+				continue;
+			if (type(entry.chain) == 'object' && entry.chain.name) {
+				snap.chains_present[entry.chain.name] = true;
+				continue;
+			}
+			if (type(entry.flowtable) == 'object' && entry.flowtable.name == 'ft') {
+				snap.ft_present = true;
+				let dev_val = entry.flowtable.dev;
+				let seen_d = {};
+				if (type(dev_val) == 'array') {
+					for (let d in dev_val) {
+						let ds = trim('' + d);
+						if (ds != '' && !seen_d[ds]) {
+							seen_d[ds] = true;
+							push(snap.ft_devices, ds);
+						}
+					}
+				} else if (type(dev_val) == 'string' && trim(dev_val) != '') {
+					push(snap.ft_devices, trim(dev_val));
+				}
+				continue;
+			}
+			if (type(entry.rule) != 'object')
+				continue;
+			let r = entry.rule;
+			let cname = r.chain || '';
+			if (cname == 'forward') {
+				if (!snap.has_flow_add && type(r.expr) == 'array') {
+					for (let ex in r.expr) {
+						if (type(ex) == 'object' && type(ex.flow) == 'object') {
+							let ft = '' + (ex.flow.flowtable ?? '');
+							if (ft == '@ft' || ft == 'ft') {
+								snap.has_flow_add = true;
+								break;
+							}
+						}
+					}
+				}
+				continue;
+			}
+			if (cname != 'bcm685xx_qos_mangle' &&
+			    cname != 'bcm685xx_qos_applimit' &&
+			    cname != 'bcm685xx_qos_host_limit' &&
+			    cname != 'bcm685xx_qos_host_block' &&
+			    cname != 'bcm685xx_qos_dos')
+				continue;
+
+			let pkts = null, bytes = null;
+			if (type(r.expr) == 'array') {
+				for (let ex in r.expr) {
+					if (type(ex) != 'object') continue;
+					if (type(ex.counter) == 'object') {
+						pkts = +(ex.counter.packets || 0);
+						bytes = +(ex.counter.bytes || 0);
+					}
+					if (cname == 'bcm685xx_qos_mangle')
+						walk_nft_expr_setrefs(ex, snap.mangle_ref_sets);
+				}
+			}
+			let cmt = type(r.comment) == 'string' ? r.comment : '';
+			if (cname == 'bcm685xx_qos_mangle') {
+				if (pkts != null && substr(cmt, 0, 13) == 'bcm685xx-qos:') {
+					let key = substr(cmt, 13);
+					if (!exists(snap.mangle_rules, key))
+						snap.mangle_rules[key] = { packets: 0, bytes: 0, instances: 0 };
+					snap.mangle_rules[key].packets += pkts;
+					snap.mangle_rules[key].bytes += bytes;
+					snap.mangle_rules[key].instances++;
+					snap.mangle_total_packets += pkts;
+					snap.mangle_total_bytes += bytes;
+				}
+			} else if (pkts != null && cmt != '') {
+				push(snap.chain_lines[cname], `counter packets ${pkts} bytes ${bytes} comment "${cmt}"`);
+				if (cname == 'bcm685xx_qos_host_block')
+					snap.host_block_has_rules = true;
+			}
+		}
+	}
+
+	_nft_cache = { ts_ms: now, snap };
+	return snap;
+}
+
+function get_nft_chain_text(snap, chain_name) {
+	if (snap && snap.json_ok) {
+		let arr = snap.chain_lines[chain_name];
+		let header = snap.chains_present[chain_name] ? (`chain ${chain_name} {\n`) : '';
+		if (arr && length(arr) > 0)
+			return header + join('\n', arr) + '\n';
+		return header;
+	}
+	let nft = nft_bin();
+	return nft ? read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', chain_name]) : '';
+}
+
+function read_host_block_counters(nft_snap_opt) {
+	let snap = nft_snap_opt || read_nft_fw4_cached();
+	let inet_txt = get_nft_chain_text(snap, 'bcm685xx_qos_host_block');
+	let br_txt = '';
+	if ((snap.json_ok && snap.host_block_has_rules) || (!snap.json_ok && inet_txt != '')) {
+		let now = now_ms();
+		if ((now - _nft_bridge_cache.ts_ms) < 2000) {
+			br_txt = _nft_bridge_cache.txt;
+		} else {
+			let nft = nft_bin();
+			br_txt = nft ? read_cmd_output([nft, 'list', 'table', 'bridge', 'bcm685xx_qos_br']) : '';
+			_nft_bridge_cache = { ts_ms: now, txt: br_txt };
+		}
+	}
+	return qos.parse_host_block_counters(inet_txt, br_txt, '');
 }
 
 function tc_bin() {
@@ -423,7 +633,7 @@ function parse_kv_blob(text) {
 	return out;
 }
 
-function read_rnr_overview() {
+function read_rnr_overview(include_raw) {
 	let en_raw = readfile('/sys/kernel/bcm6856_rnr/enable');
 	let feat_raw = readfile('/sys/kernel/bcm6856_rnr/features');
 	let natc_raw = readfile('/sys/kernel/bcm6856_rnr/natc_status');
@@ -436,15 +646,14 @@ function read_rnr_overview() {
 	let fp = parse_kv_blob(xrdp_fp);
 	let pol_bits = pol_raw != null ? (+trim(pol_raw)) : 0;
 
-	let natc_ctrs = parse_kv_blob(readfile('/sys/kernel/debug/bcm6856_rnr/natc_ctrs'));
-	let qm_raw = readfile('/sys/kernel/debug/bcm6856_rnr/qm_status');
-	let fpm_raw = readfile('/sys/kernel/debug/bcm6856_rnr/fpm_status');
-	let cnpl_raw = readfile('/sys/kernel/debug/bcm6856_rnr/cnpl_status');
-	let sbpm_raw = readfile('/sys/kernel/debug/bcm6856_rnr/sbpm_status');
-	let tcam_raw = readfile('/sys/kernel/debug/bcm6856_rnr/tcam_status');
-	let hash_raw = readfile('/sys/kernel/debug/bcm6856_rnr/hash_status');
+	let natc_ctrs = qos.parse_natc_ctrs(readfile('/sys/kernel/debug/bcm6856_rnr/natc_ctrs'));
+	let fp_hits = +(fp.hits ?? 0) + +(fp.v6_hits ?? 0);
+	let fp_miss = +(fp.miss ?? 0) + +(fp.v6_miss ?? 0);
+	let natc_hits = natc_ctrs.hits > 0 ? natc_ctrs.hits : (fp_hits > 0 ? fp_hits : +(natc.hits ?? natc.natc_hits ?? 0));
+	let natc_misses = natc_ctrs.misses > 0 ? natc_ctrs.misses : (fp_miss > 0 ? fp_miss : +(natc.misses ?? 0));
+	let fp_packets = fp_hits > 0 ? fp_hits : +(fp.packets ?? fp.tx_pkts ?? fp.rx_pkts ?? 0);
 
-	return {
+	let out = {
 		available,
 		enabled: trim(en_raw || '0') == '1',
 		xrdp_offload_enabled: trim(xrdp_en || '0') == '1',
@@ -453,26 +662,31 @@ function read_rnr_overview() {
 		fakeip_bypass: (pol_bits & 1) != 0,
 		drop_quic: (pol_bits & 2) != 0,
 		ipv6_fastpath: (pol_bits & 4) != 0,
-		active_flows: +(natc.active_flows ?? natc.flows ?? natc_ctrs.active_flows ?? 0),
-		entries: +(natc.active_flows ?? natc.flows ?? natc_ctrs.active_flows ?? 0),
-		natc_hits: +(natc.hits ?? natc.natc_hits ?? natc_ctrs.hits ?? fp.natc_hits ?? 0),
-		natc_misses: +(natc.misses ?? natc_ctrs.misses ?? 0),
-		fp_packets: +(fp.packets ?? fp.tx_pkts ?? fp.rx_pkts ?? 0),
+		active_flows: +(natc.active_flows ?? natc.flows ?? 0),
+		entries: +(natc.active_flows ?? natc.flows ?? 0),
+		natc_hits,
+		natc_misses,
+		fp_packets,
+		fp_misses: fp_miss,
 		fp_bytes: +(fp.bytes ?? 0),
-		natc_ctrs,
-		qm: parse_kv_blob(qm_raw),
-		qm_raw: qm_raw ? trim(qm_raw) : '',
-		fpm: parse_kv_blob(fpm_raw),
-		fpm_raw: fpm_raw ? trim(fpm_raw) : '',
-		cnpl_dbg: parse_kv_blob(cnpl_raw),
-		cnpl_raw: cnpl_raw ? trim(cnpl_raw) : '',
-		sbpm: parse_kv_blob(sbpm_raw),
-		sbpm_raw: sbpm_raw ? trim(sbpm_raw) : '',
-		tcam: parse_kv_blob(tcam_raw),
-		tcam_raw: tcam_raw ? trim(tcam_raw) : '',
-		hash: parse_kv_blob(hash_raw),
-		hash_raw: hash_raw ? trim(hash_raw) : ''
+		natc_ctrs
 	};
+
+	if (include_raw) {
+		let qm_raw = readfile('/sys/kernel/debug/bcm6856_rnr/qm_status');
+		let fpm_raw = readfile('/sys/kernel/debug/bcm6856_rnr/fpm_status');
+		let cnpl_raw = readfile('/sys/kernel/debug/bcm6856_rnr/cnpl_status');
+		let sbpm_raw = readfile('/sys/kernel/debug/bcm6856_rnr/sbpm_status');
+		out.qm = parse_kv_blob(qm_raw);
+		out.qm_raw = qm_raw ? trim(qm_raw) : '';
+		out.fpm = parse_kv_blob(fpm_raw);
+		out.fpm_raw = fpm_raw ? trim(fpm_raw) : '';
+		out.cnpl_dbg = parse_kv_blob(cnpl_raw);
+		out.cnpl_raw = cnpl_raw ? trim(cnpl_raw) : '';
+		out.sbpm = parse_kv_blob(sbpm_raw);
+		out.sbpm_raw = sbpm_raw ? trim(sbpm_raw) : '';
+	}
+	return out;
 }
 
 function read_rnr_qos_policer() {
@@ -521,8 +735,8 @@ function read_rnr_natc_flows() {
 	return qos.parse_rnr_natc_flows(readfile('/sys/kernel/debug/bcm6856_rnr/flows'));
 }
 
-function read_dpi_summary_compat() {
-	let rnr_dpi = read_rnr_dpi_audit();
+function read_dpi_summary_compat(rnr_dpi_opt) {
+	let rnr_dpi = rnr_dpi_opt || read_rnr_dpi_audit();
 	let classified = (rnr_dpi.tls_sni || 0) + (rnr_dpi.http_host || 0) + (rnr_dpi.dns || 0) +
 		(rnr_dpi.quic || 0) + (rnr_dpi.ssh || 0) + (rnr_dpi.p2p || 0);
 	return {
@@ -554,8 +768,8 @@ function read_dpi_summary_compat() {
 	};
 }
 
-function read_dpi_apps_compat() {
-	let rnr_dpi = read_rnr_dpi_audit();
+function read_dpi_apps_compat(rnr_dpi_opt) {
+	let rnr_dpi = rnr_dpi_opt || read_rnr_dpi_audit();
 	let items = [];
 	for (let r in (rnr_dpi.rules || [])) {
 		push(items, {
@@ -574,11 +788,23 @@ function read_dpi_apps_compat() {
 	return items;
 }
 
-function read_fw4_offload_info() {
-	let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
-	let ft_raw = nft ? read_cmd_output([nft, 'list', 'flowtable', 'inet', 'fw4', 'ft']) : '';
-	let fwd_raw = nft ? read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'forward']) : '';
-	let ft_devices = parse_ft_devices(ft_raw);
+function read_fw4_offload_info(nft_snap_opt) {
+	let snap = nft_snap_opt || read_nft_fw4_cached();
+	let ft_devices = [];
+	let flowtable_ft = false;
+	let has_flow_add = false;
+	if (snap.json_ok) {
+		flowtable_ft = snap.ft_present;
+		ft_devices = snap.ft_devices;
+		has_flow_add = snap.has_flow_add;
+	} else {
+		let nft = nft_bin();
+		let ft_raw = nft ? read_cmd_output([nft, 'list', 'flowtable', 'inet', 'fw4', 'ft']) : '';
+		let fwd_raw = nft ? read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'forward']) : '';
+		ft_devices = parse_ft_devices(ft_raw);
+		flowtable_ft = ft_raw != '' && index(ft_raw, 'flowtable ft') >= 0;
+		has_flow_add = index(fwd_raw, 'flow add @ft') >= 0;
+	}
 	let wan_info = discover_wan_ifnames();
 	let wan_in_ft = false;
 	for (let wd in wan_info.list) {
@@ -595,7 +821,7 @@ function read_fw4_offload_info() {
 		});
 	} catch (e) {}
 	return {
-		flowtable_ft: ft_raw != '' && index(ft_raw, 'flowtable ft') >= 0,
+		flowtable_ft,
 		bridge_fb: false,
 		ft_devices,
 		wan_dev: wan_info.primary,
@@ -604,39 +830,68 @@ function read_fw4_offload_info() {
 		flow_offloading: fo,
 		flow_offloading_hw: fo_hw,
 		fullcone: fc,
-		has_flow_add: index(fwd_raw, 'flow add @ft') >= 0
+		has_flow_add
 	};
 }
 
-function read_hostpol_fresh() {
-	let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
-	let dump = nft ? read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'bcm685xx_qos_host_limit']) : '';
-	let ctx = cursor();
-	ctx.load('bcm685xx_qos');
+function read_hostpol_fresh(ctx_opt, nft_snap_opt) {
+	let snap = nft_snap_opt || read_nft_fw4_cached();
+	let dump = get_nft_chain_text(snap, 'bcm685xx_qos_host_limit');
+	let ctx = ctx_opt || cursor();
+	if (!ctx_opt) ctx.load('bcm685xx_qos');
 	let hosts = [];
 	ctx.foreach('bcm685xx_qos', 'host', (s) => push(hosts, s));
 	return qos.parse_host_limit_nft_status(dump, hosts, localtime());
 }
 
 function read_port_eee(ethtool, dev, carrier) {
-	if (!ethtool || !carrier) return { supported: false, enabled: false, active: false };
-	let raw = read_cmd_output([ethtool, '--show-eee', dev]);
-	if (!raw || index(lc(raw), 'not supported') >= 0)
+	if (!ethtool || !carrier)
 		return { supported: false, enabled: false, active: false };
+	let cached = _eee_cache[dev];
+	let now = time();
+	if (cached) {
+		if (cached.permanent)
+			return cached.val;
+		if (cached.carrier == carrier && (now - cached.ts) < 30)
+			return cached.val;
+	}
+	let raw = read_cmd_output([ethtool, '--show-eee', dev]);
+	if (!raw || index(lc(raw), 'not supported') >= 0) {
+		let val = { supported: false, enabled: false, active: false };
+		_eee_cache[dev] = { ts: now, carrier, permanent: true, val };
+		return val;
+	}
 	let en = match(raw, /EEE status:\s*enabled/i) != null;
 	let act = match(raw, /EEE status:.*active/i) != null;
-	return { supported: true, enabled: en, active: act };
+	let val = { supported: true, enabled: en, active: act };
+	_eee_cache[dev] = { ts: now, carrier, permanent: false, val };
+	return val;
 }
 
 function read_port_pause(ethtool, dev, carrier) {
-	if (!ethtool || !carrier) return { autoneg: false, rx: false, tx: false };
+	if (!ethtool || !carrier)
+		return { autoneg: false, rx: false, tx: false };
+	let cached = _pause_cache[dev];
+	let now = time();
+	if (cached) {
+		if (cached.permanent)
+			return cached.val;
+		if (cached.carrier == carrier && (now - cached.ts) < 30)
+			return cached.val;
+	}
 	let raw = read_cmd_output([ethtool, '-a', dev]);
-	if (!raw) return { autoneg: false, rx: false, tx: false };
-	return {
+	if (!raw || index(lc(raw), 'not supported') >= 0) {
+		let val = { autoneg: false, rx: false, tx: false };
+		_pause_cache[dev] = { ts: now, carrier, permanent: !raw ? false : true, val };
+		return val;
+	}
+	let val = {
 		autoneg: match(raw, /Autonegotiate:\s*on/i) != null,
 		rx: match(raw, /RX:\s*on/i) != null,
 		tx: match(raw, /TX:\s*on/i) != null
 	};
+	_pause_cache[dev] = { ts: now, carrier, permanent: false, val };
+	return val;
 }
 
 function read_all_tc_qdiscs_by_dev(tc) {
@@ -659,11 +914,11 @@ function read_all_tc_qdiscs_by_dev(tc) {
 	return map_out;
 }
 
-function inspect_ni_ports(include_raw) {
+function inspect_ni_ports(include_raw, cnpl_opt) {
 	let tc = tc_bin();
 	let et = ethtool_bin();
 	let qmap = read_all_tc_qdiscs_by_dev(tc);
-	let cnpl = read_rnr_qos_policer();
+	let cnpl = cnpl_opt || read_rnr_qos_policer();
 	let devs = qos.discover_ni_ports();
 	let items = [];
 	let base = qos.sys_net_dir();
@@ -700,80 +955,124 @@ function inspect_ni_ports(include_raw) {
 	return items;
 }
 
-function read_nft_stats() {
-	let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
+function read_nft_stats(nft_snap_opt) {
+	let nft = nft_bin();
 	if (!nft)
 		return { available: false, active: false, rules: {}, sets: {}, app_sets: {}, app_ip_total: 0, total_packets: 0, total_bytes: 0 };
-	let dump = read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'bcm685xx_qos_mangle']);
+	let snap = nft_snap_opt || read_nft_fw4_cached();
 	let rules = {};
 	let total_packets = 0;
 	let total_bytes = 0;
-	let active = index(dump, 'chain bcm685xx_qos_mangle') >= 0;
+	let active = false;
 	let ref_sets = {};
-	for (let line in split(dump || '', '\n')) {
-		let sm = match(line, /@(bcm685xx_qos_app_c[0-7]_v[46])\b/);
-		if (sm != null)
-			ref_sets[sm[1]] = true;
-		let m = match(line, /counter packets ([0-9]+) bytes ([0-9]+).*comment "bcm685xx-qos:([^"]+)"/);
-		if (m == null) continue;
-		let pkts = +m[1], bytes = +m[2], key = m[3];
-		if (!exists(rules, key)) rules[key] = { packets: 0, bytes: 0, instances: 0 };
-		rules[key].packets += pkts;
-		rules[key].bytes += bytes;
-		rules[key].instances++;
-		total_packets += pkts;
-		total_bytes += bytes;
+
+	if (snap.json_ok) {
+		active = !!snap.chains_present['bcm685xx_qos_mangle'];
+		rules = snap.mangle_rules;
+		total_packets = snap.mangle_total_packets;
+		total_bytes = snap.mangle_total_bytes;
+		ref_sets = snap.mangle_ref_sets;
+	} else {
+		let dump = read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'bcm685xx_qos_mangle']);
+		active = index(dump, 'chain bcm685xx_qos_mangle') >= 0;
+		for (let line in split(dump || '', '\n')) {
+			let sm = match(line, /@(bcm685xx_qos_app_c[0-7]_v[46])\b/);
+			if (sm != null)
+				ref_sets[sm[1]] = true;
+			let m = match(line, /counter packets ([0-9]+) bytes ([0-9]+).*comment "bcm685xx-qos:([^"]+)"/);
+			if (m == null) continue;
+			let pkts = +m[1], bytes = +m[2], key = m[3];
+			if (!exists(rules, key)) rules[key] = { packets: 0, bytes: 0, instances: 0 };
+			rules[key].packets += pkts;
+			rules[key].bytes += bytes;
+			rules[key].instances++;
+			total_packets += pkts;
+			total_bytes += bytes;
+		}
 	}
+
 	let sets = {};
 	let app_sets = {};
 	let app_ip_total = 0;
 	let set_names = sort(keys(ref_sets));
 	if (length(set_names) > 0) {
-		let batch_cmds = map(set_names, (sn) => `list set inet fw4 ${sn}`);
-		let raw = read_cmd_output([nft, '-j', join('; ', batch_cmds)]);
-		let parsed = null;
-		if (raw != '') {
-			try { parsed = json(raw); } catch (e) { parsed = null; }
-		}
-		let counts = {};
-		if (type(parsed) == 'object' && type(parsed.nftables) == 'array') {
-			for (let entry in parsed.nftables) {
-				if (type(entry) != 'object' || type(entry.set) != 'object')
-					continue;
-				let sname = '' + (entry.set.name ?? '');
-				let sm = match(sname, /^bcm685xx_qos_app_c([0-7])_v([46])$/);
-				if (sm == null) continue;
-				let ck = sm[1];
-				let fam = 'v' + sm[2];
-				let cnt = type(entry.set.elem) == 'array' ? length(entry.set.elem) : 0;
-				if (!exists(counts, ck)) counts[ck] = { v4: 0, v6: 0 };
-				counts[ck][fam] = cnt;
+		let skey = join(',', set_names);
+		let now = now_ms();
+		if (_nft_sets_cache.data != null && _nft_sets_cache.key == skey && (now - _nft_sets_cache.ts_ms) < 2000) {
+			sets = _nft_sets_cache.data.sets;
+			app_sets = _nft_sets_cache.data.app_sets;
+			app_ip_total = _nft_sets_cache.data.app_ip_total;
+		} else {
+			let batch_cmds = map(set_names, (sn) => `list set inet fw4 ${sn}`);
+			let raw = read_cmd_output([nft, '-j', join('; ', batch_cmds)]);
+			let parsed = null;
+			if (raw != '') {
+				try { parsed = json(raw); } catch (e) { parsed = null; }
 			}
-		}
-		for (let c = 0; c <= qos.COS_MAX; c++) {
-			let ck = '' + c;
-			let rec = counts[ck];
-			if (rec && (rec.v4 > 0 || rec.v6 > 0)) {
-				sets[ck] = { v4: rec.v4, v6: rec.v6 };
-				app_sets['c' + c] = { v4: rec.v4, v6: rec.v6, total: rec.v4 + rec.v6 };
-				app_ip_total += rec.v4 + rec.v6;
+			let counts = {};
+			if (type(parsed) == 'object' && type(parsed.nftables) == 'array') {
+				for (let entry in parsed.nftables) {
+					if (type(entry) != 'object' || type(entry.set) != 'object')
+						continue;
+					let sname = '' + (entry.set.name ?? '');
+					let sm = match(sname, /^bcm685xx_qos_app_c([0-7])_v([46])$/);
+					if (sm == null) continue;
+					let ck = sm[1];
+					let fam = 'v' + sm[2];
+					let cnt = type(entry.set.elem) == 'array' ? length(entry.set.elem) : 0;
+					if (!exists(counts, ck)) counts[ck] = { v4: 0, v6: 0 };
+					counts[ck][fam] = cnt;
+				}
 			}
+			for (let c = 0; c <= qos.COS_MAX; c++) {
+				let ck = '' + c;
+				let rec = counts[ck];
+				if (rec && (rec.v4 > 0 || rec.v6 > 0)) {
+					sets[ck] = { v4: rec.v4, v6: rec.v6 };
+					app_sets['c' + c] = { v4: rec.v4, v6: rec.v6, total: rec.v4 + rec.v6 };
+					app_ip_total += rec.v4 + rec.v6;
+				}
+			}
+			_nft_sets_cache = { ts_ms: now, key: skey, data: { sets, app_sets, app_ip_total } };
 		}
 	}
 	return { available: true, active, rules, sets, app_sets, app_ip_total, total_packets, total_bytes };
 }
 
-function read_audit_mib_fresh() {
-	let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
-	let dump = nft ? read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'bcm685xx_qos_applimit']) : '';
-	let ctx = cursor();
-	ctx.load('bcm685xx_qos');
+function get_audit_plan_cached(ctx_opt) {
+	let catalog = load_catalog_cached();
+	let uci_st = stat('/etc/config/bcm685xx_qos');
+	let oaf_st = stat(qos.oaf_custom_path()) || stat(qos.oaf_default_path());
+	let tm = localtime();
+	let min_key = tm ? `${tm.wday}:${tm.hour}:${tm.min}` : '0';
+	let pkey = `${catalog._cache_key || ''}|${uci_st ? uci_st.mtime + ':' + uci_st.size : '0'}|${oaf_st ? oaf_st.mtime + ':' + oaf_st.size : '0'}|${min_key}`;
+	if (_audit_plan_cache.key == pkey && _audit_plan_cache.data != null)
+		return _audit_plan_cache.data;
+
+	let ctx = ctx_opt || cursor();
+	if (!ctx_opt) ctx.load('bcm685xx_qos');
+	let dsec = ctx.get_all('bcm685xx_qos', 'dpi') || {};
 	let app_rules = [], app_limits = [];
 	ctx.foreach('bcm685xx_qos', 'app_rule', (s) => push(app_rules, s));
 	ctx.foreach('bcm685xx_qos', 'app_limit', (s) => push(app_limits, s));
-	let cat = load_catalog_cached();
-	let audit_plan = qos.build_audit_group_plan(app_rules, cat, null, null, app_limits, localtime());
-	return qos.parse_applimit_nft_counters(dump, audit_plan);
+	let oaf_cached = qos.load_oaf_parsed_cached(5);
+	let plan = qos.build_audit_group_plan(app_rules, catalog, oaf_cached.parsed, dsec, app_limits, tm);
+	let cat_name = {};
+	for (let c in (catalog.categories || []))
+		cat_name[c.id] = c.name || c.id;
+	let custom_lim_name = {};
+	for (let cl in (plan.custom_limits || []))
+		custom_lim_name[cl.label] = cl.name || cl.label;
+	let data = { plan, labels: plan.labels || {}, cat_name, custom_lim_name, catalog };
+	_audit_plan_cache = { key: pkey, data };
+	return data;
+}
+
+function read_audit_mib_fresh(ctx_opt, nft_snap_opt) {
+	let snap = nft_snap_opt || read_nft_fw4_cached();
+	let dump = get_nft_chain_text(snap, 'bcm685xx_qos_applimit');
+	let pcache = get_audit_plan_cached(ctx_opt);
+	return qos.parse_applimit_nft_counters(dump, pcache.plan);
 }
 
 function read_hw_hosts_fresh() {
@@ -879,6 +1178,44 @@ function read_fe_qos_summary(nft_opt, rnr_opt, cores_opt, cnpl_opt) {
 	};
 }
 
+function fill_ipv6_neigh_into_map(ip_to_mac) {
+	let rtnl = get_rtnl();
+	let used_rtnl = false;
+	if (rtnl && type(rtnl.request) == 'function' && type(rtnl.const) == 'object') {
+		try {
+			let entries = rtnl.request(rtnl.const.RTM_GETNEIGH, rtnl.const.NLM_F_DUMP, { family: 10 });
+			if (type(entries) == 'array') {
+				used_rtnl = true;
+				for (let i = 0; i < length(entries); i++) {
+					let e = entries[i];
+					if (type(e) != 'object' || !e.dst || !e.lladdr)
+						continue;
+					if (((+(e.state || 0)) & 0x21) != 0)
+						continue;
+					let dev = trim('' + (e.dev ?? ''));
+					if (dev != '' && is_wan_ifname(dev))
+						continue;
+					let mac = lc(trim('' + e.lladdr));
+					if (length(mac) == 17 && mac != '00:00:00:00:00:00')
+						ip_to_mac[qos.canon_ip(e.dst)] = mac;
+				}
+			} else if (entries === null) {
+				used_rtnl = true;
+			}
+		} catch (e) {
+			used_rtnl = false;
+		}
+	}
+	if (!used_rtnl) {
+		let n6 = read_cmd_output([ip_bin(), '-6', 'neigh', 'show']);
+		for (let line in split(n6, '\n')) {
+			let m = match(trim(line), /^([0-9a-fA-F:]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})/);
+			if (m != null && !is_wan_ifname(m[2]))
+				ip_to_mac[qos.canon_ip(m[1])] = lc(m[3]);
+		}
+	}
+}
+
 function read_ip_to_mac_map() {
 	let map_ip = {};
 	let arp = readfile('/proc/net/arp') || '';
@@ -889,12 +1226,7 @@ function read_ip_to_mac_map() {
 		if (length(f) >= 4 && match(f[3], /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/) && f[3] != '00:00:00:00:00:00')
 			map_ip[f[0]] = lc(f[3]);
 	}
-	let n6 = read_cmd_output([ip_bin(), '-6', 'neigh', 'show']);
-	for (let line in split(n6, '\n')) {
-		let m = match(trim(line), /^([0-9a-fA-F:]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})/);
-		if (m != null && !is_wan_ifname(m[2]))
-			map_ip[qos.canon_ip(m[1])] = lc(m[3]);
-	}
+	fill_ipv6_neigh_into_map(map_ip);
 	return map_ip;
 }
 
@@ -926,12 +1258,7 @@ function read_lan_device_directory(ctx) {
 				mac_to_ipv4[mac] = ip;
 		}
 	}
-	let n6 = read_cmd_output([ip_bin(), '-6', 'neigh', 'show']);
-	for (let line in split(n6, '\n')) {
-		let m = match(trim(line), /^([0-9a-fA-F:]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})/);
-		if (m != null && !is_wan_ifname(m[2]))
-			ip_to_mac[qos.canon_ip(m[1])] = lc(m[3]);
-	}
+	fill_ipv6_neigh_into_map(ip_to_mac);
 
 	/* 2. DHCP active leases (/tmp/dhcp.leases) */
 	let leases = readfile('/tmp/dhcp.leases') || '';
@@ -1025,19 +1352,24 @@ function read_lan_device_directory(ctx) {
 	return { aliases, dhcp_names, mac_to_ipv4, ip_to_mac };
 }
 
-function read_port_mirror() {
+function read_port_mirror(force) {
+	let now = time();
+	if (!force && _mirror_cache.data != null && (now - _mirror_cache.ts) < 10)
+		return _mirror_cache.data;
 	let tc = tc_bin();
 	let devs = [];
 	for (let d in ['eth0', 'eth1', 'eth2', 'eth3']) {
 		if (access(qos.sys_net_dir() + '/' + d, 'r'))
 			push(devs, d);
 	}
-	return qos.parse_port_mirror(devs, (dev, dir) => tc ? read_cmd_output([tc, 'filter', 'show', 'dev', dev, dir]) : '');
+	let data = qos.parse_port_mirror(devs, (dev, dir) => tc ? read_cmd_output([tc, 'filter', 'show', 'dev', dev, dir]) : '');
+	_mirror_cache = { ts: now, data };
+	return data;
 }
 
-function read_dos_nft_status(global_sec) {
-	let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
-	let dump = nft ? read_cmd_output([nft, 'list', 'chain', 'inet', 'fw4', 'bcm685xx_qos_dos']) : '';
+function read_dos_nft_status(global_sec, nft_snap_opt) {
+	let snap = nft_snap_opt || read_nft_fw4_cached();
+	let dump = get_nft_chain_text(snap, 'bcm685xx_qos_dos');
 	return qos.parse_dos_nft_status(dump, global_sec);
 }
 
@@ -1054,12 +1386,27 @@ function read_rx_steering() {
 	return { available: length(rps_devs) > 0, rps_flow_entries, devices: rps_devs };
 }
 
-function is_proc_running(comm) {
-	for (let p in glob('/proc/[0-9]*/comm') || []) {
-		if (trim(readfile(p) || '') == comm)
-			return true;
+function check_procs_running(names) {
+	let found = {};
+	let remaining = 0;
+	for (let nm in names) {
+		if (!exists(found, nm)) {
+			found[nm] = false;
+			remaining++;
+		}
 	}
-	return false;
+	if (remaining == 0)
+		return found;
+	for (let p in glob('/proc/[0-9]*/comm') || []) {
+		let c = trim(readfile(p) || '');
+		if (exists(found, c) && !found[c]) {
+			found[c] = true;
+			remaining--;
+			if (remaining == 0)
+				break;
+		}
+	}
+	return found;
 }
 
 function is_cmdline_running(pattern) {
@@ -1078,13 +1425,18 @@ function is_cmdline_running(pattern) {
 }
 
 function read_crypto_status() {
-	return qos.parse_bcm6856_crypto(
-		readfile('/proc/crypto'),
-		readfile('/proc/cpuinfo'),
-		readfile('/sys/class/misc/hw_random/rng_current'),
-		readfile('/proc/interrupts'),
-		readfile('/proc/sys/kernel/random/entropy_avail')
-	);
+	let entropy_raw = readfile('/proc/sys/kernel/random/entropy_avail');
+	let entropy_avail = entropy_raw != null ? +(trim('' + entropy_raw) || 0) : 0;
+	if (_crypto_static_cache == null) {
+		_crypto_static_cache = qos.parse_bcm6856_crypto(
+			readfile('/proc/crypto'),
+			readfile('/proc/cpuinfo'),
+			readfile('/sys/class/misc/hw_random/rng_current'),
+			readfile('/proc/interrupts'),
+			entropy_raw
+		);
+	}
+	return { ..._crypto_static_cache, entropy_avail };
 }
 
 function read_vpn_interfaces() {
@@ -1104,23 +1456,30 @@ function read_vpn_interfaces() {
 }
 
 function read_tx_offload(rnr_opt, fw4_opt) {
-	let rnr = rnr_opt || read_rnr_overview();
+	let rnr = rnr_opt || read_rnr_overview(false);
 	let fw4 = fw4_opt || read_fw4_offload_info();
 	let et = ethtool_bin();
 	let wan_dev = fw4.wan_dev || 'eth0';
 	let nic = null;
 	if (et && access(`${qos.sys_net_dir()}/${wan_dev}`, 'r')) {
-		let raw = read_cmd_output([et, '-k', wan_dev]);
-		let get_f = (pat) => match(raw, pat) != null;
-		nic = {
-			dev: wan_dev,
-			sg: get_f(/scatter-gather:\s*on/i),
-			tso: get_f(/tcp-segmentation-offload:\s*on/i),
-			gso: get_f(/generic-segmentation-offload:\s*on/i),
-			gro: get_f(/generic-receive-offload:\s*on/i),
-			rx_csum: get_f(/rx-checksumming:\s*on/i),
-			tx_csum: get_f(/tx-checksumming:\s*on/i)
-		};
+		let now = time();
+		let cached = _ethtool_k_cache[wan_dev];
+		if (cached && (now - cached.ts) < 30) {
+			nic = cached.val;
+		} else {
+			let raw = read_cmd_output([et, '-k', wan_dev]);
+			let get_f = (pat) => match(raw, pat) != null;
+			nic = {
+				dev: wan_dev,
+				sg: get_f(/scatter-gather:\s*on/i),
+				tso: get_f(/tcp-segmentation-offload:\s*on/i),
+				gso: get_f(/generic-segmentation-offload:\s*on/i),
+				gro: get_f(/generic-receive-offload:\s*on/i),
+				rx_csum: get_f(/rx-checksumming:\s*on/i),
+				tx_csum: get_f(/tx-checksumming:\s*on/i)
+			};
+			_ethtool_k_cache[wan_dev] = { ts: now, val: nic };
+		}
 	}
 	return {
 		available: rnr.available || fw4.flowtable_ft,
@@ -1144,7 +1503,7 @@ function read_tx_offload(rnr_opt, fw4_opt) {
 	};
 }
 
-function read_vpn_status() {
+function read_vpn_status(cores_opt) {
 	let mods = {};
 	for (let line in split(readfile('/proc/modules') || '', '\n')) {
 		let m = match(line, /^([a-zA-Z0-9_-]+)\s+([0-9]+)\s+([0-9]+)/);
@@ -1193,18 +1552,19 @@ function read_vpn_status() {
 		}
 		push(kmods, { name: matched_name, role: sp.role, loaded: m != null || built_in, built_in, refcnt: m ? m.refcnt : 0 });
 	}
+	let procs = check_procs_running(['urngd', 'xl2tpd', 'pppd', 'openvpn']);
 	let tools = [
 		{ name: 'wg', role: 'WireGuard configuration tool', path: '/usr/bin/wg', present: access('/usr/bin/wg', 'x'), running: null },
-		{ name: 'urngd', role: 'Fallback software jitter daemon (optional when iproc-rng200 is active)', path: '/sbin/urngd', present: access('/sbin/urngd', 'x'), running: is_proc_running('urngd') },
-		{ name: 'xl2tpd', role: 'L2TP dialer daemon', path: '/usr/sbin/xl2tpd', present: access('/usr/sbin/xl2tpd', 'x'), running: is_proc_running('xl2tpd') },
-		{ name: 'pppd', role: 'PPP dialer daemon', path: '/usr/sbin/pppd', present: access('/usr/sbin/pppd', 'x'), running: is_proc_running('pppd') },
-		{ name: 'openvpn', role: 'OpenVPN daemon', path: '/usr/sbin/openvpn', present: access('/usr/sbin/openvpn', 'x'), running: is_proc_running('openvpn') }
+		{ name: 'urngd', role: 'Fallback software jitter daemon (optional when iproc-rng200 is active)', path: '/sbin/urngd', present: access('/sbin/urngd', 'x'), running: !!procs.urngd },
+		{ name: 'xl2tpd', role: 'L2TP dialer daemon', path: '/usr/sbin/xl2tpd', present: access('/usr/sbin/xl2tpd', 'x'), running: !!procs.xl2tpd },
+		{ name: 'pppd', role: 'PPP dialer daemon', path: '/usr/sbin/pppd', present: access('/usr/sbin/pppd', 'x'), running: !!procs.pppd },
+		{ name: 'openvpn', role: 'OpenVPN daemon', path: '/usr/sbin/openvpn', present: access('/usr/sbin/openvpn', 'x'), running: !!procs.openvpn }
 	];
 	let m2u = read_rnr_m2u_status();
 	return {
 		vpn_offload: crypto.available,
 		tunnel: m2u,
-		rnr_cores: read_rnr_cores_detail(),
+		rnr_cores: cores_opt || read_rnr_cores_detail(),
 		kmods,
 		tools,
 		interfaces: read_vpn_interfaces(),
@@ -1212,7 +1572,7 @@ function read_vpn_status() {
 	};
 }
 
-function read_bcm_dataplane() {
+function read_bcm_dataplane(rnr_opt, cores_opt, cnpl_opt) {
 	let cc_cur = trim(readfile('/proc/sys/net/ipv4/tcp_congestion_control') || '');
 	let cc_avail_raw = trim(readfile('/proc/sys/net/ipv4/tcp_available_congestion_control') || '');
 	let cc_avail = [];
@@ -1220,9 +1580,9 @@ function read_bcm_dataplane() {
 		if (length(c)) push(cc_avail, c);
 	let qdisc = trim(readfile('/proc/sys/net/core/default_qdisc') || '');
 	return {
-		rnr: read_rnr_overview(),
-		cores: read_rnr_cores_detail(),
-		cnpl: read_rnr_qos_policer(),
+		rnr: rnr_opt || read_rnr_overview(false),
+		cores: cores_opt || read_rnr_cores_detail(),
+		cnpl: cnpl_opt || read_rnr_qos_policer(),
 		tcp_cc: {
 			current: cc_cur || null,
 			available: cc_avail,
@@ -1244,25 +1604,26 @@ const methods = {
 				let ctx = cursor();
 				ctx.load('bcm685xx_qos');
 				let g = ctx.get_all('bcm685xx_qos', 'global') || {};
-				let audit_mib = read_audit_mib_fresh();
+				let nft_snap = read_nft_fw4_cached();
+				let audit_mib = read_audit_mib_fresh(ctx, nft_snap);
 				let compact_mib = { ...audit_mib };
 				delete compact_mib.by_label;
-				let rnr = read_rnr_overview();
+				let rnr = read_rnr_overview(false);
 				let rnr_qos = read_rnr_qos_policer();
 				let rnr_cores = read_rnr_cores_detail();
-				let nft = read_nft_stats();
+				let rnr_dpi = read_rnr_dpi_audit();
+				let nft = read_nft_stats(nft_snap);
 				return {
-					dpi: read_dpi_summary_compat(),
-					dpi_apps: read_dpi_apps_compat(),
+					dpi: read_dpi_summary_compat(rnr_dpi),
+					dpi_apps: read_dpi_apps_compat(rnr_dpi),
 					autorate: qos.parse_autorate_state(readfile(qos.AUTORATE_STATE_PATH)),
-					queue_roles: qos.QUEUE_ROLES,
 					queue_preset: g.queue_preset || 'smart_default',
-					hostpol: read_hostpol_fresh(),
+					hostpol: read_hostpol_fresh(ctx, nft_snap),
 					audit_mib: compact_mib,
 					rnr,
 					rnr_qos,
 					rnr_cores,
-					rnr_dpi: read_rnr_dpi_audit(),
+					rnr_dpi,
 					rnr_tcam: read_rnr_tcam_rules(),
 					nft,
 					fe_summary: read_fe_qos_summary(nft, rnr, rnr_cores, rnr_qos),
@@ -1273,13 +1634,15 @@ const methods = {
 			}
 
 			if (sc == 'rules') {
+				let nft_snap = read_nft_fw4_cached();
+				let rnr_dpi = read_rnr_dpi_audit();
 				return {
-					dpi: read_dpi_summary_compat(),
-					dpi_apps: read_dpi_apps_compat(),
-					rnr_dpi: read_rnr_dpi_audit(),
+					dpi: read_dpi_summary_compat(rnr_dpi),
+					dpi_apps: read_dpi_apps_compat(rnr_dpi),
+					rnr_dpi,
 					rnr_tcam: read_rnr_tcam_rules(),
-					audit_mib: read_audit_mib_fresh(),
-					nft: read_nft_stats(),
+					audit_mib: read_audit_mib_fresh(null, nft_snap),
+					nft: read_nft_stats(nft_snap),
 					rnr_available: rnr_ok,
 					uptime_ms: up_ms,
 					queried_at: now_s
@@ -1287,10 +1650,11 @@ const methods = {
 			}
 
 			if (sc == 'ports') {
+				let rnr_qos = read_rnr_qos_policer();
 				return {
 					autorate: qos.parse_autorate_state(readfile(qos.AUTORATE_STATE_PATH)),
-					ni_ports: inspect_ni_ports(true),
-					rnr_qos: read_rnr_qos_policer(),
+					ni_ports: inspect_ni_ports(false, rnr_qos),
+					rnr_qos,
 					hw_shaper_cascade: rnr_ok,
 					rnr_available: rnr_ok,
 					uptime_ms: up_ms,
@@ -1302,8 +1666,9 @@ const methods = {
 				let ctx = cursor();
 				ctx.load('bcm685xx_qos');
 				let g = ctx.get_all('bcm685xx_qos', 'global') || {};
+				let nft_snap = read_nft_fw4_cached();
 				return {
-					dos: read_dos_nft_status(g),
+					dos: read_dos_nft_status(g, nft_snap),
 					rnr_dos: read_rnr_dos_status(),
 					rnr_fdb: read_rnr_fdb_table(),
 					rnr_hash: read_rnr_hash_status(),
@@ -1319,13 +1684,15 @@ const methods = {
 				let ctx = cursor();
 				ctx.load('bcm685xx_qos');
 				let g = ctx.get_all('bcm685xx_qos', 'global') || {};
-				let rnr = read_rnr_overview();
+				let nft_snap = read_nft_fw4_cached();
+				let rnr = read_rnr_overview(true);
 				let rnr_qos = read_rnr_qos_policer();
 				let rnr_cores = read_rnr_cores_detail();
+				let nft = read_nft_stats(nft_snap);
 				return {
 					queue_preset: g.queue_preset || 'smart_default',
-					hostpol: read_hostpol_fresh(),
-					fe_summary: read_fe_qos_summary(null, rnr, rnr_cores, rnr_qos),
+					hostpol: read_hostpol_fresh(ctx, nft_snap),
+					fe_summary: read_fe_qos_summary(nft, rnr, rnr_cores, rnr_qos),
 					rnr,
 					rnr_qos,
 					rnr_cores,
@@ -1338,24 +1705,27 @@ const methods = {
 
 			if (sc == 'mirror') {
 				return {
-					mirror: read_port_mirror(),
+					mirror: read_port_mirror(false),
 					ni_ports: inspect_ni_ports(false),
-					rnr: read_rnr_overview(),
+					rnr: read_rnr_overview(false),
 					uptime_ms: up_ms,
 					queried_at: now_s
 				};
 			}
 
 			if (sc == 'offload') {
-				let fw4_offload = read_fw4_offload_info();
-				let rnr = read_rnr_overview();
+				let nft_snap = read_nft_fw4_cached();
+				let fw4_offload = read_fw4_offload_info(nft_snap);
+				let rnr = read_rnr_overview(false);
+				let rnr_cores = read_rnr_cores_detail();
+				let rnr_qos = read_rnr_qos_policer();
 				let tx_off = read_tx_offload(rnr, fw4_offload);
 				return {
 					tx_offload: tx_off,
 					rnr,
-					rnr_cores: read_rnr_cores_detail(),
+					rnr_cores,
 					fw4_offload,
-					bcm_dp: read_bcm_dataplane(),
+					bcm_dp: read_bcm_dataplane(rnr, rnr_cores, rnr_qos),
 					rnr_available: rnr_ok,
 					uptime_ms: up_ms,
 					queried_at: now_s
@@ -1374,36 +1744,38 @@ const methods = {
 			let ctx = cursor();
 			ctx.load('bcm685xx_qos');
 			let g = ctx.get_all('bcm685xx_qos', 'global') || {};
-			let fw4_offload = read_fw4_offload_info();
-			let rnr = read_rnr_overview();
+			let nft_snap = read_nft_fw4_cached();
+			let fw4_offload = read_fw4_offload_info(nft_snap);
+			let rnr = read_rnr_overview(true);
 			let rnr_qos = read_rnr_qos_policer();
 			let rnr_cores = read_rnr_cores_detail();
-			let nft = read_nft_stats();
+			let rnr_dpi = read_rnr_dpi_audit();
+			let nft = read_nft_stats(nft_snap);
 			let tx_off = read_tx_offload(rnr, fw4_offload);
 			return {
-				dpi: read_dpi_summary_compat(),
-				dpi_apps: read_dpi_apps_compat(),
+				dpi: read_dpi_summary_compat(rnr_dpi),
+				dpi_apps: read_dpi_apps_compat(rnr_dpi),
 				autorate: qos.parse_autorate_state(readfile(qos.AUTORATE_STATE_PATH)),
 				queue_roles: qos.QUEUE_ROLES,
 				queue_preset: g.queue_preset || 'smart_default',
-				hostpol: read_hostpol_fresh(),
-				audit_mib: read_audit_mib_fresh(),
+				hostpol: read_hostpol_fresh(ctx, nft_snap),
+				audit_mib: read_audit_mib_fresh(ctx, nft_snap),
 				rnr,
 				rnr_qos,
 				rnr_cores,
-				rnr_dpi: read_rnr_dpi_audit(),
+				rnr_dpi,
 				rnr_dos: read_rnr_dos_status(),
 				fw4_offload,
 				rnr_available: rnr_ok,
-				dos: read_dos_nft_status(g),
-				ni_ports: inspect_ni_ports(true),
+				dos: read_dos_nft_status(g, nft_snap),
+				ni_ports: inspect_ni_ports(false, rnr_qos),
 				hw_shaper_cascade: rnr_ok,
 				nft,
 				fe_summary: read_fe_qos_summary(nft, rnr, rnr_cores, rnr_qos),
-				mirror: read_port_mirror(),
+				mirror: read_port_mirror(false),
 				tx_offload: tx_off,
-				bcm_dp: read_bcm_dataplane(),
-				vpn: read_vpn_status(),
+				bcm_dp: read_bcm_dataplane(rnr, rnr_cores, rnr_qos),
+				vpn: read_vpn_status(rnr_cores),
 				uptime_ms: up_ms,
 				queried_at: now_s
 			};
@@ -1414,9 +1786,8 @@ const methods = {
 		args: { limit: 120 },
 		call: function(req) {
 			let lim = qos.parse_uint(req.args.limit ?? '120', 20, 150) ?? 120;
-			let dpi_flows = qos.parse_dpi_flows(readfile(qos.dpi_proc_file('flows')));
 			let ip_to_mac = read_ip_to_mac_map();
-			let flows = qos.read_conntrack_flows_stream('/proc/net/nf_conntrack', dpi_flows.by_key, ip_to_mac, lim);
+			let flows = qos.read_conntrack_flows_stream('/proc/net/nf_conntrack', null, ip_to_mac, lim);
 			let natc = read_rnr_natc_flows();
 
 			/* Index recent Runner Core 2 DPI audit events by remote IP/port to tag live conntrack flows */
@@ -1521,15 +1892,17 @@ const methods = {
 				};
 			}
 
-			let dpi_status = read_dpi_summary_compat();
-			let dpi_apps = read_dpi_apps_compat();
-			let dpi_flows = qos.parse_dpi_flows(readfile(qos.dpi_proc_file('flows')));
+			let rnr_dpi = read_rnr_dpi_audit();
+			let dpi_status = read_dpi_summary_compat(rnr_dpi);
+			let dpi_apps = read_dpi_apps_compat(rnr_dpi);
+			let dpi_flows = { items: [], by_key: {} };
 			let ip_to_mac = read_ip_to_mac_map();
-			let ct_flows = qos.read_conntrack_flows_stream('/proc/net/nf_conntrack', dpi_flows.by_key, ip_to_mac, 300);
+			let ct_flows = qos.read_conntrack_flows_stream('/proc/net/nf_conntrack', null, ip_to_mac, 300);
 
 			let catalog = (kind == 'app_rule' || kind == 'app_dom') ? load_catalog_cached() : null;
-			let oaf_loaded = (kind == 'app_rule' || kind == 'app_dom' || kind == 'oaf') ? qos.load_oaf_text() : { text: '' };
-			let oaf_parsed = qos.parse_oaf_config(oaf_loaded.text || '', 5);
+			let oaf_parsed = (kind == 'app_rule' || kind == 'app_dom' || kind == 'oaf')
+				? qos.load_oaf_parsed_cached(5).parsed
+				: { doms: [], sigs: [], apps: [], warnings: [] };
 
 			let res = qos.build_rule_hits_detail(
 				{ kind, id, cos: target_cos },
@@ -1544,7 +1917,7 @@ const methods = {
 					set_elems,
 					catalog,
 					oaf_parsed,
-					audit_mib: read_audit_mib_fresh()
+					audit_mib: read_audit_mib_fresh(ctx_uci)
 				}
 			);
 			res.uptime_ms = uptime_ms();
@@ -1696,11 +2069,7 @@ const methods = {
 
 	reset_counters: {
 		call: function() {
-			let cfg_p = qos.dpi_proc_file('config');
-			let dpi_ok = write_debugfs_cmd(cfg_p, 'reset_stats');
-			let gs_p = qos.dpi_proc_file('group_stats');
-			let gs_ok = access(gs_p, 'w') ? write_debugfs_cmd(gs_p, 'reset-counters') : false;
-			let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
+			let nft = nft_bin();
 			let nft_ok = false;
 			if (nft) {
 				let p = popen([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_mangle'], 'r');
@@ -1709,19 +2078,20 @@ const methods = {
 					nft_ok = (p.close() == 0);
 				}
 			}
-			return { ok: true, dpi_reset: dpi_ok, group_stats_reset: gs_ok, nft_reset: nft_ok };
+			invalidate_nft_cache();
+			return { ok: true, dpi_reset: false, group_stats_reset: false, nft_reset: nft_ok };
 		}
 	},
 
 	oaf_get: {
 		call: function() {
-			let loaded = qos.load_oaf_text();
-			let parsed = qos.parse_oaf_config(loaded.text, 5);
+			let cached = qos.load_oaf_parsed_cached(5);
+			let parsed = cached.parsed;
 			return {
 				ok: true,
-				custom: loaded.custom,
-				path: loaded.path,
-				text: loaded.text,
+				custom: cached.custom,
+				path: cached.path,
+				text: cached.text,
 				dom_count: length(parsed.doms),
 				sig_count: length(parsed.sigs),
 				app_count: length(parsed.apps),
@@ -1841,9 +2211,6 @@ const methods = {
 				ctx.delete('bcm685xx_qos', 'global', 'strict_bands');
 				ctx.set('bcm685xx_qos', 'dpi', 'enabled', dpi_avail ? '1' : '0');
 				ctx.set('bcm685xx_qos', 'dpi', 'delay_offload', dpi_avail ? '1' : '0');
-				ctx.set('bcm685xx_qos', 'dpi', 'anti_bt', dpi_avail ? '1' : '0');
-				ctx.set('bcm685xx_qos', 'dpi', 'elephant_enabled', dpi_avail ? '1' : '0');
-				ctx.set('bcm685xx_qos', 'dpi', 'pps_guard_enabled', dpi_avail ? '1' : '0');
 				sync_queue_preset_ports('esports');
 				add_sec('app_rule', { enabled: '1', match_type: 'category', category: 'mobile_game', cos: '6' });
 				add_sec('app_rule', { enabled: '1', match_type: 'category', category: 'pc_game', cos: '6' });
@@ -1897,13 +2264,7 @@ const methods = {
 		args: { mac: '' },
 		call: function(req) {
 			let target_mac = req.args.mac != '' ? qos.normalize_mac(req.args.mac) : null;
-			let hl_path = qos.dpi_proc_file('host_limits');
-			if (access(hl_path, 'w')) {
-				let cmd = target_mac != null ? `reset-mac ${target_mac}` : 'reset-counters';
-				let ok = write_debugfs_cmd(hl_path, cmd);
-				return { ok, cleared: ok ? 1 : 0, backend: 'bcm685xx_dpi_host_limit' };
-			}
-			let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
+			let nft = nft_bin();
 			let cleared = 0;
 			if (nft && target_mac == null) {
 				if (system([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_host_limit']) == 0)
@@ -1912,6 +2273,7 @@ const methods = {
 				if (system(['/usr/libexec/bcm685xx-qos-apply', 'hostpol-only']) == 0)
 					cleared++;
 			}
+			invalidate_nft_cache();
 			return { ok: true, cleared, backend: 'bcm685xx_qos_hosts' };
 		}
 	},
@@ -1920,6 +2282,7 @@ const methods = {
 		args: { scope: 'all' },
 		call: function() {
 			let rc = system(['/usr/libexec/bcm685xx-qos-apply', 'dos-only']);
+			invalidate_nft_cache();
 			return { ok: rc == 0, backend: 'nftables' };
 		}
 	},
@@ -2436,11 +2799,18 @@ const methods = {
 				qos_enabled: qos.is_truthy(gsec.enabled ?? '1')
 			};
 
-			let dpi = read_dpi_summary_compat();
-			let audit_mib = read_audit_mib_fresh();
-			let hostpol = read_hostpol_fresh();
+			let nft_snap = read_nft_fw4_cached();
+			let rnr = read_rnr_overview(false);
+			let rnr_qos = read_rnr_qos_policer();
+			let rnr_cores = read_rnr_cores_detail();
+			let rnr_dpi = read_rnr_dpi_audit();
+			let dpi = read_dpi_summary_compat(rnr_dpi);
+			let nft = read_nft_stats(nft_snap);
+			let pcache = get_audit_plan_cached(ctx);
+			let audit_mib = read_audit_mib_fresh(ctx, nft_snap);
+			let hostpol = read_hostpol_fresh(ctx, nft_snap);
 			let hw_hosts = read_hw_hosts_fresh();
-			let fe_summary = read_fe_qos_summary();
+			let fe_summary = read_fe_qos_summary(nft, rnr, rnr_cores, rnr_qos);
 			let dev_dir = read_lan_device_directory(ctx);
 			let ip_to_mac = dev_dir.ip_to_mac;
 			let events = read_audit_ring_cached(4096);
@@ -2493,25 +2863,8 @@ const methods = {
 			storage.logger_running = usb_active && is_cmdline_running('bcm685xx-audit-logger');
 			storage.usb_stats = eff_usb != '' ? inspect_usb_audit_dir(eff_usb) : null;
 
-			/* Build friendly names for DPI meter audit group slots (1..31), cached by catalog + UCI + OAF mtime */
-			let catalog = load_catalog_cached();
-			let uci_st = stat('/etc/config/bcm685xx_qos');
-			let oaf_st = stat(qos.oaf_custom_path()) || stat(qos.oaf_default_path());
-			let pkey = `${catalog._cache_key || ''}|${uci_st ? uci_st.mtime + ':' + uci_st.size : '0'}|${oaf_st ? oaf_st.mtime + ':' + oaf_st.size : '0'}`;
-			let pcache = _audit_plan_cache.key == pkey ? _audit_plan_cache.data : null;
-			if (!pcache) {
-				let oaf_loaded = qos.load_oaf_text();
-				let oaf_parsed = qos.parse_oaf_config(oaf_loaded.text || '', 5);
-				let plan = qos.build_audit_group_plan(app_secs, catalog, oaf_parsed, dsec, limit_secs);
-				let cat_name = {};
-				for (let c in (catalog.categories || []))
-					cat_name[c.id] = c.name || c.id;
-				let custom_lim_name = {};
-				for (let cl in (plan.custom_limits || []))
-					custom_lim_name[cl.label] = cl.name || cl.label;
-				pcache = { labels: plan.labels || {}, cat_name, custom_lim_name };
-				_audit_plan_cache = { key: pkey, data: pcache };
-			}
+			/* Build friendly names for DPI meter audit group slots (1..31), reusing cached plan */
+			let catalog = pcache.catalog;
 			let group_meta = {};
 			for (let g in (audit_mib.groups || [])) {
 				let lbl = g.label || pcache.labels['' + g.grp] || ('grp_' + g.grp);
@@ -2553,7 +2906,7 @@ const methods = {
 				audit_mib: compact_mib,
 				group_meta,
 				fe_summary,
-				ppe: read_rnr_overview(),
+				ppe: rnr,
 				storage,
 				memory: mem_prof,
 				ram_spool: {
@@ -2812,18 +3165,12 @@ const methods = {
 		call: function(req) {
 			let scope = '' + (req.args.scope || 'all');
 			let mib_ok = false, hh_ok = false, log_ok = false;
-			let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
+			let nft = nft_bin();
 			if (scope == 'all' || scope == 'mib') {
 				if (nft) {
 					let p = popen([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_applimit'], 'r');
 					if (p) { p.read('all'); mib_ok = (p.close() == 0); }
 				}
-				let gs_path = qos.dpi_proc_file('group_stats');
-				if (!mib_ok && access(gs_path, 'w'))
-					mib_ok = write_debugfs_cmd(gs_path, 'reset-counters');
-				let hh_path = qos.dpi_proc_file('hw_hosts');
-				if (access(hh_path, 'w'))
-					hh_ok = write_debugfs_cmd(hh_path, 'reset-counters');
 			}
 			if (scope == 'all' || scope == 'log') {
 				system([NAS_INIT, 'clear_spool']);
@@ -2934,8 +3281,7 @@ const methods = {
 			let al_key = `${catalog._cache_key || ''}|${uci_st ? uci_st.mtime + ':' + uci_st.size : '0'}|${oaf_st ? oaf_st.mtime + ':' + oaf_st.size : '0'}|${qos_enabled ? 1 : 0}|${rtime.iso_wday}:${rtime.text}`;
 			let al_cache = _applimit_plan_cache.key == al_key ? _applimit_plan_cache.data : null;
 			if (!al_cache) {
-				let oaf_loaded = qos.load_oaf_text();
-				let oaf_parsed = qos.parse_oaf_config(oaf_loaded.text || '', 5);
+				let oaf_parsed = qos.load_oaf_parsed_cached(5).parsed;
 				let plan = qos.build_audit_group_plan(app_secs, catalog, oaf_parsed, dsec, qos_enabled ? limit_secs : [], now_tm);
 				let cat_name = {};
 				for (let c in (catalog.categories || []))
@@ -2948,16 +3294,22 @@ const methods = {
 			}
 			let plan = al_cache.plan;
 			let cat_name = al_cache.cat_name;
-			let audit_mib = read_audit_mib_fresh();
+			let nft_snap = read_nft_fw4_cached();
+			let rnr = read_rnr_overview(false);
+			let rnr_qos = read_rnr_qos_policer();
+			let rnr_cores = read_rnr_cores_detail();
+			let rnr_dpi = read_rnr_dpi_audit();
+			let nft = read_nft_stats(nft_snap);
+			let audit_mib = read_audit_mib_fresh(ctx, nft_snap);
 			let is_dpi_backend = (audit_mib.backend == 'bcm685xx_dpi_meter' || audit_mib.backend == 'bcm685xx_runner_qm_acnt');
-			let dpi = read_dpi_summary_compat();
-			let dpi_apps = read_dpi_apps_compat();
+			let dpi = read_dpi_summary_compat(rnr_dpi);
+			let dpi_apps = read_dpi_apps_compat(rnr_dpi);
 			let apps_by_id = {};
 			for (let da in dpi_apps) {
 				if (da && da.app_id)
 					apps_by_id[da.app_id] = da;
 			}
-			let fe_summary = read_fe_qos_summary();
+			let fe_summary = read_fe_qos_summary(nft, rnr, rnr_cores, rnr_qos);
 
 			let rules = [];
 			let sum_blk_pkts = 0, sum_blk_bytes = 0;
@@ -3068,7 +3420,7 @@ const methods = {
 				blocked_pkts_total: sum_blk_pkts || (dpi && dpi.blocked_pkts) || 0,
 				blocked_bytes_total: sum_blk_bytes || (dpi && dpi.blocked_bytes) || 0,
 				fe_summary,
-				ppe: read_rnr_overview(),
+				ppe: rnr,
 				audit_mib: compact_mib,
 				custom_slots_used: plan.custom_slots_used || 0,
 				custom_slots_max: plan.custom_slots_max || 14,
@@ -3343,12 +3695,13 @@ const methods = {
 
 	applimit_clear_mib: {
 		call: function() {
-			let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
+			let nft = nft_bin();
 			let ok_nft = false;
 			if (nft) {
 				let p = popen([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_applimit'], 'r');
 				if (p) { p.read('all'); ok_nft = (p.close() == 0); }
 			}
+			invalidate_nft_cache();
 			return { ok: ok_nft };
 		}
 	},
@@ -3363,10 +3716,16 @@ const methods = {
 			let host_secs = [];
 			ctx.foreach('bcm685xx_qos', 'host', (s) => push(host_secs, s));
 
-			let hostpol = read_hostpol_fresh();
-			let blk_cnt = read_host_block_counters();
-			let fe_summary = read_fe_qos_summary();
-			let dpi = read_dpi_summary_compat();
+			let nft_snap = read_nft_fw4_cached();
+			let rnr = read_rnr_overview(false);
+			let rnr_qos = read_rnr_qos_policer();
+			let rnr_cores = read_rnr_cores_detail();
+			let rnr_dpi = read_rnr_dpi_audit();
+			let nft = read_nft_stats(nft_snap);
+			let hostpol = read_hostpol_fresh(ctx, nft_snap);
+			let blk_cnt = read_host_block_counters(nft_snap);
+			let fe_summary = read_fe_qos_summary(nft, rnr, rnr_cores, rnr_qos);
+			let dpi = read_dpi_summary_compat(rnr_dpi);
 
 			let hw_by_mac = {};
 			for (let it in (hostpol.items || []))
@@ -3427,7 +3786,7 @@ const methods = {
 				router_time: router_time_info(now_tm),
 				hostpol,
 				fe_summary,
-				ppe: read_rnr_overview(),
+				ppe: rnr,
 				dpi_available: !!(dpi && dpi.available),
 				mac_block_supported: !!(dpi && dpi.mac_block_supported),
 				blocked_pkts_total: blk_cnt.total_pkts || 0,
@@ -3585,24 +3944,18 @@ const methods = {
 		args: { mac: '' },
 		call: function(req) {
 			let target_mac = req.args.mac ? qos.normalize_mac(req.args.mac) : null;
-			let hl_path = qos.dpi_proc_file('host_limits');
 			let cleared = 0;
-			if (access(hl_path, 'w')) {
-				let cmd = target_mac != null ? `reset-mac ${target_mac}` : 'reset-counters';
-				if (write_debugfs_cmd(hl_path, cmd))
-					cleared++;
-			}
-			let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
+			let nft = nft_bin();
 			if (nft && target_mac == null) {
-				system([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_host_block']);
-				system([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_host_limit']);
-				system([nft, 'reset', 'rules', 'chain', 'bridge', 'bcm685xx_qos_br', 'host_block_egress']);
-				write_debugfs_cmd(qos.dpi_proc_file('config'), 'reset_block_stats');
-			} else if (target_mac != null && cleared == 0) {
+				if (system([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_host_block']) == 0) cleared++;
+				if (system([nft, 'reset', 'rules', 'chain', 'inet', 'fw4', 'bcm685xx_qos_host_limit']) == 0) cleared++;
+				if (system([nft, 'reset', 'rules', 'chain', 'bridge', 'bcm685xx_qos_br', 'host_block_egress']) == 0) cleared++;
+			} else if (target_mac != null) {
 				/* Re-apply host_block chains to reset counters for a blocked MAC */
 				let rc = system(['/usr/libexec/bcm685xx-qos-apply', 'hostpol-only']);
 				if (rc == 0) cleared++;
 			}
+			invalidate_nft_cache();
 			return { ok: true, cleared };
 		}
 	},
@@ -3628,7 +3981,7 @@ const methods = {
 		call: function(req) {
 			let s = trim('' + (req.args.cmd ?? ''));
 			if (s != 'clear')
-				return { ok: false, error: 'Unsupported mirror command (expected clear)', mirror: read_port_mirror() };
+				return { ok: false, error: 'Unsupported mirror command (expected clear)', mirror: read_port_mirror(false) };
 			let ctx = cursor();
 			ctx.load('bcm685xx_qos');
 			if (ctx.get('bcm685xx_qos', 'global') == null)
@@ -3636,7 +3989,8 @@ const methods = {
 			ctx.set('bcm685xx_qos', 'global', 'mirror_enabled', '0');
 			ctx.commit('bcm685xx_qos');
 			let rc = system(['/usr/libexec/bcm685xx-qos-apply', 'mirror-only']);
-			return { ok: rc == 0, mirror: read_port_mirror() };
+			_mirror_cache = { ts: 0, data: null };
+			return { ok: rc == 0, mirror: read_port_mirror(true) };
 		}
 	},
 
@@ -3644,7 +3998,7 @@ const methods = {
 		args: { port: 0, cir_kbps: 0, pir_kbps: 0, burst_kb: 64, clear: false },
 		call: function(req) {
 			let ppath = '/sys/kernel/bcm6856_rnr/qos_policer';
-			const PORT_TO_IF = { '0': 'eth3', '1': 'eth2', '2': 'eth1', '5': 'eth0' };
+			const PORT_TO_IF = { '0': 'eth3', '1': 'eth2', '2': 'eth1', '5': 'eth0', '6': 'pon0' };
 			if (qos.is_truthy(req.args.clear ?? '0')) {
 				let ok = write_debugfs_cmd(ppath, 'clear');
 				if (ok) {
@@ -3657,12 +4011,12 @@ const methods = {
 				}
 				return { ok, error: ok ? null : last_debugfs_error, rnr_qos: read_rnr_qos_policer() };
 			}
-			let port = qos.parse_uint(req.args.port ?? '0', 0, 5);
+			let port = qos.parse_uint(req.args.port ?? '0', 0, 6);
 			let cir = qos.parse_uint(req.args.cir_kbps ?? '0', 0, 10000000);
 			let pir = qos.parse_uint(req.args.pir_kbps ?? ('' + (cir || 0)), 0, 10000000);
 			let burst = qos.parse_uint(req.args.burst_kb ?? '64', 1, 4096) ?? 64;
 			if (port == null || cir == null || pir == null)
-				return { ok: false, error: 'Invalid CNPL policer parameters (port 0..5, cir/pir 0..10000000 kbps)' };
+				return { ok: false, error: 'Invalid CNPL policer parameters (port 0..6, cir/pir 0..10000000 kbps)' };
 			if (cir > 0 && pir < cir) pir = cir;
 
 			let ok = false;

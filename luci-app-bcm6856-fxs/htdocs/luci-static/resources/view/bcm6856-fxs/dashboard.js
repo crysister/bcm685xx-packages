@@ -6,12 +6,15 @@
 'require poll';
 'require ui';
 
-var FXS_CSS_VER = '20261227a';
+var FXS_CSS_VER = '20261228a';
 var FXS_CACHE_KEY = 'bcm6856_fxs_dash_v1';
+var FXS_CACHE_WRITE_MS = 15000;
+var lastCacheWriteTs = 0;
 
 var callStatus = rpc.declare({
 	object: 'luci.bcm6856-fxs',
 	method: 'status',
+	params: ['live_only'],
 	expect: {}
 });
 
@@ -80,10 +83,14 @@ function readFxsCache() {
 	}
 }
 
-function writeFxsCache(st) {
+function writeFxsCache(st, force) {
 	try {
 		if (!window.sessionStorage || !st) return;
-		window.sessionStorage.setItem(FXS_CACHE_KEY, JSON.stringify({ ts: Date.now(), d: st }));
+		var now = Date.now();
+		if (!force && lastCacheWriteTs && (now - lastCacheWriteTs) < FXS_CACHE_WRITE_MS)
+			return;
+		window.sessionStorage.setItem(FXS_CACHE_KEY, JSON.stringify({ ts: now, d: st }));
+		lastCacheWriteTs = now;
 	} catch (e) {}
 }
 
@@ -121,7 +128,7 @@ return view.extend({
 			]);
 		}
 		return Promise.all([
-			callStatus().then(function(r) { writeFxsCache(r); return r; }),
+			callStatus(false).then(function(r) { writeFxsCache(r, true); return r; }),
 			uci.load('bcm6856_h248').catch(function() { return null; }),
 			Promise.resolve(false)
 		]);
@@ -153,7 +160,7 @@ return view.extend({
 				diagOut.textContent = _('Running hardware PCM digital loopback self-test...');
 				callSelftest().then(function(r) {
 					diagOut.textContent = (r && r.output) ? r.output : _('No output');
-					return refreshStatus();
+					return refreshStatus(true);
 				}).catch(function(err) {
 					diagOut.textContent = String(err && err.message ? err.message : err);
 				});
@@ -472,15 +479,37 @@ return view.extend({
 		tabBtnSip.addEventListener('click', function() { if (hasSip) setTab('sip'); });
 		tabBtnH248.addEventListener('click', function() { if (hasH248) setTab('h248'); });
 
+		var lastStatus = st;
+		var lastH248Cfg = (st.h248 && st.h248.config) ? st.h248.config : null;
+		var lastSipCfg = (st.sip && st.sip.config) ? st.sip.config : null;
 		var refreshInFlight = null;
-		function refreshStatus() {
-			if (refreshInFlight) return refreshInFlight;
-			refreshInFlight = callStatus().then(function(r) {
-				writeFxsCache(r);
-				updateUI(r, true);
+		var refreshWantCfg = false;
+		function refreshStatus(wantConfig) {
+			var full = !!wantConfig;
+			if (refreshInFlight) {
+				if (full && !refreshWantCfg)
+					return refreshInFlight.then(function() { return refreshStatus(true); });
+				return refreshInFlight;
+			}
+			refreshWantCfg = full;
+			refreshInFlight = callStatus(!full).then(function(r) {
+				if (r) {
+					if (r.h248) {
+						if (r.h248.config) lastH248Cfg = r.h248.config;
+						else if (lastH248Cfg) r.h248.config = lastH248Cfg;
+					}
+					if (r.sip) {
+						if (r.sip.config) lastSipCfg = r.sip.config;
+						else if (lastSipCfg) r.sip.config = lastSipCfg;
+					}
+					lastStatus = r;
+					writeFxsCache(r, full);
+					updateUI(r, true);
+				}
 				return r;
 			}).catch(function() {}).finally(function() {
 				refreshInFlight = null;
+				refreshWantCfg = false;
 			});
 			return refreshInFlight;
 		}
@@ -512,7 +541,7 @@ return view.extend({
 							} else {
 								ui.addNotification(null, E('p', (r && r.error) || _('Failed to apply FXS parameters.')), 'error');
 							}
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Apply Hardware Settings'))
@@ -531,7 +560,7 @@ return view.extend({
 						callSetHw('', '', '', '', '', 'cadence', '', '', '', '').then(function(r) {
 							if (r && r.ok) ui.addNotification(null, E('p', _('Ringing cadence started (stops automatically on off-hook).')), 'info');
 							else ui.addNotification(null, E('p', (r && r.error) || _('Failed to apply FXS parameters.')), 'error');
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Ring Test (Cadence)')),
@@ -542,7 +571,7 @@ return view.extend({
 					click: function() {
 						callSetHw('', '', '', '', 'off', 'off', '', '', '', '').then(function(r) {
 							if (!r || !r.ok) ui.addNotification(null, E('p', (r && r.error) || _('Failed to apply FXS parameters.')), 'error');
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Stop Ring / Tone')),
@@ -554,7 +583,7 @@ return view.extend({
 					click: function() {
 						callSetHw('', '', '', '', selTestTone.value, '', '', '', '', '').then(function(r) {
 							if (!r || !r.ok) ui.addNotification(null, E('p', (r && r.error) || _('Failed to apply FXS parameters.')), 'error');
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Play Tone')),
@@ -675,7 +704,7 @@ return view.extend({
 							} else {
 								ui.addNotification(null, E('p', chkSipEn.checked ? _('SIP voice settings saved and service restarted.') : _('SIP voice service stopped; FXS port released.')), 'info');
 							}
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(function(err) {
 							ui.addNotification(null, E('p', _('Save failed: ') + String(err)), 'error');
 						});
@@ -689,7 +718,7 @@ return view.extend({
 						callSipControl('restart').then(function(res) {
 							if (controlFailed(res))
 								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Restart Service')),
@@ -701,7 +730,7 @@ return view.extend({
 						callSipControl('stop').then(function(res) {
 							if (controlFailed(res))
 								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Stop Service'))
@@ -818,7 +847,7 @@ return view.extend({
 							} else {
 								ui.addNotification(null, E('p', chkH248En.checked ? _('H.248 voice settings saved and service restarted.') : _('H.248 voice service stopped; FXS port released.')), 'info');
 							}
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(function(err) {
 							ui.addNotification(null, E('p', _('Save failed: ') + String(err)), 'error');
 						});
@@ -832,7 +861,7 @@ return view.extend({
 						callH248Control('restart').then(function(res) {
 							if (controlFailed(res))
 								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Restart Service')),
@@ -844,7 +873,7 @@ return view.extend({
 						callH248Control('stop').then(function(res) {
 							if (controlFailed(res))
 								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
-							return refreshStatus();
+							return refreshStatus(true);
 						}).catch(showRpcErr);
 					}
 				}, _('Stop Service'))
@@ -1010,7 +1039,7 @@ return view.extend({
 		updateUI(st, !fromCache);
 		setTab(activeTab);
 		if (fromCache)
-			refreshStatus();
+			refreshStatus(true);
 
 		var root = E('div', { class: 'bcmfxs' }, [
 			E('div', { class: 'fx-header' }, [
@@ -1039,7 +1068,14 @@ return view.extend({
 		function cleanupDetached() {
 			if (typeof document !== 'undefined' && document.removeEventListener)
 				document.removeEventListener('visibilitychange', onVisChange);
+			if (typeof window !== 'undefined' && window.removeEventListener)
+				window.removeEventListener('pagehide', onPageHide);
 			poll.remove(pollFn);
+		}
+
+		function needFullConfig() {
+			return (hasH248 && ((!h248Synced && !h248Dirty) || !lastH248Cfg)) ||
+				(hasSip && ((!sipSynced && !sipDirty) || !lastSipCfg));
 		}
 
 		function pollFn() {
@@ -1049,7 +1085,7 @@ return view.extend({
 			}
 			if (typeof document !== 'undefined' && document.hidden)
 				return;
-			return refreshStatus();
+			return refreshStatus(needFullConfig());
 		}
 
 		function onVisChange() {
@@ -1058,12 +1094,21 @@ return view.extend({
 				return;
 			}
 			if (!document.hidden)
-				refreshStatus();
+				refreshStatus(needFullConfig());
+		}
+
+		function onPageHide(ev) {
+			if (lastStatus)
+				writeFxsCache(lastStatus, true);
+			if (!ev || !ev.persisted)
+				cleanupDetached();
 		}
 
 		poll.add(pollFn, 2);
 		if (typeof document !== 'undefined' && document.addEventListener)
 			document.addEventListener('visibilitychange', onVisChange);
+		if (typeof window !== 'undefined' && window.addEventListener)
+			window.addEventListener('pagehide', onPageHide);
 
 		return root;
 	}

@@ -9,7 +9,8 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.bcm6856-fxs": [ "set_hw", "selftest", "h248_control", "sip_control", "sip_save" ]
+				"luci.bcm6856-fxs": [ "set_hw", "selftest", "h248_control", "sip_control", "sip_save" ],
+				"uci": [ "commit" ]
 			},
 			"uci": [ "bcm6856_h248" ]
 		}

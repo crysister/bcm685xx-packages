@@ -420,8 +420,11 @@ static int ensure_parent_dir(const char *filepath)
 {
 	char tmp[PATH_MAX];
 	char *slash;
+	int n;
 
-	snprintf(tmp, sizeof(tmp), "%s", filepath);
+	n = snprintf(tmp, sizeof(tmp), "%s", filepath);
+	if (n <= 0 || (size_t)n >= sizeof(tmp))
+		return -1;
 	slash = strrchr(tmp, '/');
 	if (!slash || slash == tmp)
 		return 0;
@@ -444,9 +447,11 @@ static void fsync_parent_dir(const char *filepath)
 {
 	char dir[PATH_MAX];
 	char *slash;
-	int dfd;
+	int dfd, n;
 
-	snprintf(dir, sizeof(dir), "%s", filepath);
+	n = snprintf(dir, sizeof(dir), "%s", filepath);
+	if (n <= 0 || (size_t)n >= sizeof(dir))
+		return;
 	slash = strrchr(dir, '/');
 	if (!slash)
 		return;
@@ -461,12 +466,34 @@ static void fsync_parent_dir(const char *filepath)
 	}
 }
 
+static int open_unique_tmp(const char *target_path, char *tmp_out,
+			   size_t tmp_sz, mode_t mode)
+{
+	static uint32_t seq = 0;
+
+	for (int attempt = 0; attempt < 16; attempt++) {
+		int n = snprintf(tmp_out, tmp_sz, "%s.tmp.%ld.%u",
+				 target_path, (long)getpid(), ++seq);
+		if (n <= 0 || (size_t)n >= tmp_sz)
+			return -1;
+		int fd = open(tmp_out,
+			      O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+			      mode);
+		if (fd >= 0)
+			return fd;
+		if (errno != EEXIST)
+			return -1;
+	}
+	return -1;
+}
+
 static int acquire_lock(void)
 {
 	int fd;
 
-	(void)ensure_parent_dir(DEFAULT_LOCK_PATH);
-	fd = open(DEFAULT_LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (ensure_parent_dir(DEFAULT_LOCK_PATH) != 0)
+		return -1;
+	fd = open(DEFAULT_LOCK_PATH, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return -1;
 	while (flock(fd, LOCK_EX) != 0) {
@@ -562,16 +589,23 @@ static void load_cursor(struct daemon_state *st)
 static void save_cursor(const struct daemon_state *st)
 {
 	char tmp[PATH_MAX];
+	int fd;
 	FILE *fp;
 
-	(void)ensure_parent_dir(st->cfg.cursor_path);
-	snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", st->cfg.cursor_path, (long)getpid());
-	fp = fopen(tmp, "w");
-	if (!fp)
+	if (ensure_parent_dir(st->cfg.cursor_path) != 0)
 		return;
+	fd = open_unique_tmp(st->cfg.cursor_path, tmp, sizeof(tmp), 0640);
+	if (fd < 0)
+		return;
+	fp = fdopen(fd, "w");
+	if (!fp) {
+		close(fd);
+		unlink(tmp);
+		return;
+	}
 	fprintf(fp, "%s %" PRIu64 "\n", st->boot_id_full, st->last_kmsg_seq);
-	fclose(fp);
-	if (rename(tmp, st->cfg.cursor_path) != 0)
+	bool ok = !ferror(fp);
+	if (fclose(fp) != 0 || !ok || rename(tmp, st->cfg.cursor_path) != 0)
 		unlink(tmp);
 }
 
@@ -1327,13 +1361,20 @@ static void write_status_file(struct daemon_state *st, bool running)
 {
 	char tmp[PATH_MAX];
 	char started_iso[32], last_iso[32];
+	int fd;
 	FILE *fp;
 
-	(void)ensure_parent_dir(st->cfg.status_path);
-	snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", st->cfg.status_path, (long)getpid());
-	fp = fopen(tmp, "w");
-	if (!fp)
+	if (ensure_parent_dir(st->cfg.status_path) != 0)
 		return;
+	fd = open_unique_tmp(st->cfg.status_path, tmp, sizeof(tmp), 0644);
+	if (fd < 0)
+		return;
+	fp = fdopen(fd, "w");
+	if (!fp) {
+		close(fd);
+		unlink(tmp);
+		return;
+	}
 
 	format_iso8601(st->started_epoch, started_iso, sizeof(started_iso));
 	if (st->last_event_epoch > 0)
@@ -1370,9 +1411,8 @@ static void write_status_file(struct daemon_state *st, bool running)
 	else
 		fputs("null", fp);
 	fprintf(fp, "}\n");
-	fclose(fp);
-
-	if (rename(tmp, st->cfg.status_path) != 0)
+	bool ok = !ferror(fp);
+	if (fclose(fp) != 0 || !ok || rename(tmp, st->cfg.status_path) != 0)
 		unlink(tmp);
 }
 
@@ -1620,6 +1660,8 @@ static int append_record_to_flash(struct daemon_state *st,
 	char tmp_path[PATH_MAX];
 	int ret = -1;
 
+	if (lock_fd < 0)
+		return -1;
 	if (ensure_parent_dir(st->cfg.log_path) != 0)
 		goto out_unlock;
 
@@ -1692,9 +1734,7 @@ static int append_record_to_flash(struct daemon_state *st,
 		start_idx++;
 	}
 
-	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld",
-		 st->cfg.log_path, (long)getpid());
-	int tfd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0640);
+	int tfd = open_unique_tmp(st->cfg.log_path, tmp_path, sizeof(tmp_path), 0640);
 	if (tfd < 0)
 		goto out_free;
 	fp = fdopen(tfd, "w");
@@ -1714,12 +1754,16 @@ static int append_record_to_flash(struct daemon_state *st,
 		}
 		written_bytes += l + 1;
 	}
-	if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
+	if (ferror(fp) || fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
 		fclose(fp);
 		unlink(tmp_path);
 		goto out_free;
 	}
-	fclose(fp);
+	if (fclose(fp) != 0) {
+		fp = NULL;
+		unlink(tmp_path);
+		goto out_free;
+	}
 	fp = NULL;
 
 	if (rename(tmp_path, st->cfg.log_path) != 0) {
@@ -2208,14 +2252,15 @@ static int cmd_clear(struct daemon_state *st)
 	char tmp_path[PATH_MAX];
 	int ret = 1;
 
+	if (lock_fd < 0)
+		return 1;
+
 	if (ensure_parent_dir(st->cfg.log_path) == 0) {
-		snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld",
-			 st->cfg.log_path, (long)getpid());
-		int tfd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0640);
+		int tfd = open_unique_tmp(st->cfg.log_path, tmp_path, sizeof(tmp_path), 0640);
 		if (tfd >= 0) {
-			(void)fsync(tfd);
-			close(tfd);
-			if (rename(tmp_path, st->cfg.log_path) == 0) {
+			bool synced = (fsync(tfd) == 0);
+			int cl = close(tfd);
+			if (synced && cl == 0 && rename(tmp_path, st->cfg.log_path) == 0) {
 				fsync_parent_dir(st->cfg.log_path);
 				ret = 0;
 			} else {
@@ -2341,6 +2386,18 @@ static int run_daemon(struct daemon_state *st)
 		if (now >= last_poll_ms &&
 		    (now - last_poll_ms) >= (uint64_t)st->cfg.poll_sec * 1000ULL) {
 			last_poll_ms = now;
+			if (kfd < 0) {
+				kfd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+				if (kfd >= 0) {
+					st->cursor_kmsg_seq = st->last_kmsg_seq;
+					if (drain_kmsg(st, kfd, true) < 0) {
+						close(kfd);
+						kfd = -1;
+					} else {
+						save_cursor(st);
+					}
+				}
+			}
 			poll_sysfs_anomalies(st, false);
 		}
 

@@ -86,6 +86,9 @@
 .equ TX_C1_WAN_FPCNT, 0x0370	/* 48B: per-T-CONT fastpath TX seq -> Core 0 0x82c01ab0 */
 .equ TX_C1_WAN_DIRTY, 0x03a0	/* 4B: 1 if TX_C1_WAN_FPCNT changed this pass */
 .equ TX_C1_CUR_TCONT, 0x03a4	/* 4B: scratch current tcont_q (0..39) */
+.equ CNPL_PORT_G,     0x0400	/* 7 x BE32 per-port CNPL GREEN pkt counters */
+.equ CNPL_PORT_Y,     0x0420	/* 7 x BE32 per-port CNPL YELLOW pkt counters */
+.equ CNPL_PORT_R,     0x0440	/* 7 x BE32 per-port CNPL RED-drop pkt counters */
 .equ TX_RED_RING,     0x0600	/* 32 x 8B: [+0]=0x80000000|fpm_idx, [+4]=len */
 .equ TX_Q0_BASE,      0x0800	/* Q0..Q7: 8 x (32 x 16B = 512B) = 4,096B (0x0800..0x17ff) */
 .equ TX_Q1_BASE,      0x0a00	/* Q1: Elephant / CDN Bulk (DSCP AF11=10) */
@@ -128,6 +131,8 @@
 .equ RXD_DID_WORK,    0x00c8	/* 1 if Q0 or Q1 made progress in current round */
 .equ RXD_CUR_W3,      0x00cc	/* preserved W3 WAN metadata word */
 .equ RXD_C7_JOB_BUF,  0x0100	/* 48B 8B-aligned pre-walked BN job descriptor -> Core 7 */
+.equ RXD_Q0_BN_LIST,  0x0140	/* 32B 8B-aligned pre-walked BN list (16 x BE16) for Core 3 Q0 */
+.equ SBPM_RECLAIM_LIST, 0x0400	/* Role 10: up to 128 x BE32 SBPM first_bn to free */
 .equ RXD_COMP_RING,   0x0800	/* 128 x 16B BE -> ARM64 NAPI (0x0800..0x0fff) */
 .equ RXD_BLK_A,       0x1000	/* 128B 8B-aligned PSRAM DMA double-buffer A */
 .equ RXD_BLK_B,       0x1080	/* 128B 8B-aligned PSRAM DMA double-buffer B */
@@ -205,12 +210,126 @@ worker_entry:
 	beq.0	role_selftest
 	cmpi	r8, 9
 	beq.0	role_rx_rss
+	cmpi	r8, 10
+	beq.0	role_sbpm_reclaim
 	.nop	2
 	ctx_sleep 0x0080, 7
 	.nop	2
 
 worker_yield_helper:
 	ret.yield
+	.nop	2
+
+/* Role 10: sbpm_reclaim — Safely free up to 128 stranded SBPM first_bn chains
+ * via hardware BB_ID_SBPM cmd=0x06 during Core 3 / Core 7 detach (zero MMIO race). */
+role_sbpm_reclaim:
+	ld.w	r18, [MB_CFG0]			/* count (0..128) */
+	movi	r19, SBPM_RECLAIM_LIST
+	cbz.0	r18, sbpm_rec_done
+	cmpi	r18, 129
+	blo.0	sbpm_rec_loop
+	movi	r18, 128
+sbpm_rec_loop:
+	ld.w	r13, [r19]
+	addi	r19, r19, 4
+	movi	r8,  0x3fff
+	and	r13, r13, r8
+	cmp	r13, r8
+	beq.0	sbpm_rec_next
+	movi	r8,  BB_ID_DISPATCHER_REORDER
+	ins	r13, r8, 6, 0, 14
+	movi	r12, 0
+	movi	r8,  BB_ID_SBPM
+	bb_msg	r0,  r8, r12, b14=0, b13=1, cmd=0x06
+sbpm_rec_next:
+	subi	r18, r18, 1
+	cbnz.0	r18, sbpm_rec_loop
+sbpm_rec_done:
+	ld.w	r8,  [MB_DONE_SEQ]
+	nop
+	addi	r8,  r8, 1
+	st.w	r8,  [MB_DONE_SEQ]
+	ctx_sleep 0x0080, 7
+	.nop	2
+
+/* Role 1 Shared Helper: Hardware CNPL trTCM Policer (0x82e4c300)
+ *   In : r28 = port_id (0..6), r23 = pkt_len (14b)
+ *   Out: r9 = color (0=RED, 1=YELLOW, 2=GREEN); updates MB_STAT4/5 & CNPL_PORT_G/Y
+ *        (caller updates MB_STAT6 / MB_FAULTS / CNPL_PORT_R when RED drop commits)
+ *   Preserves: r10, r12, r13, r14, r15, r18..r27 */
+txq_cnpl_police_hw:
+	movi.hi.z r8, 0x8000			/* CNPL_CMD_PL_POLICE (2 << 30) */
+	addi	r9, r28, 1			/* pol_idx = 1 + port_id */
+	ins	r8, r9, 8, 0, 20
+	ins	r8, r23, 14, 0, 4
+	st.w	r8, [MB_DMA_SCR0]
+
+	movi	r8, MB_DMA_SCR0
+	movi.hi.z r30, 0x82e4
+	movi.lo   r30, 0xc300			/* CNPL_SW_CMD */
+	movi	r31, 0
+	dma_wr.imm r8, r30, mode=1, len=4, flags=0x17
+	nop
+	nop
+
+	movi	r29, 32
+cnpl_hw_wait:
+	movi	r8, MB_DMA_SCR1
+	movi.hi.z r30, 0x82e4
+	movi.lo   r30, 0xc304			/* CNPL_SW_STAT */
+	movi	r31, 0
+	dma_rd.imm r8, r30, mode=1, len=4, flags=0x07
+	nop
+	nop
+	ld.w	r9, [MB_DMA_SCR1]
+	nop
+	andi	r9, r9, 0x02
+	cbz.0	r9, cnpl_hw_rslt
+	subi	r29, r29, 1
+	cbnz.0	r29, cnpl_hw_wait
+	movi	r9, 2				/* timeout -> fail-open GREEN */
+	ret
+	.nop	2
+
+cnpl_hw_rslt:
+	movi	r8, MB_DMA_SCR2
+	movi.hi.z r30, 0x82e4
+	movi.lo   r30, 0xc310			/* CNPL_SW_PL_RSLT */
+	movi	r31, 0
+	dma_rd.imm r8, r30, mode=1, len=4, flags=0x07
+	nop
+	nop
+	ld.w	r9, [MB_DMA_SCR2]
+	nop
+	ext	r9, r9, 2, 30, 0		/* color: 0=RED, 1=YELLOW, 2=GREEN */
+	cbz.0	r9, cnpl_hw_ret			/* RED: caller commits drop & counters */
+	cmpi	r9, 1
+	beq.0	cnpl_hw_yellow
+	ld.w	r8, [MB_STAT4]
+	shli	r30, r28, 2
+	addi	r30, r30, CNPL_PORT_G
+	addi	r8, r8, 1
+	st.w	r8, [MB_STAT4]
+	ld.w	r11, [r30]
+	nop
+	addi	r11, r11, 1
+	st.w	r11, [r30]
+	jmp.0	cnpl_hw_ret
+
+cnpl_hw_yellow:
+	ld.w	r8, [MB_STAT5]
+	shli	r30, r28, 2
+	movi	r11, CNPL_PORT_Y
+	add	r30, r30, r11
+	addi	r8, r8, 1
+	st.w	r8, [MB_STAT5]
+	ld.w	r11, [r30]
+	nop
+	addi	r11, r11, 1
+	st.w	r11, [r30]
+
+cnpl_hw_ret:
+	ret
 	.nop	2
 
 /* =========================================================================
@@ -454,6 +573,20 @@ fp_c1_resync:
 	andi	r20, r20, 0xff
 
 fp_c1_do_emit:
+	/* Phase 1 Fastpath Hardware CNPL trTCM Policing (zero-overhead skip if mask bit=0) */
+	ld.w	r8,  [MB_CFG0]
+	movi	r9,  1
+	shl	r9,  r9,  r18
+	and	r8,  r8,  r9
+	cbz.0	r8,  fp_c1_do_emit_go
+	mov	r28, r18
+	ext	r23, r15, 14, 0, 0		/* pkt_len */
+	call	txq_cnpl_police_hw
+	nop
+	nop
+	cbz.0	r9,  fp_c1_red_drop
+
+fp_c1_do_emit_go:
 	/* Pop committed W2 (+0) & W3 (+4) and zero ALL 3 non-zero words before release */
 	ld.w	r12, [r22 + 0]
 	ld.w	r13, [r22 + 4]
@@ -484,6 +617,48 @@ fp_c1_do_emit:
 	ext	r12, r13, 14, 0, 0		/* bn0_first from W3[13:0] */
 	ins	r12, r8,  8,  0, 16		/* (done_seq << 16) | bn0_first */
 	jmp.0	fp_c1_push_free
+
+fp_c1_red_drop:
+	/* Fastpath CNPL RED drop: pop slot, free SBPM chain via BB_ID_SBPM, account per-port R */
+	ld.w	r13, [r22 + 4]			/* W3 (bit30=1, bn0 in [13:0]) */
+	st.w	r0,  [r22 + 0]
+	st.w	r0,  [r22 + 4]
+	st.w	r0,  [r22 + 8]
+	st.w	r0,  [r22 + 12]
+	addi	r10, r10, 1
+	andi	r10, r10, 0xff
+	st.b	r10, [r14]			/* commit FP_C1_HEAD[port]++ */
+
+	ext	r29, r13, 14, 0, 0		/* bn0_first */
+	movi	r8,  BB_ID_DISPATCHER_REORDER
+	ins	r29, r8,  6,  0, 14
+	movi	r28, 0
+	movi	r8,  BB_ID_SBPM
+	bb_msg	r0,  r8,  r28, b14=0, b13=1, cmd=0x06
+
+	ld.w	r8,  [MB_STAT6]
+	ld.w	r9,  [MB_FAULTS]
+	shli	r30, r18, 2
+	movi	r11, CNPL_PORT_R
+	add	r30, r30, r11
+	addi	r8,  r8,  1
+	addi	r9,  r9,  1
+	st.w	r8,  [MB_STAT6]
+	st.w	r9,  [MB_FAULTS]
+	ld.w	r11, [r30]
+	ld.w	r8,  [FP_C1_STAT_FREED]
+	ld.w	r9,  [FP_C1_DIRTY]
+	movi	r12, 1
+	addi	r11, r11, 1
+	addi	r8,  r8,  1
+	addi	r9,  r9,  1
+	st.w	r11, [r30]
+	st.w	r8,  [FP_C1_STAT_FREED]
+	st.w	r9,  [FP_C1_DIRTY]
+	st.w	r12, [TX_DID_WORK]
+	subi	r25, r25, 1
+	cbnz.0	r25, fp_c1_emit_loop
+	jmp.0	fp_c1_next_port
 
 fp_c1_wan_chk:
 	ld.w	r24, [r22 + 8]			/* W0_meta = tcont_q (0..39) */
@@ -519,6 +694,20 @@ fp_c1_wan_resync:
 	andi	r20, r20, 0xff
 
 fp_c1_wan_emit:
+	/* Phase 1 WAN Fastpath Hardware CNPL trTCM Policing (port 6 = pon0) */
+	ld.w	r8,  [MB_CFG0]
+	movi	r9,  1
+	shl	r9,  r9,  r18
+	and	r8,  r8,  r9
+	cbz.0	r8,  fp_c1_wan_emit_go
+	mov	r28, r18
+	ext	r23, r15, 14, 0, 0		/* pkt_len */
+	call	txq_cnpl_police_hw
+	nop
+	nop
+	cbz.0	r9,  fp_c1_red_drop
+
+fp_c1_wan_emit_go:
 	ld.w	r12, [r22 + 0]			/* W2 (bit30=1, bit26=0, wan_flow<<18, bn1) */
 	ld.w	r13, [r22 + 4]			/* W3 (bit30=1, sop<<18, bn0) */
 	st.w	r0,  [r22 + 0]
@@ -698,66 +887,11 @@ txq_chk_cnpl:
 	and	r8, r8, r9
 	cbz.0	r8, txq_pace_start
 
-	/* Invoke REAL HW CNPL trTCM policer directly via APB 0x82e4c300:
-	 * cmd = (2<<30) | ((1 + port_id) << 20) | (pkt_len << 4) */
-	movi.hi.z r8, 0x8000			/* CNPL_CMD_PL_POLICE (2 << 30) */
-	addi	r9, r22, 1			/* pol_idx = 1 + port_id */
-	ins	r8, r9, 8, 0, 20
-	ins	r8, r23, 14, 0, 4
-	st.w	r8, [MB_DMA_SCR0]
-
-	movi	r8, MB_DMA_SCR0
-	movi.hi.z r26, 0x82e4
-	movi.lo   r26, 0xc300			/* CNPL_SW_CMD */
-	movi	r27, 0
-	dma_wr.imm r8, r26, mode=1, len=4, flags=0x17
+	mov	r28, r22
+	call	txq_cnpl_police_hw
 	nop
 	nop
-
-	/* Poll CNPL_SW_STAT (0x82e4c304) bit 1 == 0 */
-	movi	r25, 32
-txq_cnpl_wait:
-	movi	r8, MB_DMA_SCR1
-	movi.hi.z r26, 0x82e4
-	movi.lo   r26, 0xc304
-	movi	r27, 0
-	dma_rd.imm r8, r26, mode=1, len=4, flags=0x07
-	nop
-	nop
-	ld.w	r9, [MB_DMA_SCR1]
-	nop
-	andi	r9, r9, 0x02
-	cbz.0	r9, txq_cnpl_rslt
-	subi	r25, r25, 1
-	cbnz.0	r25, txq_cnpl_wait
-	jmp.0	txq_pace_start			/* CNPL timeout -> fail-open GREEN */
-
-txq_cnpl_rslt:
-	movi	r8, MB_DMA_SCR2
-	movi.hi.z r26, 0x82e4
-	movi.lo   r26, 0xc310			/* CNPL_SW_PL_RSLT */
-	movi	r27, 0
-	dma_rd.imm r8, r26, mode=1, len=4, flags=0x07
-	nop
-	nop
-	ld.w	r9, [MB_DMA_SCR2]
-	nop
-	ext	r9, r9, 2, 30, 0		/* color: 0=RED, 1=YELLOW, 2=GREEN */
-	cbz.0	r9, txq_cnpl_red_drop
-	cmpi	r9, 1
-	beq.0	txq_cnpl_yellow
-	ld.w	r8, [MB_STAT4]			/* GREEN */
-	nop
-	addi	r8, r8, 1
-	st.w	r8, [MB_STAT4]
-	jmp.0	txq_pace_start
-
-txq_cnpl_yellow:
-	ld.w	r8, [MB_STAT5]			/* YELLOW */
-	nop
-	addi	r8, r8, 1
-	st.w	r8, [MB_STAT5]
-	jmp.0	txq_pace_start
+	cbnz.0	r9, txq_pace_start
 
 txq_cnpl_red_drop:
 	/* Hardware RED drop: release SBPM or enqueue FPM token to TX_RED_RING (0 leaks!) */
@@ -776,10 +910,17 @@ txq_cnpl_red_drop:
 
 	ld.w	r8, [MB_STAT6]
 	ld.w	r9, [MB_FAULTS]
+	shli	r30, r22, 2
+	movi	r11, CNPL_PORT_R
+	add	r30, r30, r11
 	addi	r8, r8, 1
 	addi	r9, r9, 1
 	st.w	r8, [MB_STAT6]
 	st.w	r9, [MB_FAULTS]
+	ld.w	r11, [r30]
+	nop
+	addi	r11, r11, 1
+	st.w	r11, [r30]
 
 	movi.hi.z r8, 0x8000
 	ins	r8, r13, 16, 0, 0
@@ -793,10 +934,17 @@ txq_cnpl_red_drop:
 txq_red_free_sbpm:
 	ld.w	r8, [MB_STAT6]
 	ld.w	r9, [MB_FAULTS]
+	shli	r30, r22, 2
+	movi	r11, CNPL_PORT_R
+	add	r30, r30, r11
 	addi	r8, r8, 1
 	addi	r9, r9, 1
 	st.w	r8, [MB_STAT6]
 	st.w	r9, [MB_FAULTS]
+	ld.w	r11, [r30]
+	nop
+	addi	r11, r11, 1
+	st.w	r11, [r30]
 	/* SBPM buffer drop: free immediately via BB_ID_SBPM cmd=0x06 */
 	ext	r29, r13, 14, 0, 0
 	movi	r8, BB_ID_DISPATCHER_REORDER
@@ -945,7 +1093,6 @@ txq_resync_cnt:
 	nop
 	addi	r8, r8, 1
 	st.w	r8, [MB_FAULTS]
-	jmp.0	txq_emit
 
 txq_emit:
 	/* Commit TX_HOST_CNT[port]++ locally and mirror 8B to Core 0 0x82c00188 */
@@ -1098,6 +1245,18 @@ dpi_poll_ring:
 	nop
 	cmp	r19, r20
 	beq.0	dpi_sleep
+
+	/* Clamp ring overrun if producer outran 32-slot DDR ring */
+	sub	r8, r20, r19
+	cmpi	r8, 33
+	blo.0	dpi_no_overrun
+	subi	r19, r20, 32
+	st.w	r19, [DPI_CONS_IDX]
+	ld.w	r9, [MB_FAULTS]
+	nop
+	addi	r9, r9, 1
+	st.w	r9, [MB_FAULTS]
+dpi_no_overrun:
 
 	/* Compute DDR slot addr = base + ((cons & 31) << 8) and DMA-read 256B */
 	andi	r8, r19, 31
@@ -1836,39 +1995,17 @@ rxd_got_comp:
 	st.w	r21, [RXD_CUR_SLOT]
 	st.w	r25, [RXD_CUR_LEN]
 	st.w	r23, [RXD_CUR_W2]
-
-	/* Compute DDR buffer addr = base + (slot << 11) (2048B aligned!) */
-	shli	r26, r21, 11
-	add	r26, r18, r26			/* r26 = ddr_pa */
-	movi	r27, 0
-	movi	r29, 1				/* block_cnt = 1 */
-
-	/* Block 0: Sync PSRAM DMA read 128B (sop=0) -> RXD_BLK_A (0x1000) */
-	movi	r8, RXD_BLK_A
-	dma_rd.imm r8, r24, mode=2, len=128, flags=0x07
-	nop
-	nop
-
-	/* Write 112B from RXD_BLK_A+16 -> ddr_pa (2B NET_IP_ALIGN + 110B frame) */
-	movi	r8, RXD_BLK_A + 16
+	st.h	r24, [RXD_Q0_BN_LIST + 0]	/* bn[0] = first_bn */
+	movi	r29, 1				/* nblk = 1 */
 	cmpi	r25, 111
-	blo.0	rxd_blk0_only
-	dma_wr.imm r8, r26, mode=1, len=112, flags=0x00
-	addi	r26, r26, 112			/* next DDR addr (16B aligned) */
+	blo.0	rxd_q0_dma_go			/* <=110B fits in 1 block: ZERO SBPM_NEXT! */
 	subi	r25, r25, 110			/* rem = pkt_len - 110 */
 	mov	r30, r24			/* r30 = cur_bn */
-	movi	r28, RXD_BLK_B			/* double-buffer B while A drains to DDR */
-	jmp.0	rxd_chain_loop
-
-rxd_blk0_only:
-	dma_wr.imm r8, r26, mode=1, len=112, flags=0x17
-	nop
-	nop
-	jmp.0	rxd_free_and_pub
+	movi	r28, RXD_Q0_BN_LIST + 2		/* exact write ptr for bn[1..] */
 
 rxd_chain_loop:
-	/* Walk SBPM_NEXT (0x82d99024) -> poll SBPM_NEXT_STAT (0x82d99028)
-	 * while previous block's async DDR write drains concurrently on UBUS! */
+	/* Phase 1: Pre-walk entire SBPM chain BEFORE any PSRAM/DDR DMA
+	 * (identical to silicon-proven rxd_q1_walk: ZERO SBPM_NEXT pipeline lag!) */
 	st.w	r30, [MB_DMA_SCR0]
 	movi	r8, MB_DMA_SCR0
 	movi.hi.z r12, 0x82d9
@@ -1901,31 +2038,15 @@ rxd_next_got:
 	bclr.0	r9, 0, rxd_chain_err		/* ACK bit 0 */
 	bset.0	r9, 15, rxd_chain_err		/* EOC bit 15 */
 	ext	r30, r9, 14, 1, 0		/* next_bn = (v >> 1) & 0x3fff */
-
-	/* Sync PSRAM read 128B into cur_buf (alternating RXD_BLK_A / RXD_BLK_B) */
-	mov	r8, r28
-	dma_rd.imm r8, r30, mode=2, len=128, flags=0x07
 	nop
-	nop
-
+	st.h	r30, [r28]			/* store bn[nblk] into local SRAM list */
+	addi	r28, r28, 2
 	addi	r29, r29, 1
-	mov	r8, r28
-	movi	r27, 0
 	cmpi	r25, 129
-	blo.0	rxd_blk_last
-	dma_wr.imm r8, r26, mode=1, len=128, flags=0x00
-	addi	r26, r26, 128
+	blo.0	rxd_q0_dma_go
 	subi	r25, r25, 128
-	xori	r28, r28, 0x80
 	cmpi	r29, 16
 	blo.0	rxd_chain_loop
-	jmp.0	rxd_chain_err
-
-rxd_blk_last:
-	dma_wr.imm r8, r26, mode=1, len=128, flags=0x17
-	nop
-	nop
-	jmp.0	rxd_free_and_pub
 
 rxd_chain_err:
 	st.w	r9, [MB_STAT8]
@@ -1945,6 +2066,56 @@ rxd_chain_err:
 	bb_msg	r0, r8, r12, b14=0, b13=1, cmd=0x06
 	jmp.0	rxd_poll_in
 
+rxd_q0_dma_go:
+	/* Phase 2: Pure double-buffered PSRAM -> Cacheable DDR3 DMA
+	 * (identical to silicon-proven Core 7 r7_got_comp / r7_blk_loop!) */
+	st.w	r29, [RXD_CUR_BLKS]
+	shli	r26, r21, 11
+	add	r26, r18, r26			/* r26 = ddr_pa */
+	movi	r27, 0
+
+	/* Block 0: Sync PSRAM DMA read 128B (sop=0) -> RXD_BLK_A (0x1000) */
+	movi	r8, RXD_BLK_A
+	dma_rd.imm r8, r24, mode=2, len=128, flags=0x07
+	nop
+	nop
+
+	/* Defensive nblk bounds check (1..16) so r29 can never underflow */
+	cbz.0	r29, rxd_free_and_pub
+	cmpi	r29, 17
+	bhs.0	rxd_free_and_pub
+	movi	r8, RXD_BLK_A + 16
+	nop					/* 2-insn separation from bhs.0 -> sync dma_wr */
+	dma_wr.imm r8, r26, mode=1, len=112, flags=0x17
+	nop
+	nop
+	cmpi	r29, 2
+	blo.0	rxd_free_and_pub
+	addi	r26, r26, 112			/* next DDR addr (16B aligned) */
+	movi	r31, RXD_Q0_BN_LIST + 2		/* ptr to bn[1] */
+	subi	r29, r29, 1			/* remaining blocks = nblk - 1 */
+	movi	r28, RXD_BLK_B
+	nop
+
+rxd_q0_blk_loop:
+	ld.h	r30, [r31]
+	addi	r31, r31, 2
+	mov	r8, r28
+	dma_rd.imm r8, r30, mode=2, len=128, flags=0x07
+	nop
+	nop
+
+	mov	r8, r28
+	movi	r27, 0
+	dma_wr.imm r8, r26, mode=1, len=128, flags=0x17
+	nop
+	nop
+	subi	r29, r29, 1
+	cbz.0	r29, rxd_free_and_pub
+	addi	r26, r26, 128
+	xori	r28, r28, 0x80			/* alternate RXD_BLK_A / RXD_BLK_B */
+	jmp.0	rxd_q0_blk_loop
+
 rxd_free_and_pub:
 	/* Free entire SBPM chain in Runner hardware (ZERO ARM64 SBPM_FREE MMIO!) */
 	ld.w	r13, [RXD_CUR_BN]
@@ -1959,6 +2130,7 @@ rxd_free_and_pub:
 	ld.w	r25, [RXD_CUR_LEN]
 	ld.w	r23, [RXD_CUR_W2]
 	ld.w	r12, [RXD_CUR_W3]
+	ld.w	r29, [RXD_CUR_BLKS]
 	shli	r22, r21, 4
 	addi	r22, r22, RXD_COMP_RING
 	shli	r15, r25, 2			/* W1 = len << 2 */
@@ -2261,10 +2433,17 @@ r7_got_comp:
 	nop
 	nop
 
+	/* Defensive nblk bounds check (1..16) so r29 can never underflow */
+	cbz.0	r29, r7_free_and_pub
+	cmpi	r29, 17
+	bhs.0	r7_free_and_pub
 	movi	r8, RXD_BLK_A + 16
+	nop					/* 2-insn separation from bhs.0 -> sync dma_wr */
+	dma_wr.imm r8, r26, mode=1, len=112, flags=0x17
+	nop
+	nop
 	cmpi	r29, 2
-	blo.0	r7_blk0_only
-	dma_wr.imm r8, r26, mode=1, len=112, flags=0x00
+	blo.0	r7_free_and_pub
 	addi	r26, r26, 112
 	addi	r31, r20, 6			/* exact ptr to bn[1] */
 	subi	r29, r29, 1			/* remaining blocks = nblk - 1 */
@@ -2281,23 +2460,14 @@ r7_blk_loop:
 
 	mov	r8,  r28
 	movi	r27, 0
-	subi	r29, r29, 1
-	cbz.0	r29, r7_blk_last
-	dma_wr.imm r8, r26, mode=1, len=128, flags=0x00
-	addi	r26, r26, 128
-	xori	r28, r28, 0x80			/* alternate RXD_BLK_A / RXD_BLK_B */
-	jmp.0	r7_blk_loop
-
-r7_blk0_only:
-	dma_wr.imm r8, r26, mode=1, len=112, flags=0x17
-	nop
-	nop
-	jmp.0	r7_free_and_pub
-
-r7_blk_last:
 	dma_wr.imm r8, r26, mode=1, len=128, flags=0x17
 	nop
 	nop
+	subi	r29, r29, 1
+	cbz.0	r29, r7_free_and_pub
+	addi	r26, r26, 128
+	xori	r28, r28, 0x80			/* alternate RXD_BLK_A / RXD_BLK_B */
+	jmp.0	r7_blk_loop
 
 r7_free_and_pub:
 	/* Release C7_JOB_RING slot back to Core 3 AFTER reading all bn[i] */
@@ -2619,9 +2789,11 @@ fdb_slot_wrap_ok:
 	st.w	r26, [FDB_HASH_M0]
 	st.w	r27, [FDB_HASH_M1]
 
-	/* Set VLID_IN = 1 */
-	movi	r8, 1
-	st.w	r8, [FDB_HASH_VLID]
+	/* Atomic HW HASH CAM eviction & install:
+	 *   1) Invalidate slot FIRST (VLID_IN = 0, ADDR = (slot<<1)|0, OP = WRITE)
+	 *   2) Write Key1 inverted mask (ADDR = (slot<<1)|1, em0/em1, OP = WRITE)
+	 *   3) Write Key0 + VLID_IN = 1 LAST (ADDR = (slot<<1)|0, ek0/ek1, OP = WRITE) */
+	st.w	r0, [FDB_HASH_VLID]
 	movi	r8, FDB_HASH_VLID
 	movi.hi.z r12, 0x82e2
 	movi.lo   r12, 0x080c
@@ -2629,8 +2801,6 @@ fdb_slot_wrap_ok:
 	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
 	nop
 	nop
-
-	/* Write Key0: ADDR = (slot<<1)|0, KEY_IN = ek0/ek1, OP = 1 (WRITE) */
 	shli	r8, r30, 1
 	st.w	r8, [FDB_HASH_ADDR]
 	movi	r8, FDB_HASH_ADDR
@@ -2649,10 +2819,8 @@ fdb_slot_wrap_ok:
 	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
 	nop
 	nop
-
-	/* Wait Key0 OP_DONE (0x82e20804) before issuing Key1 write */
 	movi	r31, 32
-fdb_wr0_wait:
+fdb_inv_wait:
 	movi	r8, FDB_HASH_IO
 	movi.hi.z r12, 0x82e2
 	movi.lo   r12, 0x0804
@@ -2665,10 +2833,10 @@ fdb_wr0_wait:
 	andi	r9, r9, 1
 	cbnz.0	r9, fdb_wr1_go
 	subi	r31, r31, 1
-	cbnz.0	r31, fdb_wr0_wait
+	cbnz.0	r31, fdb_inv_wait
 fdb_wr1_go:
 
-	/* Write Key1: ADDR = (slot<<1)|1, KEY_IN = em0/em1, OP = 1 (WRITE) */
+	/* Step 2: Write Key1 (inverted mask) while slot is invalid */
 	shli	r8, r30, 1
 	ori	r8, r8, 1
 	st.w	r8, [FDB_HASH_ADDR]
@@ -2700,8 +2868,6 @@ fdb_wr1_go:
 	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
 	nop
 	nop
-
-	/* Wait Key1 OP_DONE (0x82e20804) before returning to ring */
 	movi	r31, 32
 fdb_wr1_wait:
 	movi	r8, FDB_HASH_IO
@@ -2714,9 +2880,66 @@ fdb_wr1_wait:
 	ld.w	r9, [FDB_HASH_IO]
 	nop
 	andi	r9, r9, 1
-	cbnz.0	r9, fdb_wr1_done
+	cbnz.0	r9, fdb_wr0_go
 	subi	r31, r31, 1
 	cbnz.0	r31, fdb_wr1_wait
+fdb_wr0_go:
+
+	/* Step 3: Write Key0 + VLID_IN = 1 LAST so slot activates atomically */
+	movi	r8, 1
+	st.w	r8, [FDB_HASH_VLID]
+	movi	r8, FDB_HASH_VLID
+	movi.hi.z r12, 0x82e2
+	movi.lo   r12, 0x080c
+	movi	r13, 0
+	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
+	nop
+	nop
+	shli	r8, r30, 1
+	st.w	r8, [FDB_HASH_ADDR]
+	movi	r8, FDB_HASH_ADDR
+	movi.hi.z r12, 0x82e2
+	movi.lo   r12, 0x0808
+	movi	r13, 0
+	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
+	nop
+	nop
+	movi	r8, FDB_HASH_K0
+	movi.hi.z r12, 0x82e2
+	movi.lo   r12, 0x0820
+	movi	r13, 0
+	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
+	nop
+	nop
+	movi	r8, FDB_HASH_K1
+	movi.hi.z r12, 0x82e2
+	movi.lo   r12, 0x0824
+	movi	r13, 0
+	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
+	nop
+	nop
+	movi	r8, FDB_HASH_OP
+	movi.hi.z r12, 0x82e2
+	movi.lo   r12, 0x0800
+	movi	r13, 0
+	dma_wr.imm r8, r12, mode=1, len=4, flags=0x17
+	nop
+	nop
+	movi	r31, 32
+fdb_wr0_wait:
+	movi	r8, FDB_HASH_IO
+	movi.hi.z r12, 0x82e2
+	movi.lo   r12, 0x0804
+	movi	r13, 0
+	dma_rd.imm r8, r12, mode=1, len=4, flags=0x07
+	nop
+	nop
+	ld.w	r9, [FDB_HASH_IO]
+	nop
+	andi	r9, r9, 1
+	cbnz.0	r9, fdb_wr1_done
+	subi	r31, r31, 1
+	cbnz.0	r31, fdb_wr0_wait
 fdb_wr1_done:
 
 	/* Record learned MAC in FDB_MIRROR_TBL[slot] */
@@ -2790,6 +3013,26 @@ dos_poll_ring:
 	st.w	r8, [MB_PKTS]
 	st.w	r9, [MB_OPS]
 
+	/* Periodic aging/decay of DOS_SCAN_TBL: halve 1 bucket every 32 pkts */
+	andi	r10, r8, 0x1f
+	cbnz.0	r10, dos_skip_decay
+	ext	r10, r8, 5, 5, 0		/* bucket = (pkts >> 5) & 31 */
+	shli	r10, r10, 4			/* bucket * 16 */
+	addi	r10, r10, DOS_SCAN_TBL
+	nop
+	nop
+	ld.w	r11, [r10 + 4]			/* syn_cnt */
+	ld.w	r12, [r10 + 12]			/* distinct_dports */
+	nop
+	lsri	r11, r11, 1
+	lsri	r12, r12, 1
+	st.w	r11, [r10 + 4]
+	st.w	r12, [r10 + 12]
+	cbnz.0	r11, dos_skip_decay
+	st.w	r0,  [r10 + 0]			/* clear expired sip */
+	st.w	r0,  [r10 + 12]
+dos_skip_decay:
+
 	/* Compute available L3+L4 bytes = pkt_len - (14 + in_ext) in r14 */
 	ext	r14, r21, 16, 16, 0		/* in_ext */
 	addi	r14, r14, 14			/* l2_len */
@@ -2840,7 +3083,10 @@ dos_ipv4:
 	ld.w	r26, [r22 + 12]			/* saddr4 */
 	ld.w	r27, [r22 + 16]			/* daddr4 */
 
-	/* Check 1: Bad IHL (<5) or truncated IPv4 tot_len (<20 or <ihl*4) */
+	/* Check 1: IPv4 version == 4, Bad IHL (<5) or truncated IPv4 tot_len (<20 or <ihl*4) */
+	ext	r12, r8, 4, 4, 0
+	cmpi	r12, 4
+	bne.0	dos_bad_frag
 	andi	r11, r8, 0x0f
 	cmpi	r11, 5
 	blo.0	dos_bad_frag
@@ -2906,6 +3152,7 @@ dos_bogon_hit:
 	st.w	r8,  [DOS_LAST_ALERT + 0]
 	st.w	r26, [DOS_LAST_ALERT + 4]
 	st.w	r27, [DOS_LAST_ALERT + 8]
+	jmp.0	dos_slot_done
 
 dos_chk_proto:
 	cmpi	r25, 6				/* TCP */
@@ -3396,6 +3643,7 @@ pg_natc_ready:
 	movi	r25, BENCH_KEY_SLOTS
 	movi	r26, BENCH_KEY_SLOTS + BENCH_KEY_STRIDE
 	cbz.0	r15, pg_done_bench
+	.nop	2				/* silicon hazard: separate .0 branch from sync NATC */
 pg_natc_loop:
 	natc_lkp.sync r25, r21
 	nop

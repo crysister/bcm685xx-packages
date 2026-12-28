@@ -217,6 +217,30 @@ function check(cond, msg) {
 	check(pr.removed === 1 && pr.remaining === 1 && deleted[0] === 'cfg01', 'prune_stock_omcproxy removes only stock placeholder');
 }
 
+/* 8. Direct zero-fork Runner/XRDP/FDB/PON sysfs & debugfs parsers */
+{
+	let ctrs = iptv.parse_natc_ctrs_raw('0 98765 123 50 2 0\n1 5432 11 4 0 0\n');
+	check(ctrs.tbl0_hits === 98765 && ctrs.tbl0_miss === 123 && ctrs.tbl1_hits === 5432, 'parse_natc_ctrs_raw decodes tbl0 and tbl1');
+
+	let fp = iptv.parse_fastpath_stats_raw('enable=1 hits=4000 v6_hits=1200 vlan=350 pppoe=90\n', true);
+	check(fp.available === true && fp.hits === 4000 && fp.v6_hits === 1200 && fp.vlan === 350 && fp.pppoe === 90, 'parse_fastpath_stats_raw decodes counters');
+
+	let fdb = iptv.parse_fdb_header_raw('active=1 hits=888 learned=12 moves=1 cam_used=5\nfdb slot=0 mac=aa:bb:cc:dd:ee:ff vid=43 port=5 hits=888\n');
+	check(fdb.active === true && fdb.hits === 888 && fdb.learned === 12 && fdb.moves === 1 && fdb.cam_used === 5, 'parse_fdb_header_raw parses header only');
+
+	let pon_h = iptv.parse_pon_hints_raw(
+		'active_mode=gpon onu_state=O5 link_up=1 los=0\n',
+		'rx_power_mdbm=-19450\n',
+		'gpon',
+		'{"mcast_vlans":[43,51]}',
+		true
+	);
+	check(pon_h.available === true && pon_h.link_up === true && pon_h.onu_state === 'O5' && pon_h.rx_power_dbm === -19.45 && length(pon_h.mcast_vlans) === 2, 'parse_pon_hints_raw decodes sysfs + omci');
+
+	let natc_pon = iptv.parse_natc_status_raw('mapped=1 enabled=1 ft_bindings=5 ft_bound_mask=0x67 active_flows=4\n');
+	check(index(natc_pon.ft_interfaces, 'pon0') >= 0 && index(natc_pon.ft_interfaces, 'eth0') >= 0, 'parse_natc_status_raw decodes pon0 bit 6');
+}
+
 printf('bcm685xx iptv tests: %d/%d passed\n', passed, total);
 if (failed > 0)
 	exit(1);

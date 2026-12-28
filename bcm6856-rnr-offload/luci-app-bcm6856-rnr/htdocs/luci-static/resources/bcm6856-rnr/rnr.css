@@ -202,6 +202,7 @@ body.dark .rnr-modal-body {
 	justify-content: space-between;
 	gap: var(--rnr-sp-2);
 	min-width: 0;
+	contain: layout style;
 }
 .bcm-rnr-widget .rnr-kpi-top { display: flex; align-items: center; justify-content: space-between; gap: var(--rnr-sp-2); }
 .bcm-rnr-widget .rnr-kpi-label { font-size: 12px; font-weight: 500; color: var(--rnr-text-3); }
@@ -230,7 +231,7 @@ body.dark .rnr-modal-body {
 	background-image: repeating-linear-gradient(-45deg, transparent 0 4px, rgba(113, 113, 122, 0.22) 4px 5.5px);
 	display: flex; align-items: stretch;
 }
-.bcm-rnr-widget .rnr-bar-fill { height: 100%; border-radius: var(--rnr-r-pill); background: var(--rnr-accent-fill); transition: width 200ms ease; flex-shrink: 0; }
+.bcm-rnr-widget .rnr-bar-fill { width: 100%; height: 100%; border-radius: var(--rnr-r-pill); background: var(--rnr-accent-fill); transform-origin: left center; transition: transform 200ms ease; flex-shrink: 0; }
 .bcm-rnr-widget .rnr-notice {
 	display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px;
 	border-radius: var(--rnr-r-inner); background: var(--rnr-elevated); color: var(--rnr-text-2); font-size: 13px;
@@ -412,6 +413,7 @@ html[data-argon-mode] .bcm-rnr-page select {
 	flex-direction: column;
 	gap: var(--rnr-sp-4);
 	min-width: 0;
+	contain: layout style;
 }
 
 .bcm-rnr-page .rnr-card-compact {
@@ -476,6 +478,7 @@ html[data-argon-mode] .bcm-rnr-page select {
 	flex-direction: column;
 	gap: var(--rnr-sp-3);
 	min-width: 0;
+	contain: layout style;
 }
 
 .bcm-rnr-page .rnr-quad-head {
@@ -576,10 +579,12 @@ html[data-argon-mode] .bcm-rnr-page select {
 }
 
 .bcm-rnr-page .rnr-thr-bar-fill {
+	width: 100%;
 	height: 100%;
 	border-radius: 999px;
 	background: var(--rnr-ok);
-	transition: width 200ms ease;
+	transform-origin: left center;
+	transition: transform 200ms ease;
 }
 
 /* Cluster-wide 2xQuad 128-Thread Clean Summary Strip (smooth bars + concise chips) */
@@ -598,6 +603,7 @@ html[data-argon-mode] .bcm-rnr-page select {
 	flex-direction: column;
 	gap: 8px;
 	min-width: 0;
+	contain: layout style;
 }
 
 .bcm-rnr-page .rnr-qsum-bar {
@@ -715,6 +721,7 @@ html[data-argon-mode] .bcm-rnr-page select {
 	justify-content: space-between;
 	gap: var(--rnr-sp-2);
 	min-width: 0;
+	contain: layout style;
 }
 
 .bcm-rnr-page .rnr-kpi-top {
@@ -1091,10 +1098,12 @@ html[data-argon-mode] .bcm-rnr-page select {
 }
 
 .bcm-rnr-page .rnr-bar-fill {
+	width: 100%;
 	height: 100%;
 	border-radius: var(--rnr-r-pill);
 	background: var(--rnr-accent-fill);
-	transition: width 200ms ease;
+	transform-origin: left center;
+	transition: transform 200ms ease;
 	flex-shrink: 0;
 }
 
@@ -1264,6 +1273,7 @@ html[data-argon-mode] .bcm-rnr-page select {
 	flex-direction: column;
 	gap: 8px;
 	min-width: 0;
+	contain: layout style;
 }
 
 /* Physical port strip */
@@ -1282,6 +1292,20 @@ html[data-argon-mode] .bcm-rnr-page select {
 	flex-direction: column;
 	gap: 5px;
 	min-width: 0;
+	contain: layout style;
+}
+
+/* Flow table pagination bar */
+.bcm-rnr-page .rnr-pager {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: var(--rnr-sp-2);
+	padding-top: var(--rnr-sp-2);
+	border-top: 1px solid var(--rnr-line);
+	font-size: 12px;
+	color: var(--rnr-text-2);
 }
 
 .bcm-rnr-page .rnr-port-tile.is-up {

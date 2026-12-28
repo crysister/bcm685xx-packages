@@ -13,7 +13,24 @@ return view.extend({
 	},
 
 	render: function() {
-		var liveMount = E('div');
+		var dynamicMount = E('div');
+		var adviceCard = qos.card(_('BCM6856 SQM & Hardware CNPL Usage Advice'), qos.badge(_('Best Practice'), 'info'), [
+			E('ul', { class: 'bcm-qos-note', style: 'margin:0;padding-left:18px;line-height:1.8' }, [
+				E('li', {}, [
+					E('strong', {}, [_('CAKE DiffServ8 on WAN (eth0 / pppoe-wan):')]), ' ',
+					_('Pairs directly with bcm685xx_qos_mangle DiffServ8 DSCP marking (Q7=CS6, Q6=EF, Q5=AF41, Q4=AF31, Q3=AF21, Q2=CS0, Q1=AF11, Q0=CS1) and per-host fairness (dual-srchost / dual-dsthost).')
+				]),
+				E('li', {}, [
+					E('strong', {}, [_('BCM6856 Runner Core 1 CNPL trTCM Hardware Policers:')]), ' ',
+					_('Enable CNPL per-port CIR/PIR hardware policing for 0% CPU wire-speed port capping while keeping Runner Core 0 NATC fastpath active.')
+				]),
+				E('li', {}, [
+					E('strong', {}, [_('IFB Ingress CAKE:')]), ' ',
+					_('Redirects WAN RX traffic through ifb4<dev> into CAKE ingress mode so downstream downloads never saturate the modem queue.')
+				])
+			])
+		]);
+		var liveMount = E('div', {}, [dynamicMount, adviceCard]);
 		var rnrBadgeMount = E('span', { style: 'display:inline-flex;align-items:center' });
 		var refreshRnrBadge = rnrHook.mountBadge(rnrBadgeMount, ['qos'], _('Runner Core 1 QoS'));
 
@@ -111,24 +128,7 @@ return view.extend({
 				]
 			);
 
-			var adviceCard = qos.card(_('BCM6856 SQM & Hardware CNPL Usage Advice'), qos.badge(_('Best Practice'), 'info'), [
-				E('ul', { class: 'bcm-qos-note', style: 'margin:0;padding-left:18px;line-height:1.8' }, [
-					E('li', {}, [
-						E('strong', {}, [_('CAKE DiffServ8 on WAN (eth0 / pppoe-wan):')]), ' ',
-						_('Pairs directly with bcm685xx_qos_mangle DiffServ8 DSCP marking (Q7=CS6, Q6=EF, Q5=AF41, Q4=AF31, Q3=AF21, Q2=CS0, Q1=AF11, Q0=CS1) and per-host fairness (dual-srchost / dual-dsthost).')
-					]),
-					E('li', {}, [
-						E('strong', {}, [_('BCM6856 Runner Core 1 CNPL trTCM Hardware Policers:')]), ' ',
-						_('Enable CNPL per-port CIR/PIR hardware policing for 0% CPU wire-speed port capping while keeping Runner Core 0 NATC fastpath active.')
-					]),
-					E('li', {}, [
-						E('strong', {}, [_('IFB Ingress CAKE:')]), ' ',
-						_('Redirects WAN RX traffic through ifb4<dev> into CAKE ingress mode so downstream downloads never saturate the modem queue.')
-					])
-				])
-			]);
-
-			dom.content(liveMount, [arCard, portCard, adviceCard]);
+			dom.content(dynamicMount, [arCard, portCard]);
 		}
 
 		var m = new form.Map('bcm685xx_qos');
@@ -152,8 +152,8 @@ return view.extend({
 		o = sAr.option(form.Value, 'wan_dev', _('WAN Device (auto / eth0 / pppoe-wan)'));
 		o.default = 'auto';
 
-		o = sAr.option(form.Value, 'cnpl_port', _('CNPL Hardware Port Index (0..5, default 5 = eth0 WAN)'));
-		o.datatype = 'range(0,5)'; o.default = '5';
+		o = sAr.option(form.Value, 'cnpl_port', _('CNPL Hardware Port Index (0..6, default 5 = eth0 WAN, 6 = pon0)'));
+		o.datatype = 'range(0,6)'; o.default = '5';
 
 		o = sAr.option(form.Value, 'reflectors', _('Ping Reflectors (space-separated)'));
 		o.default = '223.5.5.5 119.29.29.29 114.114.114.114';

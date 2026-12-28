@@ -10,6 +10,11 @@
 'require ui as luciUi';
 'require bcm685xx-ui.ui as ui';
 
+ui.loadCss();
+
+var CACHE_KEY = 'bcm_client_stats_v1';
+var HINTS_REFRESH_MS = 45000;
+
 var callStats = rpc.declare({
 	object: 'luci.bcm685xx-client-stats',
 	method: 'stats',
@@ -58,6 +63,15 @@ function fmtRateBps(bytesPerSec) {
 
 return view.extend({
 	load: function () {
+		var cached = ui.cacheGet(CACHE_KEY, 300000);
+		if (cached && typeof cached === 'object' && cached.stats) {
+			return Promise.resolve({
+				stats: cached.stats || {},
+				hints: cached.hints || {},
+				showV6: cached.showV6 !== false,
+				_fromCache: true
+			});
+		}
 		return Promise.all([
 			callStats().catch(function () { return {}; }),
 			callHostHints().catch(function () { return {}; }),
@@ -65,22 +79,29 @@ return view.extend({
 				return uci.get('luci', 'main', 'hide_client_ipv6');
 			}).catch(function () { return null; })
 		]).then(function (res) {
-			return {
+			var out = {
 				stats: res[0] || {},
 				hints: res[1] || {},
-				showV6: res[2] != '1'
+				showV6: res[2] != '1',
+				_fromCache: false
 			};
+			ui.cacheSetThrottled(CACHE_KEY, { stats: out.stats, hints: out.hints, showV6: out.showV6 }, 15000);
+			return out;
 		});
 	},
 
 	render: function (initialData) {
 		var curData = initialData || { stats: {}, hints: {}, showV6: true };
+		var fromCache = !!curData._fromCache;
 		var searchText = '';
 		var sortBy = 'total';
 		var hwOnly = false;
 		var rxHistory = [0, 0];
 		var txHistory = [0, 0];
 		var inFlight = false;
+		var lastHintsAt = fromCache ? 0 : Date.now();
+		var cachedClients = [];
+		var cachedSumTotalBytes = 0;
 
 		function recordHistorySample(statsObj) {
 			var hosts = (statsObj && statsObj.hosts) || {};
@@ -101,6 +122,13 @@ return view.extend({
 		var kpiSlot = E('div', {});
 		var tableSlot = E('div', {});
 		var badgeSlot = E('div', { 'class': 'bcm-row' });
+		var dlSparkEl = null;
+		var ulSparkEl = null;
+		var kpiEls = null;
+
+		var debouncedDrawTable = ui.debounce(function () {
+			drawTable();
+		}, 150);
 
 		var fSearch = E('input', {
 			type: 'text',
@@ -109,7 +137,7 @@ return view.extend({
 		});
 		fSearch.addEventListener('input', function () {
 			searchText = String(fSearch.value || '').trim().toLowerCase();
-			draw();
+			debouncedDrawTable();
 		});
 
 		var fSort = E('select', { style: 'max-width:200px' }, [
@@ -121,15 +149,15 @@ return view.extend({
 		]);
 		fSort.addEventListener('change', function () {
 			sortBy = fSort.value;
-			draw();
+			drawTable();
 		});
 
 		var fHwOnly = ui.toggleSwitch(false, function (on) {
 			hwOnly = !!on;
-			draw();
+			drawTable();
 		}, { label: _('HW Offloaded Only') });
 
-		function draw() {
+		function buildClientSnapshot() {
 			var stats = curData.stats || {};
 			var hosts = stats.hosts || {};
 			var natc = stats.natc || {};
@@ -172,11 +200,16 @@ return view.extend({
 				if (hwOffload)
 					hwClients++;
 
+				var name = h.name || st.name || '';
+				var ip4 = (Array.isArray(h.ipaddrs) && h.ipaddrs.length) ? String(h.ipaddrs[0]) : (st.ip4 || '-');
+				var ip6 = showV6 ? pickV6(h, st.ip6) : [];
+
 				clients.push({
 					mac: mac,
-					name: h.name || st.name || '',
-					ip4: (Array.isArray(h.ipaddrs) && h.ipaddrs.length) ? String(h.ipaddrs[0]) : (st.ip4 || '-'),
-					ip6: showV6 ? pickV6(h, st.ip6) : [],
+					name: name,
+					ip4: ip4,
+					ip6: ip6,
+					searchHay: (name + ' ' + ip4 + ' ' + ip6.join(' ') + ' ' + mac).toLowerCase(),
 					rxRate: rxRate,
 					txRate: txRate,
 					rxBytes: rxBytes,
@@ -188,13 +221,113 @@ return view.extend({
 				});
 			});
 
-			var filtered = clients.filter(function (c) {
+			cachedClients = clients;
+			cachedSumTotalBytes = sumTotalBytes;
+			return {
+				stats: stats,
+				natc: natc,
+				clients: clients,
+				sumRxBps: sumRxBps,
+				sumTxBps: sumTxBps,
+				sumTotalBytes: sumTotalBytes,
+				sumFlows: sumFlows,
+				sumHwFlows: sumHwFlows,
+				hwClients: hwClients
+			};
+		}
+
+		function drawKpis(snap) {
+			var stats = snap.stats;
+			var natc = snap.natc;
+			var modeLabel = stats.mode === 'natc+conntrack' ? _('NATC + Conntrack')
+				: stats.mode === 'natc_flows' ? _('NATC Flows')
+				: stats.mode === 'conntrack' ? _('Conntrack')
+				: _('Unavailable');
+			var modeTone = stats.mode === 'unavailable' ? 'warn'
+				: (stats.mode === 'natc+conntrack' || stats.mode === 'natc_flows' ? 'ok' : 'accent');
+
+			dom.content(badgeSlot, [
+				ui.pill(modeLabel, modeTone)
+			]);
+
+			var natcActive = Math.max(Number(natc.active_flows) || 0, snap.sumHwFlows);
+
+			if (!kpiEls) {
+				dlSparkEl = ui.sparkline(txHistory, { height: 34, color: 'var(--bcm-ok)' });
+				ulSparkEl = ui.sparkline(rxHistory, { height: 34, color: 'var(--bcm-accent)' });
+
+				var c1 = ui.kpiCard({
+					label: _('Online Clients'),
+					value: String(snap.clients.length),
+					icon: 'network',
+					sub: _('HW Offloaded') + ': ' + snap.hwClients,
+					delta: _('Flows') + ': ' + ui.fmtNum(snap.sumFlows)
+				});
+				var c2 = ui.kpiCard({
+					label: _('Aggregate Download'),
+					value: ui.fmtBps(snap.sumTxBps),
+					icon: 'download',
+					sparkline: dlSparkEl,
+					sub: _('Session Total'),
+					delta: ui.fmtBytes(snap.sumTotalBytes)
+				});
+				var c3 = ui.kpiCard({
+					label: _('Aggregate Upload'),
+					value: ui.fmtBps(snap.sumRxBps),
+					icon: 'upload',
+					sparkline: ulSparkEl,
+					sub: _('Live Sampling'),
+					delta: '3s'
+				});
+				var natcBadgeWrap = E('span', {});
+				dom.content(natcBadgeWrap, [ui.pill(natc.enabled ? _('Active') : _('NATC Standby'), natc.enabled ? 'ok' : '')]);
+				var c4 = ui.kpiCard({
+					label: _('BCM6856 NATC Offload'),
+					value: ui.fmtNum(natcActive),
+					unit: _('flows'),
+					icon: 'zap',
+					badge: natcBadgeWrap,
+					sub: 'IPv4 ' + ui.fmtNum(natc.active_v4 || 0) + ' · IPv6 ' + ui.fmtNum(natc.active_v6 || 0)
+				});
+
+				kpiEls = {
+					c1Val: c1.querySelector('.bcm-kpi-val'),
+					c1Sub: c1.querySelector('.bcm-kpi-sub > span:first-child'),
+					c1Delta: c1.querySelector('.bcm-kpi-sub > .bcm-num'),
+					c2Val: c2.querySelector('.bcm-kpi-val'),
+					c2Delta: c2.querySelector('.bcm-kpi-sub > .bcm-num'),
+					c3Val: c3.querySelector('.bcm-kpi-val'),
+					c4Val: c4.querySelector('.bcm-kpi-val'),
+					c4Badge: natcBadgeWrap,
+					c4Sub: c4.querySelector('.bcm-kpi-sub > span:first-child')
+				};
+				dom.content(kpiSlot, ui.kpiGrid([c1, c2, c3, c4], 4));
+			} else {
+				if (kpiEls.c1Val) kpiEls.c1Val.textContent = String(snap.clients.length);
+				if (kpiEls.c1Sub) kpiEls.c1Sub.textContent = _('HW Offloaded') + ': ' + snap.hwClients;
+				if (kpiEls.c1Delta) kpiEls.c1Delta.textContent = _('Flows') + ': ' + ui.fmtNum(snap.sumFlows);
+				if (kpiEls.c2Val) kpiEls.c2Val.textContent = ui.fmtBps(snap.sumTxBps);
+				if (kpiEls.c2Delta) kpiEls.c2Delta.textContent = ui.fmtBytes(snap.sumTotalBytes);
+				if (kpiEls.c3Val) kpiEls.c3Val.textContent = ui.fmtBps(snap.sumRxBps);
+				if (kpiEls.c4Val) kpiEls.c4Val.textContent = ui.fmtNum(natcActive);
+				if (kpiEls.c4Badge) dom.content(kpiEls.c4Badge, [ui.pill(natc.enabled ? _('Active') : _('NATC Standby'), natc.enabled ? 'ok' : '')]);
+				if (kpiEls.c4Sub) kpiEls.c4Sub.textContent = 'IPv4 ' + ui.fmtNum(natc.active_v4 || 0) + ' · IPv6 ' + ui.fmtNum(natc.active_v6 || 0);
+				ui.updateSparkline(dlSparkEl, txHistory);
+				ui.updateSparkline(ulSparkEl, rxHistory);
+			}
+		}
+
+		function drawTable() {
+			var stats = curData.stats || {};
+			var showV6 = curData.showV6 !== false;
+			var sumTotalBytes = cachedSumTotalBytes;
+
+			var filtered = cachedClients.filter(function (c) {
 				if (hwOnly && !c.hwOffload)
 					return false;
 				if (!searchText)
 					return true;
-				var hay = (c.name + ' ' + c.ip4 + ' ' + c.ip6.join(' ') + ' ' + c.mac).toLowerCase();
-				return hay.indexOf(searchText) >= 0;
+				return c.searchHay.indexOf(searchText) >= 0;
 			});
 
 			filtered.sort(function (a, b) {
@@ -213,58 +346,12 @@ return view.extend({
 				return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0);
 			});
 
-			var modeLabel = stats.mode === 'natc+conntrack' ? _('NATC + Conntrack')
-				: stats.mode === 'natc_flows' ? _('NATC Flows')
-				: stats.mode === 'conntrack' ? _('Conntrack')
-				: _('Unavailable');
-			var modeTone = stats.mode === 'unavailable' ? 'warn'
-				: (stats.mode === 'natc+conntrack' || stats.mode === 'natc_flows' ? 'ok' : 'accent');
-
-			dom.content(badgeSlot, [
-				ui.pill(modeLabel, modeTone)
-			]);
-
-			var natcActive = Math.max(Number(natc.active_flows) || 0, sumHwFlows);
-			dom.content(kpiSlot, ui.kpiGrid([
-				ui.kpiCard({
-					label: _('Online Clients'),
-					value: String(clients.length),
-					icon: 'network',
-					sub: _('HW Offloaded') + ': ' + hwClients,
-					delta: _('Flows') + ': ' + ui.fmtNum(sumFlows)
-				}),
-				ui.kpiCard({
-					label: _('Aggregate Download'),
-					value: ui.fmtBps(sumTxBps),
-					icon: 'download',
-					sparkline: ui.sparkline(txHistory, { height: 34, color: 'var(--bcm-ok)' }),
-					sub: _('Session Total'),
-					delta: ui.fmtBytes(sumTotalBytes)
-				}),
-				ui.kpiCard({
-					label: _('Aggregate Upload'),
-					value: ui.fmtBps(sumRxBps),
-					icon: 'upload',
-					sparkline: ui.sparkline(rxHistory, { height: 34, color: 'var(--bcm-accent)' }),
-					sub: _('Live Sampling'),
-					delta: '3s'
-				}),
-				ui.kpiCard({
-					label: _('BCM6856 NATC Offload'),
-					value: ui.fmtNum(natcActive),
-					unit: _('flows'),
-					icon: 'zap',
-					badge: ui.pill(natc.enabled ? _('Active') : _('Standby'), natc.enabled ? 'ok' : ''),
-					sub: 'IPv4 ' + ui.fmtNum(natc.active_v4 || 0) + ' · IPv6 ' + ui.fmtNum(natc.active_v6 || 0)
-				})
-			], 4));
-
 			var maxTotal = filtered.reduce(function (m, c) { return c.totalBytes > m ? c.totalBytes : m; }, 1);
 			var cols = [
 				{ label: _('Client') },
 				{ label: showV6 ? _('IPv4 / IPv6') : _('IPv4'), mono: true },
 				{ label: _('MAC'), mono: true },
-				{ label: _('Active Flows'), numeric: true },
+				{ label: _('Client Flows'), numeric: true },
 				{ label: _('Uplink Rate'), numeric: true },
 				{ label: _('Downlink Rate'), numeric: true },
 				{ label: _('Total Traffic') }
@@ -314,21 +401,33 @@ return view.extend({
 			dom.content(tableSlot, contentKids);
 		}
 
+		function drawAll() {
+			var snap = buildClientSnapshot();
+			drawKpis(snap);
+			drawTable();
+		}
+
 		function refresh(force) {
 			if (inFlight)
 				return Promise.resolve();
 			if (!force && typeof document !== 'undefined' && document.hidden)
 				return Promise.resolve();
 			inFlight = true;
-			return Promise.all([
-				callStats().catch(function () { return {}; }),
-				callHostHints().catch(function () { return {}; })
-			]).then(function (res) {
+			var now = Date.now();
+			var wantHints = (now - lastHintsAt >= HINTS_REFRESH_MS) || (lastHintsAt === 0);
+			var tasks = [callStats().catch(function () { return {}; })];
+			if (wantHints)
+				tasks.push(callHostHints().catch(function () { return null; }));
+			return Promise.all(tasks).then(function (res) {
 				inFlight = false;
 				curData.stats = res[0] || {};
-				curData.hints = res[1] || {};
+				if (wantHints && res[1] != null) {
+					curData.hints = res[1];
+					lastHintsAt = Date.now();
+				}
+				ui.cacheSetThrottled(CACHE_KEY, { stats: curData.stats, hints: curData.hints, showV6: curData.showV6 }, 15000);
 				recordHistorySample(curData.stats);
-				draw();
+				drawAll();
 			}).catch(function () {
 				inFlight = false;
 			});
@@ -358,7 +457,7 @@ return view.extend({
 				actions: btnReset ? [btnReset] : []
 			}),
 			kpiSlot,
-			ui.card(_('Active Clients'), [
+			ui.card(_('Active LAN Clients'), [
 				E('div', { 'class': 'bcm-between', style: 'flex-wrap:wrap' }, [
 					E('div', { 'class': 'bcm-row' }, [fSearch, fSort]),
 					E('div', { 'class': 'bcm-row' }, [fHwOnly])
@@ -369,12 +468,18 @@ return view.extend({
 
 		var cleaned = false;
 		var pollFn = null;
+		var stopVisible = null;
 		function cleanup() {
 			if (cleaned)
 				return;
 			cleaned = true;
+			debouncedDrawTable.cancel();
 			if (pollFn)
 				poll.remove(pollFn);
+			if (stopVisible) {
+				stopVisible();
+				stopVisible = null;
+			}
 			if (typeof window !== 'undefined' && window.removeEventListener)
 				window.removeEventListener('pagehide', cleanup);
 		}
@@ -382,7 +487,7 @@ return view.extend({
 			window.addEventListener('pagehide', cleanup);
 
 		recordHistorySample(curData.stats);
-		draw();
+		drawAll();
 		pollFn = function () {
 			if (!root.isConnected) {
 				cleanup();
@@ -391,7 +496,9 @@ return view.extend({
 			return refresh(false);
 		};
 		poll.add(pollFn, 3);
-		ui.onVisible(root, function () { refresh(true); });
+		stopVisible = ui.onVisible(root, function () { refresh(true); });
+		if (fromCache)
+			refresh(true);
 
 		return root;
 	},

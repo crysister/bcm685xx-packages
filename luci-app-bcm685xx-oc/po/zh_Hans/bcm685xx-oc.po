@@ -54,8 +54,8 @@ msgstr "沉稳（1.5s 触发 / 12s 回落 · >=85%）"
 msgid "Adaptive Relative V/F (Recommended)"
 msgstr "自适应相对增压曲线（推荐）"
 
-msgid "1035 mV (Spec Ceiling)"
-msgstr "1035 mV（官方规格上限）"
+msgid "1034 mV (Spec Ceiling)"
+msgstr "1034 mV（官方规格上限）"
 
 msgid "Golden Silicon (FF+)"
 msgstr "超级大雕 (FF+)"
@@ -279,8 +279,8 @@ msgstr "空闲最低频率"
 msgid "PL2 Turbo Hysteresis"
 msgstr "PL2 睿频滞回策略"
 
-msgid "1.0D Voltage Policy (Cap 1035 mV)"
-msgstr "1.0D 核心电压策略（上限 1035 mV）"
+msgid "1.0D Voltage Policy (Cap 1034 mV)"
+msgstr "1.0D 核心电压策略（上限 1034 mV）"
 
 msgid "Manual %d mV"
 msgstr "手动 %d mV"
@@ -375,8 +375,8 @@ msgstr "五级 Precision Boost 温控与护盾"
 msgid "PB Step-Down: 82°->1650 · 86°->1600 · 90°->1500 · 96°->750 · 102°->500 MHz"
 msgstr "温控阶梯：82°→1650 · 86°→1600 · 90°→1500 · 96°→750 · 102°→500 MHz"
 
-msgid "Hard Caps: 1700 MHz / 1035 mV · Isolated: Runner 1400 MHz & 50 MHz timer"
-msgstr "硬上限：1700 MHz / 1035 mV · 独立隔离：Runner 1400 MHz 与 50 MHz 晶振定时器"
+msgid "Hard Caps: 1700 MHz / 1034 mV · Isolated: Runner 1400 MHz & 50 MHz timer"
+msgstr "硬上限：1700 MHz / 1034 mV · 独立隔离：Runner 1400 MHz 与 50 MHz 晶振定时器"
 
 msgid "Stability Test & Residency Telemetry"
 msgstr "双核压测与主频驻留遥测"

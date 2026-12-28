@@ -45,6 +45,7 @@ msgstr "活动"
 msgid "Active Channels"
 msgstr "活动频道"
 
+msgctxt "bcm685xx-iptv"
 msgid "Active Clients"
 msgstr "活动客户端"
 
@@ -321,6 +322,7 @@ msgstr "网关"
 msgid "Generates an immediate playback URL for VLC, Kodi, PotPlayer, or Smart TV apps."
 msgstr "即时生成可供 VLC、Kodi、PotPlayer 或智能电视播放的单播地址。"
 
+msgctxt "bcm685xx-iptv"
 msgid "Group"
 msgstr "组播组"
 
@@ -915,6 +917,7 @@ msgstr "VLAN、DHCP 选项与防护控制"
 msgid "WAN Uplink"
 msgstr "WAN 上行"
 
+msgctxt "bcm685xx-iptv"
 msgid "Waiting"
 msgstr "等待中"
 

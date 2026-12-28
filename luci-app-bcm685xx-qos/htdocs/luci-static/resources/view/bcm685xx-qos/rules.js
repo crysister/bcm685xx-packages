@@ -5,6 +5,7 @@
 'require uci';
 'require ui as luciUi';
 'require view';
+'require bcm685xx-ui.ui as ui';
 'require bcm685xx-qos.common as qos';
 'require bcm685xx-qos.rnr_hook as rnrHook';
 
@@ -335,7 +336,7 @@ function openCatalogManager(initialTab, onDirtyClose) {
 									};
 									renderModal();
 								}
-							}, [_('Apply')]),
+							}, [_('Apply Rule')]),
 							E('button', {
 								type: 'button',
 								class: 'btn cbi-button bcm-qos-btn-sm',
@@ -761,7 +762,7 @@ function openCatalogManager(initialTab, onDirtyClose) {
 		return [
 			E('div', { class: 'bcm-qos-cat-form-grid' }, [
 				E('div', { class: 'bcm-qos-cat-field' }, [E('label', {}, [_('Import Mode')]), modeSel]),
-				E('div', { class: 'bcm-qos-cat-field' }, [E('label', {}, [_('Format')]), fmtSel])
+				E('div', { class: 'bcm-qos-cat-field' }, [E('label', {}, [_('Import Format')]), fmtSel])
 			]),
 			targetWrap,
 			E('div', { class: 'bcm-qos-cat-field' }, [
@@ -1184,7 +1185,7 @@ function openRuleDrilldownModal(spec, hints, dpiAvail) {
 						E('th', {}, [_('Status')]),
 						E('th', {}, [_('Hits')]),
 						E('th', {}, [_('Traffic')]),
-						E('th', {}, [_('Rules')]),
+						E('th', {}, [_('Signature Rules')]),
 						E('th', {}, [_('Sample Domains')])
 					])]),
 					E('tbody', {}, rows)
@@ -1329,7 +1330,7 @@ function openRuleDrilldownModal(spec, hints, dpiAvail) {
 				E('thead', {}, [E('tr', {}, [
 					E('th', {}, [_('Learned IP Address')]),
 					E('th', {}, [_('Family')]),
-					E('th', {}, [_('Active Flows')]),
+					E('th', {}, [_('Active Rule Flows')]),
 					E('th', {}, [_('Remaining TTL')]),
 					E('th', {}, [_('Action')])
 				])]),
@@ -1381,10 +1382,119 @@ function openRuleDrilldownModal(spec, hints, dpiAvail) {
 		]);
 	}
 
+	/* Persistent drilldown modal DOM shell: updated in place every 4s without nuking scroll or input focus. */
+	var shellMounted = false;
+	var lastTabsSig = '';
+	var lastExtraSig = '';
+	var cosSlot = E('span');
+	var titleEl = E('strong', {}, [spec.title || '']);
+	var subtitleEl = spec.subtitle ? E('span', { class: 'bcm-qos-note', style: 'margin:0' }, [spec.subtitle]) : null;
+	var updatedEl = E('span', { class: 'bcm-qos-note', style: 'margin:0' });
+	var autoChk = E('input', {
+		type: 'checkbox',
+		checked: state.autoRefresh ? 'checked' : null,
+		change: function(ev) {
+			state.autoRefresh = !!ev.target.checked;
+			if (state.autoRefresh) startTimer();
+			else stopTimer();
+		}
+	});
+	var refreshBtn = E('button', {
+		type: 'button',
+		class: 'btn cbi-button bcm-qos-btn-sm',
+		click: function() { loadDetail(true); }
+	}, [_('Refresh')]);
+
+	var kpiRefs = [];
+	for (var ki = 0; ki < 4; ki++) {
+		var lblEl = E('div', { class: 'bcm-qos-drill-kpi-lbl' });
+		var valEl = E('div', { class: 'bcm-qos-drill-kpi-val' });
+		var subEl = E('div', { class: 'bcm-qos-drill-kpi-sub' });
+		kpiRefs.push({
+			lbl: lblEl,
+			val: valEl,
+			sub: subEl,
+			box: E('div', { class: 'bcm-qos-drill-kpi' }, [lblEl, valEl, subEl])
+		});
+	}
+	kpiRefs[0].lbl.textContent = _('Kernel DPI Hits');
+	kpiRefs[2].lbl.textContent = _('Matched Apps / Flows');
+	kpiRefs[2].sub.textContent = _('Active & recent DPI flows');
+	kpiRefs[3].lbl.textContent = _('nftables / DNS Cache');
+
+	var tabsMount = E('div', { class: 'bcm-qos-cat-tabs' });
+	var tabBtnMap = {};
+	var composing = false;
+	var listMount = E('div', { class: 'bcm-qos-cat-list-wrap' });
+	var extraMount = E('span', { style: 'display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap' });
+	var ctLink = E('a', {
+		href: L.url(qos.ROUTES.conntrack),
+		class: 'btn cbi-button bcm-qos-btn-sm'
+	}, [_('Open Connection Inspector ↗')]);
+
+	function renderActiveList() {
+		var d = state.data;
+		if (!d) return;
+		if (state.tab === 'apps') renderAppsTab(d, listMount);
+		else if (state.tab === 'ips') renderIpsTab(d, listMount);
+		else if (state.tab === 'nft') renderNftTab(d, listMount);
+		else renderFlowsTab(d, listMount);
+	}
+
+	var onSearchDebounced = ui.debounce(function(val) {
+		state.query = val;
+		renderActiveList();
+	}, 120);
+
+	var searchInput = E('input', {
+		type: 'search',
+		value: state.query,
+		placeholder: _('Filter apps, domains, IPs, ports, or LAN hosts…'),
+		compositionstart: function() { composing = true; },
+		compositionend: function(ev) {
+			composing = false;
+			state.query = ev.target.value;
+			renderActiveList();
+		},
+		input: function(ev) {
+			if (composing) return;
+			onSearchDebounced(ev.target.value);
+		}
+	});
+
+	var shellNodes = [
+		E('div', { class: 'bcm-qos-cat-topbar' }, [
+			E('div', { class: 'bcm-qos-cat-meta' }, [cosSlot, titleEl, subtitleEl]),
+			E('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [
+				updatedEl,
+				E('label', { class: 'bcm-qos-drill-check' }, [autoChk, _('Auto 4s')]),
+				refreshBtn
+			])
+		]),
+		E('div', { class: 'bcm-qos-drill-kpis' }, kpiRefs.map(function(k) { return k.box; })),
+		tabsMount,
+		E('div', { class: 'bcm-qos-cat-toolbar' }, [searchInput, extraMount]),
+		listMount,
+		E('div', { class: 'bcm-qos-cat-footer' }, [
+			E('span', { class: 'bcm-qos-note', style: 'margin:0' }, [
+				_('Live counters combine Core 0 TCAM, Runner Core 2 16-slot HW DPI, conntrack, dnsmasq nftset, and fw4 nftables DSCP marking.')
+			]),
+			E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
+				dpiAvail ? E('a', {
+					href: L.url(qos.ROUTES.audit),
+					class: 'btn cbi-button bcm-qos-btn-sm'
+				}, [_('Hardware Audit ↗')]) : null,
+				ctLink,
+				E('button', { type: 'button', class: 'btn cbi-button cbi-button-action bcm-qos-btn-sm', click: closeModal }, [_('Close')])
+			])
+		])
+	];
+
 	function renderModal() {
 		if (state.closed)
 			return;
 		if (state.error) {
+			shellMounted = false;
 			dom.content(modalRoot, [
 				E('div', { class: 'bcm-qos-cat-result is-error' }, [state.error]),
 				E('div', { class: 'bcm-qos-cat-footer' }, [
@@ -1396,10 +1506,18 @@ function openRuleDrilldownModal(spec, hints, dpiAvail) {
 		}
 		var d = state.data;
 		if (!d) {
+			shellMounted = false;
 			dom.content(modalRoot, [
 				E('p', { class: 'bcm-qos-note' }, [_('Loading live hit details…')])
 			]);
 			return;
+		}
+
+		if (!shellMounted) {
+			shellMounted = true;
+			lastTabsSig = '';
+			lastExtraSig = '';
+			dom.content(modalRoot, shellNodes);
 		}
 
 		var tabs = availableTabs(d);
@@ -1407,161 +1525,93 @@ function openRuleDrilldownModal(spec, hints, dpiAvail) {
 			state.tab = pickDefaultTab(tabs);
 
 		var sm = d.summary || {};
-		var listMount = E('div', { class: 'bcm-qos-cat-list-wrap' });
-		var composing = false;
 
-		function renderActiveList() {
-			if (state.tab === 'apps') renderAppsTab(d, listMount);
-			else if (state.tab === 'ips') renderIpsTab(d, listMount);
-			else if (state.tab === 'nft') renderNftTab(d, listMount);
-			else renderFlowsTab(d, listMount);
-		}
+		/* Update topbar in place */
+		dom.content(cosSlot, d.cos >= 0 ? [qos.queueTag(d.cos)] : []);
+		titleEl.textContent = spec.title || d.title || '';
+		updatedEl.textContent = _('Updated %s').format(new Date().toTimeString().slice(0, 8));
+		refreshBtn.disabled = !!state.loading;
+		refreshBtn.textContent = state.loading ? _('Refreshing…') : _('Refresh');
+		ctLink.href = L.url(qos.ROUTES.conntrack) + (d.cos >= 0 ? ('?q=q' + d.cos) : '');
 
-		var searchInput = E('input', {
-			type: 'search',
-			value: state.query,
-			placeholder: _('Filter apps, domains, IPs, ports, or LAN hosts…'),
-			compositionstart: function() { composing = true; },
-			compositionend: function(ev) {
-				composing = false;
-				state.query = ev.target.value;
-				renderActiveList();
-			},
-			input: function(ev) {
-				if (composing) return;
-				state.query = ev.target.value;
-				renderActiveList();
-			}
-		});
+		/* Update 4 KPI tiles in place */
+		kpiRefs[0].val.textContent = _('%d hits').format(sm.dpi_hits || 0);
+		kpiRefs[0].sub.textContent = sm.dpi_bytes > 0 ? _('Initial %s').format(qos.formatBytes(sm.dpi_bytes)) : '—';
 
-		var extraControls = [];
-		if (state.tab === 'apps' && (d.catalog_apps || []).length > 0) {
-			extraControls.push(E('button', {
-				type: 'button',
-				class: 'btn cbi-button bcm-qos-btn-sm' + (!state.showAllApps ? ' cbi-button-apply' : ''),
-				click: function() { state.showAllApps = false; renderModal(); }
-			}, [_('Hit Only (%d)').format((d.matched_apps || []).length)]));
-			extraControls.push(E('button', {
-				type: 'button',
-				class: 'btn cbi-button bcm-qos-btn-sm' + (state.showAllApps ? ' cbi-button-apply' : ''),
-				click: function() { state.showAllApps = true; renderModal(); }
-			}, [_('All Covered (%d)').format((d.catalog_apps || []).length)]));
-		}
-		if (state.tab === 'nft' && (d.nft_rules || []).length > 0) {
-			var chk = E('input', {
-				type: 'checkbox',
-				checked: state.hitOnlyNft ? 'checked' : null,
-				change: function(ev) { state.hitOnlyNft = !!ev.target.checked; renderActiveList(); }
-			});
-			extraControls.push(E('label', { class: 'bcm-qos-drill-check' }, [chk, _('Hits only')]));
-		}
+		kpiRefs[1].lbl.textContent = sm.hw_available ? _('Group Meter Traffic') : ((d.kind === 'console' || d.kind === 'classify') ? _('nftables Sub-Rules') : _('Matched Apps'));
+		kpiRefs[1].val.textContent = sm.hw_available
+			? qos.formatBytes(sm.hw_total_bytes || 0)
+			: ((d.kind === 'console' || d.kind === 'classify')
+				? String(sm.subrules_count || 0)
+				: (sm.dpi_apps_total > 0 ? (String(sm.dpi_apps_hit || 0) + ' / ' + String(sm.dpi_apps_total)) : String(sm.dpi_apps_hit || 0)));
+		kpiRefs[1].sub.textContent = sm.hw_available
+			? _('↑ %s · ↓ %s').format(qos.formatBytes(sm.hw_ul_bytes || 0), qos.formatBytes(sm.hw_dl_bytes || 0))
+			: ((d.kind === 'console' || d.kind === 'classify') ? _('Active rule instances') : _('Per-app breakdown'));
 
-		var kpiNodes = [
-			E('div', { class: 'bcm-qos-drill-kpi' }, [
-				E('div', { class: 'bcm-qos-drill-kpi-lbl' }, [_('Kernel DPI Hits')]),
-				E('div', { class: 'bcm-qos-drill-kpi-val' }, [_('%d hits').format(sm.dpi_hits || 0)]),
-				E('div', { class: 'bcm-qos-drill-kpi-sub' }, [sm.dpi_bytes > 0 ? _('Initial %s').format(qos.formatBytes(sm.dpi_bytes)) : '—'])
-			]),
-			E('div', { class: 'bcm-qos-drill-kpi' }, [
-				E('div', { class: 'bcm-qos-drill-kpi-lbl' }, [
-					sm.hw_available ? _('Group Meter Traffic') : ((d.kind === 'console' || d.kind === 'classify') ? _('nftables Sub-Rules') : _('Matched Apps'))
-				]),
-				E('div', { class: 'bcm-qos-drill-kpi-val' }, [
-					sm.hw_available
-						? qos.formatBytes(sm.hw_total_bytes || 0)
-						: ((d.kind === 'console' || d.kind === 'classify')
-							? String(sm.subrules_count || 0)
-							: (sm.dpi_apps_total > 0 ? (String(sm.dpi_apps_hit || 0) + ' / ' + String(sm.dpi_apps_total)) : String(sm.dpi_apps_hit || 0)))
-				]),
-				E('div', { class: 'bcm-qos-drill-kpi-sub' }, [
-					sm.hw_available
-						? _('↑ %s · ↓ %s').format(qos.formatBytes(sm.hw_ul_bytes || 0), qos.formatBytes(sm.hw_dl_bytes || 0))
-						: ((d.kind === 'console' || d.kind === 'classify') ? _('Active rule instances') : _('Per-app breakdown'))
-				])
-			]),
-			E('div', { class: 'bcm-qos-drill-kpi' }, [
-				E('div', { class: 'bcm-qos-drill-kpi-lbl' }, [_('Matched Apps / Flows')]),
-				E('div', { class: 'bcm-qos-drill-kpi-val' }, [
-					sm.dpi_apps_total > 0
-						? _('%d/%d · %d flows').format(sm.dpi_apps_hit || 0, sm.dpi_apps_total, sm.flows_total || 0)
-						: _('%d flows').format(sm.flows_total || 0)
-				]),
-				E('div', { class: 'bcm-qos-drill-kpi-sub' }, [_('Active & recent DPI flows')])
-			]),
-			E('div', { class: 'bcm-qos-drill-kpi' }, [
-				E('div', { class: 'bcm-qos-drill-kpi-lbl' }, [_('nftables / DNS Cache')]),
-				E('div', { class: 'bcm-qos-drill-kpi-val' }, [_('%d pkts').format(sm.nft_packets || 0)]),
-				E('div', { class: 'bcm-qos-drill-kpi-sub' }, [
-					((sm.set_v4_total || 0) + (sm.set_v6_total || 0) > 0)
-						? _('%s · %d v4 / %d v6').format(qos.formatBytes(sm.nft_bytes || 0), sm.set_v4_total || 0, sm.set_v6_total || 0)
-						: qos.formatBytes(sm.nft_bytes || 0)
-				])
-			])
-		];
+		kpiRefs[2].val.textContent = sm.dpi_apps_total > 0
+			? _('%d/%d · %d flows').format(sm.dpi_apps_hit || 0, sm.dpi_apps_total, sm.flows_total || 0)
+			: _('%d flows').format(sm.flows_total || 0);
 
-		var updatedStr = new Date().toTimeString().slice(0, 8);
-		var autoChk = E('input', {
-			type: 'checkbox',
-			checked: state.autoRefresh ? 'checked' : null,
-			change: function(ev) {
-				state.autoRefresh = !!ev.target.checked;
-				if (state.autoRefresh) startTimer();
-				else stopTimer();
-			}
-		});
+		kpiRefs[3].val.textContent = _('%d pkts').format(sm.nft_packets || 0);
+		kpiRefs[3].sub.textContent = ((sm.set_v4_total || 0) + (sm.set_v6_total || 0) > 0)
+			? _('%s · %d v4 / %d v6').format(qos.formatBytes(sm.nft_bytes || 0), sm.set_v4_total || 0, sm.set_v6_total || 0)
+			: qos.formatBytes(sm.nft_bytes || 0);
 
-		var prevListWrap = modalRoot.querySelector('.bcm-qos-cat-list-wrap');
-		var prevScrollTop = prevListWrap ? prevListWrap.scrollTop : 0;
-
-		renderActiveList();
-
-		dom.content(modalRoot, [
-			E('div', { class: 'bcm-qos-cat-topbar' }, [
-				E('div', { class: 'bcm-qos-cat-meta' }, [
-					d.cos >= 0 ? qos.queueTag(d.cos) : null,
-					E('strong', {}, [spec.title || d.title || '']),
-					spec.subtitle ? E('span', { class: 'bcm-qos-note', style: 'margin:0' }, [spec.subtitle]) : null
-				]),
-				E('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [
-					E('span', { class: 'bcm-qos-note', style: 'margin:0' }, [_('Updated %s').format(updatedStr)]),
-					E('label', { class: 'bcm-qos-drill-check' }, [autoChk, _('Auto 4s')]),
-					E('button', {
-						type: 'button',
-						class: 'btn cbi-button bcm-qos-btn-sm',
-						disabled: state.loading ? 'disabled' : null,
-						click: function() { loadDetail(true); }
-					}, [state.loading ? _('Refreshing…') : _('Refresh')])
-				])
-			]),
-			E('div', { class: 'bcm-qos-drill-kpis' }, kpiNodes),
-			E('div', { class: 'bcm-qos-cat-tabs' }, tabs.map(function(t) {
-				return E('button', {
+		/* Update tabs in place (rebuild only when tab IDs change) */
+		var tabsSig = tabs.map(function(t) { return t.id; }).join(',');
+		if (tabsSig !== lastTabsSig) {
+			lastTabsSig = tabsSig;
+			tabBtnMap = {};
+			dom.content(tabsMount, tabs.map(function(t) {
+				var btn = E('button', {
 					type: 'button',
 					class: 'bcm-qos-cat-tab' + (state.tab === t.id ? ' is-active' : ''),
 					click: function() { state.tab = t.id; renderModal(); }
 				}, [t.label]);
-			})),
-			E('div', { class: 'bcm-qos-cat-toolbar' }, [searchInput].concat(extraControls)),
-			listMount,
-			E('div', { class: 'bcm-qos-cat-footer' }, [
-				E('span', { class: 'bcm-qos-note', style: 'margin:0' }, [
-					_('Live counters combine Core 0 TCAM, Runner Core 2 16-slot HW DPI, conntrack, dnsmasq nftset, and fw4 nftables DSCP marking.')
-				]),
-				E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
-					dpiAvail ? E('a', {
-						href: L.url(qos.ROUTES.audit),
-						class: 'btn cbi-button bcm-qos-btn-sm'
-					}, [_('Hardware Audit ↗')]) : null,
-					E('a', {
-						href: L.url(qos.ROUTES.conntrack) + (d.cos >= 0 ? ('?q=q' + d.cos) : ''),
-						class: 'btn cbi-button bcm-qos-btn-sm'
-					}, [_('Open Connection Inspector ↗')]),
-					E('button', { type: 'button', class: 'btn cbi-button cbi-button-action bcm-qos-btn-sm', click: closeModal }, [_('Close')])
-				])
-			])
-		]);
-		if (prevScrollTop > 0)
-			listMount.scrollTop = prevScrollTop;
+				tabBtnMap[t.id] = btn;
+				return btn;
+			}));
+		} else {
+			tabs.forEach(function(t) {
+				var btn = tabBtnMap[t.id];
+				if (btn) {
+					btn.textContent = t.label;
+					btn.classList.toggle('is-active', state.tab === t.id);
+				}
+			});
+		}
+
+		/* Update tab-specific extra controls only when relevant counts/mode change */
+		var extraSig = state.tab + '|' + (state.showAllApps ? 1 : 0) + '|' + (state.hitOnlyNft ? 1 : 0) + '|' +
+			(d.matched_apps || []).length + '|' + (d.catalog_apps || []).length + '|' + (d.nft_rules || []).length;
+		if (extraSig !== lastExtraSig) {
+			lastExtraSig = extraSig;
+			var extraControls = [];
+			if (state.tab === 'apps' && (d.catalog_apps || []).length > 0) {
+				extraControls.push(E('button', {
+					type: 'button',
+					class: 'btn cbi-button bcm-qos-btn-sm' + (!state.showAllApps ? ' cbi-button-apply' : ''),
+					click: function() { state.showAllApps = false; renderModal(); }
+				}, [_('Hit Only (%d)').format((d.matched_apps || []).length)]));
+				extraControls.push(E('button', {
+					type: 'button',
+					class: 'btn cbi-button bcm-qos-btn-sm' + (state.showAllApps ? ' cbi-button-apply' : ''),
+					click: function() { state.showAllApps = true; renderModal(); }
+				}, [_('All Covered (%d)').format((d.catalog_apps || []).length)]));
+			}
+			if (state.tab === 'nft' && (d.nft_rules || []).length > 0) {
+				var chk = E('input', {
+					type: 'checkbox',
+					checked: state.hitOnlyNft ? 'checked' : null,
+					change: function(ev) { state.hitOnlyNft = !!ev.target.checked; renderActiveList(); }
+				});
+				extraControls.push(E('label', { class: 'bcm-qos-drill-check' }, [chk, _('Hits only')]));
+			}
+			dom.content(extraMount, extraControls);
+		}
+
+		/* Update only listMount content — listMount itself stays attached so scrollTop is preserved with zero forced reflow! */
+		renderActiveList();
 	}
 
 	function loadDetail(manual) {
@@ -1791,11 +1841,12 @@ function renderActiveRulesTable(data, catIndex, oafMeta, hints) {
 		}));
 	});
 
-	/* 3. Native OpenAppFilter (custom_oaf.cfg) engine row */
+	/* 3. Native OpenAppFilter (custom_oaf.cfg) engine row (legacy kmod DPI only) */
+	var isCore2Only = dpiAvail && dpi.backend === 'bcm6856_rnr_core2';
 	var oafAppsCnt = (oafMeta && oafMeta.app_count) || 0;
 	var oafDomCnt = (oafMeta && oafMeta.dom_count) || 0;
 	var oafSigCnt = (oafMeta && oafMeta.sig_count) || 0;
-	if (dpiAvail && (oafAppsCnt > 0 || oafDomCnt > 0 || oafSigCnt > 0 || rollup.oaf.hits > 0)) {
+	if (dpiAvail && !isCore2Only && (oafAppsCnt > 0 || oafDomCnt > 0 || oafSigCnt > 0 || rollup.oaf.hits > 0)) {
 		var oafTitle = _('OpenAppFilter (feature.cfg)');
 		var oafDetail = _('%d apps · %d domains · %d byte/port sigs').format(oafAppsCnt, oafDomCnt, oafSigCnt);
 		var oafHw = { ul_bytes: 0, dl_bytes: 0, total_bytes: 0 };
@@ -1832,8 +1883,8 @@ function renderActiveRulesTable(data, catIndex, oafMeta, hints) {
 		}));
 	}
 
-	/* 4. Kernel Dynamic Protection (Anti-BT / Elephant / PPS Guard / Manual) */
-	if (dpi.available && dpi.enabled) {
+	/* 4. Kernel Dynamic Protection (legacy kmod DPI only; Core 2 silicon DPI has no legacy BT/Elephant/PPS kmod hooks) */
+	if (dpi.available && dpi.enabled && !isCore2Only) {
 		var dynHits = (dpi.bt_hits || 0) + (dpi.elephant_hits || 0) + (dpi.pps_guard_hits || 0) + (dpi.manual_overrides || 0);
 		var dynBytes = 0;
 		[dpi.bt_cos != null ? dpi.bt_cos : 0, dpi.elephant_cos != null ? dpi.elephant_cos : 1].forEach(function(qIdx) {
@@ -2094,13 +2145,89 @@ return view.extend({
 
 		var dpiFormWrap = null;
 		var lastDpiAvail = false;
+		var lastCore2Only = false;
+		var lastRefresh = null;
+		var LEGACY_DPI_OPTS = [
+			'dpi_max_pkts', 'anti_bt', 'bt_cos',
+			'elephant_enabled', 'elephant_mb', 'elephant_cos',
+			'pps_guard_enabled', 'pps_guard_pps', 'exempt_ips'
+		];
+
+		function syncDpiFormVisibility() {
+			if (!dpiFormWrap) return;
+			dpiFormWrap.style.display = lastDpiAvail ? '' : 'none';
+			LEGACY_DPI_OPTS.forEach(function(optName) {
+				var row = dpiFormWrap.querySelector('#cbi-bcm685xx_qos-dpi-' + optName) ||
+					dpiFormWrap.querySelector('[data-name="' + optName + '"]');
+				if (row)
+					row.style.display = lastCore2Only ? 'none' : '';
+			});
+			var noteEl = dpiFormWrap.querySelector('.bcm-qos-core2-dpi-note');
+			if (lastCore2Only && !noteEl) {
+				noteEl = E('div', { class: 'bcm-qos-notice bcm-qos-core2-dpi-note', style: 'margin:10px 0 0' }, [
+					E('strong', {}, [_('BCM6856 Runner Core 2 Silicon DPI: ')]),
+					_('Hardware Core 2 L7 DPI (/sys/kernel/bcm6856_rnr/dpi_audit) parses TLS SNI, HTTP Host, QUIC, DNS, SSH, and P2P directly in Runner silicon (16 hardware domain watch slots). Legacy software kmod DPI parameters (Anti-BT, Elephant, PPS Guard, byte-offset OAF signatures) are hidden because they do not apply to Core 2 silicon.')
+				]);
+				dpiFormWrap.appendChild(noteEl);
+			} else if (noteEl) {
+				noteEl.style.display = lastCore2Only ? '' : 'none';
+			}
+		}
+
+		function rebuildCatalogIndex(nextCatalog) {
+			if (!nextCatalog) return;
+			catalog = nextCatalog;
+			catById = {};
+			catLabelById = {};
+			appById = {};
+			(catalog.categories || []).forEach(function(c) {
+				catById[c.id] = c;
+				catLabelById[c.id] = c.name ? _(c.name) : c.id;
+			});
+			catalogApps = catalog.apps || [];
+			for (var i = 0; i < catalogApps.length; i++) {
+				var a = catalogApps[i];
+				appById[a.id] = a;
+				if (a._search == null) {
+					var dn = a.name ? _(a.name) : a.id;
+					var cn = catLabelById[a.cat] || a.cat || '';
+					a._dispName = dn;
+					a._search = (String(a.name || '') + ' ' + dn + ' ' + a.id + ' ' + cn + ' ' + (a.cat || '')).toLowerCase();
+				}
+			}
+			catIndex.catById = catById;
+			catIndex.appById = appById;
+			catIndex.appCount = catalogApps.length;
+			catIndex.domainTotal = catalog.domain_total || 0;
+			catIndex.portTotal = catalog.port_total || 0;
+			catIndex.custom = !!catalog.custom;
+		}
+
+		function refreshCatalogAndRules() {
+			qos.invalidateAppCatalogCache();
+			uci.unload('bcm685xx_qos');
+			return Promise.all([
+				uci.load('bcm685xx_qos').catch(function() { return null; }),
+				qos.fetchAppCatalog().catch(function() { return null; })
+			]).then(function(res) {
+				if (res[1] && Array.isArray(res[1].apps))
+					rebuildCatalogIndex(res[1]);
+				if (lastRefresh)
+					return lastRefresh();
+			});
+		}
+
+		/* Hide legacy OAF byte-offset editor by default until legacy kmod DPI backend is confirmed */
+		oafCard.style.display = 'none';
 
 		function renderTopLive(data) {
 			var dpi = (data && data.dpi) || {};
 			var dpiKnown = !!(data && data.dpi);
 			var dpiAvail = dpiKnown && !!dpi.available;
 			var dpiMissing = dpiKnown && !dpi.available;
+			var isCore2Only = dpiAvail && dpi.backend === 'bcm6856_rnr_core2';
 			lastDpiAvail = dpiAvail;
+			lastCore2Only = isCore2Only;
 			var nft = (data && data.nft) || { active: false, rules: {}, app_sets: {}, app_ip_total: 0 };
 			var activeAppRules = 0;
 			uci.sections('bcm685xx_qos', 'app_rule', function(sec) {
@@ -2108,11 +2235,11 @@ return view.extend({
 					activeAppRules++;
 			});
 
-			oafSaveBtn.disabled = !canWrite || !dpiAvail;
-			oafResetBtn.disabled = !canWrite || !dpiAvail;
+			oafSaveBtn.disabled = !canWrite || !dpiAvail || isCore2Only;
+			oafResetBtn.disabled = !canWrite || !dpiAvail || isCore2Only;
 			oafNoDpiNote.style.display = dpiMissing ? '' : 'none';
-			if (dpiFormWrap)
-				dpiFormWrap.style.display = dpiAvail ? '' : 'none';
+			oafCard.style.display = (dpiAvail && !isCore2Only) ? '' : 'none';
+			syncDpiFormVisibility();
 
 			var appSetSummary = [];
 			Object.keys(nft.app_sets || {}).sort().reverse().forEach(function(k) {
@@ -2132,9 +2259,9 @@ return view.extend({
 							return;
 						}
 						luciUi.addNotification(null, E('p', {}, [
-							_('Applied %d catalog categories (%d apps) to kernel DPI & dnsmasq/nftables. Reloading…').format(res.count || 0, res.total_apps || catIndex.appCount)
+							_('Applied %d catalog categories (%d apps) to kernel DPI & dnsmasq/nftables.').format(res.count || 0, res.total_apps || catIndex.appCount)
 						]), 'info');
-						window.setTimeout(function() { window.location.reload(); }, 450);
+						refreshCatalogAndRules();
 					}).catch(function(err) {
 						applyAllBtn.disabled = false;
 						luciUi.addNotification(null, E('p', {}, [_('Failed to apply catalog: %s').format(err && err.message ? err.message : String(err))]), 'error');
@@ -2167,14 +2294,14 @@ return view.extend({
 							type: 'button',
 							class: 'btn cbi-button cbi-button-action bcm-qos-btn-sm',
 							click: function() {
-								openCatalogManager('manage', function() { window.location.reload(); });
+								openCatalogManager('manage', refreshCatalogAndRules);
 							}
 						}, [_('Catalog (%d)').format(catIndex.appCount || 302)]),
 						L.hasViewPermission() ? E('button', {
 							type: 'button',
 							class: 'btn cbi-button bcm-qos-btn-sm',
 							click: function() {
-								openCatalogManager('import', function() { window.location.reload(); });
+								openCatalogManager('import', refreshCatalogAndRules);
 							}
 						}, [_('Batch Import')]) : null,
 						applyAllBtn
@@ -2183,7 +2310,7 @@ return view.extend({
 			);
 
 			var dpiTone = !dpiKnown ? '' : (!dpiAvail ? 'warn' : (dpi.enabled ? 'good' : 'warn'));
-			var dpiText = !dpiKnown ? _('Standby') : (!dpiAvail ? _('Hardware Only (No DPI)') : (dpi.enabled ? (nft.dpi_gate ? _('Active · Delay Gate') : _('Active · Passive')) : _('Paused')));
+			var dpiText = !dpiKnown ? _('Engine Standby') : (!dpiAvail ? _('Hardware Only (No DPI)') : (dpi.enabled ? (nft.dpi_gate ? _('Active · Delay Gate') : _('Active · Passive')) : _('Paused')));
 			var dpiCard = qos.card(_('Core 2 16-Slot HW DPI & Tracked IPs'), qos.badge(dpiText, dpiTone), [
 				E('div', { class: 'bcm-qos-kpi' }, [
 					dpiAvail
@@ -2226,7 +2353,7 @@ return view.extend({
 			});
 			var tcamClsTotal = clTcamCnt + cgTcamCnt;
 			var tcamTone = !rnrTcam.available ? '' : ((rnrTcam.ready && rnrTcam.enabled) ? (tcamClsTotal > 0 ? 'good' : 'info') : 'warn');
-			var tcamText = !rnrTcam.available ? _('Unavailable') : ((rnrTcam.ready && rnrTcam.enabled) ? _('%d auto-offloaded').format(tcamClsTotal) : _('Standby'));
+			var tcamText = !rnrTcam.available ? _('Unavailable') : ((rnrTcam.ready && rnrTcam.enabled) ? _('%d auto-offloaded').format(tcamClsTotal) : _('Engine Standby'));
 			var tcamCard = qos.card(_('Core 0 TCAM Auto-Offload (#32–#63)'), qos.badge(tcamText, tcamTone), [
 				E('div', { class: 'bcm-qos-kpi' }, [
 					_('%d classify · %d console').format(clTcamCnt, cgTcamCnt)
@@ -2490,8 +2617,7 @@ return view.extend({
 
 		return m.render().then(function(formNode) {
 			dpiFormWrap = formNode.querySelector('#cbi-bcm685xx_qos-dpi');
-			if (dpiFormWrap)
-				dpiFormWrap.style.display = lastDpiAvail ? '' : 'none';
+			syncDpiFormVisibility();
 			return qos.setupLivePage(
 				_('DPI Engine, App Catalog & Classification Rules'),
 				_('Core 0 TCAM auto-offload (#32–#63 Q0..Q7 + HW IPv4 DSCP remarking) + nftables DSCP/CoS marking → Core 1 8-Queue (Q7 Control → Q0 Bulk), paired with Core 2 16-slot HW DPI, %d-app catalog, and dnsmasq nftset.').format(catIndex.appCount || 302),
@@ -2502,7 +2628,7 @@ return view.extend({
 					interval: 8,
 					statusScope: 'rules',
 					extraControls: [
-						function() { return npuBadgeMount; }
+						function(refreshFn) { lastRefresh = refreshFn; return npuBadgeMount; }
 					]
 				}
 			);

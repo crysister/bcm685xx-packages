@@ -181,6 +181,23 @@ static int tcn_weights_finite(const MwanTcnWeights *w) {
 	return 1;
 }
 
+static int tcn_ring_valid(const MwanTcnState *st) {
+	for (uint32_t i = 0; i < st->ring_count; i++) {
+		const MwanTcnSample *smp = &st->ring[i];
+		for (int t = 0; t < TCN_SEQ_LEN; t++) {
+			for (int ch = 0; ch < TCN_IN_CH; ch++) {
+				if (!isfinite(smp->x[t][ch]))
+					return 0;
+			}
+		}
+		for (int o = 0; o < TCN_OUT_CH; o++) {
+			if (!isfinite(smp->y[o]))
+				return 0;
+		}
+	}
+	return 1;
+}
+
 static int tcn_state_load(MwanTcnState *st, const char *path) {
 	tcn_state_init(st);
 	if (!path || !path[0])
@@ -191,7 +208,9 @@ static int tcn_state_load(MwanTcnState *st, const char *path) {
 	size_t n = fread(st, 1, sizeof(*st), fp);
 	fclose(fp);
 	if (n != sizeof(*st) || st->magic != TCN_STATE_MAGIC || st->version != TCN_STATE_VER ||
-	    st->ring_head >= TCN_RING_CAP || st->ring_count > TCN_RING_CAP || !tcn_weights_finite(&st->w)) {
+	    st->ring_head >= TCN_RING_CAP || st->ring_count > TCN_RING_CAP ||
+	    !isfinite(st->rolling_mae) || st->rolling_mae < 0.0f ||
+	    !tcn_weights_finite(&st->w) || !tcn_ring_valid(st)) {
 		tcn_state_init(st);
 		return 0;
 	}
@@ -225,7 +244,7 @@ static int tcn_state_lock(const char *path) {
 	int wn = snprintf(lpath, sizeof(lpath), "%s.lock", path);
 	if (wn <= 0 || (size_t)wn >= sizeof(lpath))
 		return -1;
-	int fd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	int fd = open(lpath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return -1;
 	while (flock(fd, LOCK_EX) != 0) {
@@ -249,10 +268,16 @@ static int tcn_state_save_unlocked(const MwanTcnState *st, const char *path) {
 		return 0;
 	tcn_ensure_parent_dir(path);
 	char tmp[512];
-	int wn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
-	if (wn <= 0 || (size_t)wn >= sizeof(tmp))
-		return -1;
-	int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+	int fd = -1;
+	static uint32_t tmp_seq = 0;
+	for (int attempt = 0; attempt < 16; attempt++) {
+		int wn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path, (long)getpid(), ++tmp_seq);
+		if (wn <= 0 || (size_t)wn >= sizeof(tmp))
+			return -1;
+		fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (fd >= 0 || errno != EEXIST)
+			break;
+	}
 	if (fd < 0)
 		return -1;
 	FILE *fp = fdopen(fd, "wb");
@@ -262,8 +287,9 @@ static int tcn_state_save_unlocked(const MwanTcnState *st, const char *path) {
 		return -1;
 	}
 	size_t n = fwrite(st, 1, sizeof(*st), fp);
+	int ferr = ferror(fp);
 	int rc = fclose(fp);
-	if (n != sizeof(*st) || rc != 0) {
+	if (n != sizeof(*st) || ferr || rc != 0) {
 		unlink(tmp);
 		return -1;
 	}
@@ -278,6 +304,8 @@ static int tcn_state_save(const MwanTcnState *st, const char *path) {
 	if (!path || !path[0])
 		return 0;
 	int lfd = tcn_state_lock(path);
+	if (lfd < 0)
+		return -1;
 	int rc = tcn_state_save_unlocked(st, path);
 	tcn_state_unlock(lfd);
 	return rc;
@@ -426,10 +454,14 @@ static void tcn_observe_sample(MwanTcnState *st, const float x[TCN_SEQ_LEN][TCN_
 	MwanTcnCache c;
 	tcn_forward(&st->w, x, &c);
 	float err = 0.5f * (fabsf(c.y[0] - lbl_cong) + fabsf(c.y[1] - lbl_stab));
-	if (st->mae_count == 0)
+	if (!isfinite(err) || err < 0.0f)
+		err = 0.0f;
+	if (st->mae_count == 0 || !isfinite(st->rolling_mae) || st->rolling_mae < 0.0f)
 		st->rolling_mae = err;
 	else
 		st->rolling_mae = 0.85f * st->rolling_mae + 0.15f * err;
+	if (!isfinite(st->rolling_mae))
+		st->rolling_mae = err;
 	if (st->mae_count < 1000000U)
 		st->mae_count++;
 
@@ -594,12 +626,11 @@ static int mwan_probe_tcp_multi(const char *dst_ip, int port, int timeout_ms,
 			memset(&ssa, 0, sizeof(ssa));
 			ssa.sin_family = AF_INET;
 			ssa.sin_port = 0;
-			if (inet_pton(AF_INET, wans[i].src_ip, &ssa.sin_addr) == 1) {
-				if (bind(fd, (struct sockaddr *)&ssa, sizeof(ssa)) != 0) {
-					snprintf(out[i].err, sizeof(out[i].err), "bindip");
-					close(fd);
-					continue;
-				}
+			if (inet_pton(AF_INET, wans[i].src_ip, &ssa.sin_addr) != 1 ||
+			    bind(fd, (struct sockaddr *)&ssa, sizeof(ssa)) != 0) {
+				snprintf(out[i].err, sizeof(out[i].err), "bindip");
+				close(fd);
+				continue;
 			}
 		}
 

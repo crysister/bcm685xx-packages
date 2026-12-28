@@ -494,7 +494,8 @@ function upload_spool_to_nas(cfg, stats, reason, last_prune_day_ref) {
 
 let mode = ARGV[0] || 'daemon';
 if (mode == 'test' || mode == 'test_async') {
-	ensure_dir(nas.RUN_DIR, 0700);
+	if (!ensure_dir(nas.RUN_DIR, 0700))
+		exit(1);
 	let ctx = cursor();
 	ctx.load(nas.PACKAGE);
 	let res = nas.validate(ctx.get_all(nas.PACKAGE, 'nas') || {});
@@ -515,7 +516,8 @@ if (mode == 'test' || mode == 'test_async') {
 }
 
 if (mode == 'flush_once') {
-	ensure_dir(nas.RUN_DIR, 0700);
+	if (!ensure_dir(nas.RUN_DIR, 0700))
+		exit(1);
 	let cfg = load_config();
 	if (!cfg) {
 		let err_obj = { ok: false, error: 'Audit or NAS configuration unavailable.', ts: time() };
@@ -523,7 +525,8 @@ if (mode == 'flush_once') {
 		print(sprintf('%J\n', err_obj));
 		exit(1);
 	}
-	ensure_dir(nas.SPOOL_DIR, 0700);
+	if (!ensure_dir(nas.SPOOL_DIR, 0700))
+		exit(1);
 	let r = with_spool_lock(() => {
 		let saved = null;
 		try { saved = json(readfile(nas.STATE, 16384) || '{}'); } catch (e) {}

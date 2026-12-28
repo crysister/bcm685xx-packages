@@ -13,7 +13,7 @@ PKG_MAINTAINER:=Broadcom BCM685xx Open SoC Enablement Stack
 
 LUCI_TITLE:=LuCI BCM685xx Smart Hardware SQM, L7 DPI & Live Cockpit
 LUCI_DESCRIPTION:=Broadcom BCM685xx (BCM68560) Smart Hardware SQM & L7 DPI cockpit integrating Runner Core 1 (tx_qos_engine + 96 CNPL trTCM policers + 160 QM queues), Runner Core 2 (l7_dpi SNI/HTTP/DNS/QUIC/SSH/P2P + 378-app catalog & OpenAppFilter), Runner Core 0 (NATC IPv4/IPv6 fastpath + Fake-IP guard), Runner Core 5 (DoS Shield) & Core 6 (M2U/Tunnel), Linux CAKE/ETS/FQ-CoDel/IFB shaping, RTT autorate, per-device & per-app policies, and RAM-spooled WebDAV NAS / Syslog behavior audit exporters.
-LUCI_DEPENDS:=@TARGET_bcmbca +luci-base +luci-lib-bcm685xx-ui +luci-app-bcm6856-rnr +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +ucode-mod-socket +bcm6856-rnr-offload +tc-tiny +kmod-sched-cake +kmod-sched-core +kmod-sched-ets +kmod-sched-flower +kmod-sched-act-police +kmod-ifb +kmod-nft-bridge +nftables-json +curl +ethtool
+LUCI_DEPENDS:=@TARGET_bcmbca +luci-base +luci-lib-bcm685xx-ui +luci-app-bcm6856-rnr +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +ucode-mod-socket +ucode-mod-rtnl +bcm6856-rnr-offload +tc-tiny +kmod-sched-cake +kmod-sched-core +kmod-sched-ets +kmod-sched-flower +kmod-sched-act-police +kmod-ifb +kmod-nft-bridge +nftables-json +curl +ethtool
 LUCI_PKGARCH:=all
 LUCI_MAINTAINER:=Broadcom BCM685xx Open SoC Enablement Stack
 

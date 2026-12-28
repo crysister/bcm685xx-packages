@@ -4,10 +4,13 @@
 'require rpc';
 'require ui as luciUi';
 'require view';
+'require bcm685xx-ui.ui as ui';
 'require bcm685xx-qos.common as qos';
 'require bcm685xx-qos.rnr_hook as rnrHook';
 'require bcm685xx-qos.audit_nas as nasArchiver';
 'require bcm685xx-qos.audit_syslog as syslog';
+
+var AUDIT_CACHE_KEY = 'bcm_qos_audit_v1';
 
 /* Resilient RPC fallbacks so a stale browser-cached common.js after sysupgrade never breaks the page. */
 function auditDecl(method, params) {
@@ -224,8 +227,13 @@ return view.extend({
 	handleReset: null,
 
 	load: function() {
+		var cached = ui.cacheGet(AUDIT_CACHE_KEY, 300000);
 		return Promise.all([
-			callAuditStatus().catch(function() { return null; }),
+			cached ? Promise.resolve({ data: cached, fromCache: true })
+				: callAuditStatus().then(function(d) {
+					if (d) ui.cacheSetThrottled(AUDIT_CACHE_KEY, d, 15000);
+					return { data: d, fromCache: false };
+				}).catch(function() { return { data: null, fromCache: false }; }),
 			qos.callHostHints().catch(function() { return {}; })
 		]);
 	},
@@ -233,7 +241,9 @@ return view.extend({
 	render: function(loaded) {
 		qos.ensureCss();
 
-		var initStatus = loaded[0] || {};
+		var loadInfo = loaded[0] || {};
+		var initStatus = loadInfo.data || {};
+		var fromCache = !!loadInfo.fromCache;
 		var hints = qos.normalizeHints(loaded[1]);
 
 		var state = {
@@ -269,7 +279,7 @@ return view.extend({
 			cfgDraft: null
 		};
 
-		/* Reuse singleton floating tooltip attached to body (prevents SPA navigation DOM leaks) */
+		/* Reuse singleton floating tooltip attached to body (GPU translate3d + RAF + content key dedup) */
 		var tipEl = document.getElementById('bcm-qos-viz-tip');
 		if (!tipEl) {
 			tipEl = E('div', { id: 'bcm-qos-viz-tip', class: 'bcm-qos-viz-tip' });
@@ -278,14 +288,34 @@ return view.extend({
 		} else {
 			tipEl.style.display = 'none';
 		}
+		var tipTitleEl = E('strong');
+		var tipSubEl = E('div', { class: 'bcm-qos-tip-sub' });
+		dom.content(tipEl, [tipTitleEl, tipSubEl]);
+		var tipKey = '';
+		var tipVisible = false;
+		var tipRafId = 0;
+		var tipX = 0;
+		var tipY = 0;
+
+		function flushTipPos() {
+			tipRafId = 0;
+			if (!tipVisible || !tipEl) return;
+			tipEl.style.transform = 'translate3d(' + tipX + 'px,' + tipY + 'px,0)';
+		}
 
 		function showTip(ev, title, lines) {
 			if (!tipEl) return;
-			dom.content(tipEl, [
-				E('strong', {}, [title]),
-				E('div', { class: 'bcm-qos-tip-sub' }, (lines || []).map(function(ln) { return E('div', {}, [ln]); }))
-			]);
-			tipEl.style.display = 'block';
+			var arr = lines || [];
+			var nextKey = String(title || '') + '\0' + arr.join('\0');
+			if (nextKey !== tipKey) {
+				tipKey = nextKey;
+				tipTitleEl.textContent = String(title || '');
+				dom.content(tipSubEl, arr.map(function(ln) { return E('div', {}, [ln]); }));
+			}
+			if (!tipVisible) {
+				tipVisible = true;
+				tipEl.style.display = 'block';
+			}
 			if (ev && typeof ev.clientX === 'number') {
 				var x = ev.clientX + 14;
 				var y = ev.clientY + 14;
@@ -293,12 +323,24 @@ return view.extend({
 				var vh = window.innerHeight || 800;
 				if (x + 260 > vw) x = Math.max(8, ev.clientX - 250);
 				if (y + 110 > vh) y = Math.max(8, ev.clientY - 100);
-				tipEl.style.left = x + 'px';
-				tipEl.style.top = y + 'px';
+				tipX = x;
+				tipY = y;
+				if (!tipRafId) {
+					if (typeof window !== 'undefined' && window.requestAnimationFrame)
+						tipRafId = window.requestAnimationFrame(flushTipPos);
+					else
+						flushTipPos();
+				}
 			}
 		}
 
 		function hideTip() {
+			if (tipRafId && typeof window !== 'undefined' && window.cancelAnimationFrame) {
+				window.cancelAnimationFrame(tipRafId);
+				tipRafId = 0;
+			}
+			tipVisible = false;
+			tipKey = '';
 			if (tipEl) tipEl.style.display = 'none';
 		}
 
@@ -315,9 +357,29 @@ return view.extend({
 		var tabBodyMount = E('div');
 		var cfgMount = E('div');
 		var nasExp = nasArchiver.create();
-		nasExp.refresh(initStatus);
 		var exporter = syslog.create();
-		exporter.refresh(initStatus);
+		var lastNasPollTs = 0;
+		var lastSyslogPollTs = 0;
+		var nasFold = E('details', { class: 'bcm-qos-fold' }, [
+			E('summary', { style: 'font-weight:600;font-size:13px;padding:6px 2px' }, [_('RAM Buffer & Scheduled NAS Archiver')]),
+			nasExp.node
+		]);
+		var syslogFold = E('details', { class: 'bcm-qos-fold' }, [
+			E('summary', { style: 'font-weight:600;font-size:13px;padding:6px 2px' }, [_('Syslog / SIEM Real-Time Exporter')]),
+			exporter.node
+		]);
+		nasFold.addEventListener('toggle', function() {
+			if (nasFold.open) {
+				lastNasPollTs = Date.now();
+				nasExp.refresh(state.status);
+			}
+		});
+		syslogFold.addEventListener('toggle', function() {
+			if (syslogFold.open) {
+				lastSyslogPollTs = Date.now();
+				exporter.refresh(state.status);
+			}
+		});
 		var lastRefresh = null;
 		var canWriteView = L.hasViewPermission();
 		var rnrDpiBusy = false;
@@ -984,7 +1046,7 @@ return view.extend({
 			var dpiClassified = Number((dpi && dpi.flows_classified) || 0);
 			var core2Active = !!(rnrDpi.active || dpi.enabled);
 			var k2Active = ppeFlows > 0 || core2Active || dpiTotalPkts > 0;
-			var k2 = qos.card(_('Runner NATC & Core 2 L7 DPI'), qos.badge(k2Active ? _('Active') : _('Standby'), k2Active ? 'good' : ''), [
+			var k2 = qos.card(_('Runner NATC & Core 2 L7 DPI'), qos.badge(k2Active ? _('Active') : _('Engine Standby'), k2Active ? 'good' : ''), [
 				E('div', { class: 'bcm-qos-kpi' }, [_('%d NATC Flows · %d DPI Pkts').format(ppeFlows, dpiTotalPkts)]),
 				qos.meterBar(dpiClassified, Math.max(1, dpiTotalPkts), true),
 				E('p', { class: 'bcm-qos-note' }, [
@@ -1296,7 +1358,7 @@ return view.extend({
 			var total = Number(mib.total_bytes || 0);
 
 			if (!nonZero.length || total <= 0) {
-				return qos.card(_('Group Traffic Breakdown'), qos.badge(_('Waiting'), ''), [
+				return qos.card(_('Group Traffic Breakdown'), qos.badge(_('Awaiting Traffic'), ''), [
 					E('p', { class: 'bcm-qos-note' }, [_('No group meter traffic recorded yet. Once connections are classified by BCM6856 Runner Core 2 L7 DPI, interactive category slices will appear here.')])
 				]);
 			}
@@ -2254,16 +2316,89 @@ return view.extend({
 			);
 		}
 
+		/* Persistent Visual Studio slots with revision-key gating so unchanged SVGs survive 4s ticks without flicker. */
+		var vizTpSlot = E('div');
+		var vizDonutSlot = E('div');
+		var vizSankeySlot = E('div');
+		var vizTimelineSlot = E('div');
+		var vizEventsSlot = E('div');
+		var vizRoot = E('div', {}, [
+			E('div', { class: 'bcm-qos-viz-grid' }, [
+				vizTpSlot,
+				vizDonutSlot,
+				vizSankeySlot,
+				vizTimelineSlot
+			]),
+			vizEventsSlot
+		]);
+		var vizRevs = { tp: '', donut: '', sankey: '', timeline: '', events: '' };
+
 		function renderVisualTab() {
-			return E('div', {}, [
-				E('div', { class: 'bcm-qos-viz-grid' }, [
-					buildThroughputCard(),
-					buildDonutCard(),
-					buildSankeyCard(),
-					buildTimelineAndDomainsCard()
-				]),
-				buildLinkedEventsCard()
-			]);
+			var st = state.status || {};
+			var mib = st.audit_mib || {};
+			var vis = st.visual || {};
+			var fm = vis.flow_matrix || {};
+			var rs = st.ring_summary || {};
+			var hist = state.history || [];
+			var lastH = hist.length ? hist[hist.length - 1] : null;
+
+			var tpRev = hist.length + '|' + (lastH ? (lastH.ts + ':' + Math.round(lastH.dlBps) + ':' + Math.round(lastH.ulBps)) : '0') +
+				'|' + Math.round(state.totalDlBps) + '|' + Math.round(state.totalUlBps);
+			if (tpRev !== vizRevs.tp) {
+				vizRevs.tp = tpRev;
+				dom.content(vizTpSlot, [buildThroughputCard()]);
+			}
+
+			var mibGrps = (mib.groups || []).filter(function(g) { return Number(g.total_bytes || 0) > 0; });
+			var donutRev = String(state.filterGrp) + '|' + Number(mib.total_bytes || 0) + '|' +
+				mibGrps.slice(0, 7).map(function(g) { return g.grp + ':' + g.total_bytes; }).join(',');
+			if (donutRev !== vizRevs.donut) {
+				vizRevs.donut = donutRev;
+				dom.content(vizDonutSlot, [buildDonutCard()]);
+			}
+
+			var sankeyRev = [
+				state.filterDev, state.filterGrp, state.filterQ,
+				(fm.devices || []).map(function(d) { return (d.mac || d.ip) + ':' + d.count; }).join(','),
+				(fm.targets || []).map(function(t) { return (t.name || t.grp) + ':' + t.count; }).join(','),
+				(fm.links || []).length,
+				Object.keys(st.device_names || {}).length
+			].join('|');
+			if (sankeyRev !== vizRevs.sankey) {
+				vizRevs.sankey = sankeyRev;
+				dom.content(vizSankeySlot, [buildSankeyCard()]);
+			}
+
+			var tl = vis.timeline || [];
+			var td = vis.top_domains || [];
+			var timelineRev = [
+				state.filterTsFrom, state.filterTsTo, state.filterSrc, state.filterQ,
+				Number(rs.total_in_ring || 0),
+				tl.length ? (tl[0].start + ':' + tl[tl.length - 1].end + ':' + tl.map(function(b) { return b.total; }).join(',')) : '0',
+				td.slice(0, 6).map(function(d) { return d.host + ':' + d.count; }).join(',')
+			].join('|');
+			if (timelineRev !== vizRevs.timeline) {
+				vizRevs.timeline = timelineRev;
+				dom.content(vizTimelineSlot, [buildTimelineAndDomainsCard()]);
+			}
+
+			var evList = state.events || [];
+			var devList = hasActiveFilters()
+				? (state.eventsDevices || [])
+				: ((st.log_device_groups && st.log_device_groups.length) ? st.log_device_groups : (st.devices || []));
+			var eventsRev = [
+				state.filterDev, state.filterGrp, state.filterQ, state.filterSrc, state.filterWin,
+				state.filterTsFrom, state.filterTsTo, state.eventsTotal, state.eventsLoading ? 1 : 0,
+				state.exporting ? 1 : 0, Number(rs.total_in_ring || 0),
+				evList.length ? (evList[0].seq + ':' + evList.length) : '0',
+				devList.slice(0, 8).map(function(d) { return (d.mac || d.ip) + ':' + d.events + ':' + (d.last_ts || 0); }).join(',')
+			].join('|');
+			if (eventsRev !== vizRevs.events) {
+				vizRevs.events = eventsRev;
+				dom.content(vizEventsSlot, [buildLinkedEventsCard()]);
+			}
+
+			return vizRoot;
 		}
 
 		function renderRankingTab() {
@@ -2343,7 +2478,7 @@ return view.extend({
 							E('th', {}, [_('Live DL')]),
 							E('th', {}, [_('Total UL')]),
 							E('th', {}, [_('Total DL')]),
-							E('th', {}, [_('Total Traffic')]),
+							E('th', {}, [_('Group Total Traffic')]),
 							E('th', {}, [_('QoS Limit')]),
 							E('th', {}, [_('Share')]),
 							E('th', {}, [_('Action')])
@@ -3101,10 +3236,14 @@ return view.extend({
 		}
 
 		function renderTabBody() {
+			if (state.tab === 'visual') {
+				renderVisualTab();
+				if (tabBodyMount.firstChild !== vizRoot)
+					dom.content(tabBodyMount, [vizRoot]);
+				return;
+			}
 			var node;
-			if (state.tab === 'visual')
-				node = renderVisualTab();
-			else if (state.tab === 'logs')
+			if (state.tab === 'logs')
 				node = renderLogsTab();
 			else if (state.tab === 'devices')
 				node = renderDevicesTab();
@@ -3276,19 +3415,31 @@ return view.extend({
 				}
 			}, [_('Clear Audit Log')]) : null;
 
+			var dpiObj = (state.status && state.status.dpi) || {};
+			var isCore2Only = dpiAvailCfg && dpiObj.backend === 'bcm6856_rnr_core2';
+			var toggleNodes = [
+				makeToggle('enabled', _('Enable Network Behavior Audit'),
+					_('Activates BCM6856 Runner Core 2 L7 DPI group traffic counting and kernel TLS/HTTP/QUIC behavior ring. Runs independently even when QoS shaping is disabled.'))
+			];
+			if (!isCore2Only) {
+				toggleNodes.push(
+					makeToggle('quic_sni', _('QUIC (HTTP/3 UDP/443) Initial SNI'),
+						_('Decrypts RFC 9001 Initial ClientHello SNI using ARMv8 AES/SHA256 crypto extensions for YouTube, Bilibili, Douyin, and Chrome HTTP/3 traffic.')),
+					makeToggle('dns_audit', _('Audit DNS Queries (UDP/53, 60s Dedup)'),
+						_('Optionally logs deduplicated LAN DNS domain lookups into the behavior ring (useful for non-TLS/DoH clients).'))
+				);
+			}
+			var core2Note = isCore2Only ? E('p', { class: 'bcm-qos-note', style: 'margin:0 0 12px' }, [
+				_('Runner Core 2 silicon L7 DPI (/sys/kernel/bcm6856_rnr/dpi_audit) parses TLS SNI, HTTP Host, QUIC, DNS, SSH, and P2P natively in hardware without separate legacy kmod QUIC/DNS toggle switches.')
+			]) : null;
+
 			dom.content(cfgMount, [
 				qos.card(
 					_('Audit Engine & Hardware-Adaptive Storage Settings'),
 					qos.badge((dpiAvailCfg && draft.enabled) ? _('Independent Service') : _('Disabled'), (dpiAvailCfg && draft.enabled) ? 'good' : 'warn'),
 					[
-						E('div', { class: 'bcm-qos-audit-cfg-grid' }, [
-							makeToggle('enabled', _('Enable Network Behavior Audit'),
-								_('Activates BCM6856 Runner Core 2 L7 DPI group traffic counting and kernel TLS/HTTP/QUIC behavior ring. Runs independently even when QoS shaping is disabled.')),
-							makeToggle('quic_sni', _('QUIC (HTTP/3) (HTTP/3 UDP/443) Initial SNI'),
-								_('Decrypts RFC 9001 Initial ClientHello SNI using ARMv8 AES/SHA256 crypto extensions for YouTube, Bilibili, Douyin, and Chrome HTTP/3 traffic.')),
-							makeToggle('dns_audit', _('Audit DNS Queries (UDP/53, 60s Dedup)'),
-								_('Optionally logs deduplicated LAN DNS domain lookups into the behavior ring (useful for non-TLS/DoH clients).'))
-						]),
+						E('div', { class: 'bcm-qos-audit-cfg-grid' }, toggleNodes),
+						core2Note,
 						E('div', { class: 'bcm-qos-storage-box' }, storageControls),
 						E('div', { class: 'bcm-qos-actions-row' }, [saveBtn, clearMibBtn, clearLogBtn])
 					]
@@ -3296,10 +3447,11 @@ return view.extend({
 			]);
 		}
 
-		dom.content(liveMount, [kpiMount, tabBarMount, filterBarMount, tabBodyMount, rnrDpiCardNode, cfgMount, nasExp.node, exporter.node]);
+		dom.content(liveMount, [kpiMount, tabBarMount, filterBarMount, tabBodyMount, rnrDpiCardNode, cfgMount, nasFold, syslogFold]);
 
 		function onStatusUpdate(next, prev) {
 			if (!next) return;
+			ui.cacheSetThrottled(AUDIT_CACHE_KEY, next, 15000);
 			computeRates(next, prev || state.status);
 			state.prevStatus = state.status;
 			state.status = next;
@@ -3312,8 +3464,15 @@ return view.extend({
 				}
 			}
 			syncDraftFromStatus(next);
-			nasExp.refresh(next);
-			exporter.refresh(next);
+			var now = Date.now();
+			if (nasFold.open && (now - lastNasPollTs) >= 30000) {
+				lastNasPollTs = now;
+				nasExp.refresh(next);
+			}
+			if (syslogFold.open && (now - lastSyslogPollTs) >= 30000) {
+				lastSyslogPollTs = now;
+				exporter.refresh(next);
+			}
 			renderKpis();
 			renderRnrDpiCard();
 			renderTabBar();
@@ -3342,7 +3501,7 @@ return view.extend({
 			null,
 			{
 				interval: 4,
-				skipInitialFetch: true,
+				skipInitialFetch: !fromCache,
 				fetcher: callAuditStatus,
 				hideApply: true,
 				eyebrow: _('Broadcom BCM6856 DPI Audit · Runner Core 2 L7 DPI (/sys/kernel/bcm6856_rnr/dpi_audit) + nftables App Metering'),

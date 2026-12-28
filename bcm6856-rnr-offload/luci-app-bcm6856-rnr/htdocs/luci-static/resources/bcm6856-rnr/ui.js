@@ -6,11 +6,11 @@
 'require ui';
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
-var CSS_VER = '20261227g';
+var CSS_VER = '20261228a';
 var svgIdSeq = 0;
 
 /* Shared RPC declarations */
-var callStatus = rpc.declare({ object: 'luci.bcm6856-rnr', method: 'status', params: [] });
+var callStatus = rpc.declare({ object: 'luci.bcm6856-rnr', method: 'status', params: ['scope'] });
 var callSysStatus = rpc.declare({ object: 'luci.bcm6856-rnr', method: 'sys_status', params: [] });
 var callSetEnabled = rpc.declare({ object: 'luci.bcm6856-rnr', method: 'set_enabled', params: ['enabled'] });
 var callSetFeature = rpc.declare({ object: 'luci.bcm6856-rnr', method: 'set_feature', params: ['id', 'enabled'] });
@@ -108,9 +108,46 @@ function cacheGet(key, maxAgeMs) {
 	} catch (e) { return null; }
 }
 
+var _pendingCache = {};
+var _lastCacheWrite = {};
+var _cacheFlushBound = false;
+
+function flushPendingCaches() {
+	if (typeof window === 'undefined' || !window.sessionStorage) return;
+	Object.keys(_pendingCache).forEach(function (k) {
+		var d = _pendingCache[k];
+		delete _pendingCache[k];
+		if (d == null) return;
+		try {
+			window.sessionStorage.setItem(k, JSON.stringify({ ts: Date.now(), d: d }));
+			_lastCacheWrite[k] = Date.now();
+		} catch (e) {}
+	});
+}
+
 function cacheSet(key, data) {
 	if (!key || data == null || typeof window === 'undefined' || !window.sessionStorage) return;
-	try { window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), d: data })); } catch (e) {}
+	delete _pendingCache[key];
+	try {
+		window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), d: data }));
+		_lastCacheWrite[key] = Date.now();
+	} catch (e) {}
+}
+
+function cacheSetThrottled(key, data, intervalMs) {
+	if (!key || data == null || typeof window === 'undefined' || !window.sessionStorage) return;
+	var minGap = (intervalMs != null) ? intervalMs : 15000;
+	var now = Date.now();
+	var last = _lastCacheWrite[key] || 0;
+	if (!_cacheFlushBound && window.addEventListener) {
+		_cacheFlushBound = true;
+		window.addEventListener('pagehide', flushPendingCaches);
+	}
+	if (now - last >= minGap) {
+		cacheSet(key, data);
+	} else {
+		_pendingCache[key] = data;
+	}
 }
 
 function callSafe(fn) {
@@ -161,10 +198,21 @@ function fmtNatRewrite(f) {
 	if (f.pppoe && f.pppoe > 0) parts.push('pppoe=' + f.pppoe);
 	return parts.length ? parts.join(' · ') : _('L3 Forward');
 }
+function fmtCompactHex(v) {
+	var n = toNum(v);
+	if (n === null) return isSet(v) ? String(v) : '—';
+	return '0x' + (n >>> 0).toString(16);
+}
 function popcount8(v) {
 	var n = toNum(v);
 	if (n === null) return 0;
 	n = n & 0xff;
+	var c = 0;
+	while (n) { c += n & 1; n >>= 1; }
+	return c;
+}
+function popcount16(v) {
+	var n = (toNum(v) || 0) & 0xffff;
 	var c = 0;
 	while (n) { c += n & 1; n >>= 1; }
 	return c;
@@ -200,8 +248,23 @@ function pill(text, tone, opts) {
 	var kids = [];
 	if (opts.dot !== false) kids.push(dot(tone));
 	else if (opts.icon) kids.push(icon(opts.icon, 13));
-	kids.push(document.createTextNode(String(text == null ? '' : text)));
-	return E('span', { 'class': cls }, kids);
+	kids.push(E('span', { 'class': 'rnr-pill-txt' }, [String(text == null ? '' : text)]));
+	var attrs = { 'class': cls };
+	if (opts.title) attrs.title = opts.title;
+	return E('span', attrs, kids);
+}
+
+function updatePill(el, text, tone, title) {
+	if (!el) return;
+	el.className = 'rnr-pill' + (tone ? (' rnr-pill-' + tone) : '');
+	if (title != null) {
+		if (title) el.setAttribute('title', String(title));
+		else el.removeAttribute('title');
+	}
+	var d = el.querySelector('.rnr-dot');
+	if (d) d.className = tone ? ('rnr-dot rnr-dot-' + tone) : 'rnr-dot';
+	var txt = el.querySelector('.rnr-pill-txt');
+	if (txt) txt.textContent = String(text == null ? '' : text);
 }
 
 function button(label, opts) {
@@ -230,12 +293,28 @@ function toggleSwitch(checked, onToggle, opts) {
 	};
 	if (opts.label) attrs['aria-label'] = opts.label;
 	if (opts.disabled) attrs.disabled = 'disabled';
-	if (!opts.disabled && typeof onToggle === 'function') {
-		attrs.click = function () { onToggle(!checked); };
-	}
-	return E('button', attrs, [
+	var btn = E('button', attrs, [
 		E('span', { 'class': 'rnr-switch-track' }, [E('span', { 'class': 'rnr-switch-thumb' })])
 	]);
+	btn._checked = !!checked;
+	if (typeof onToggle === 'function') {
+		btn.addEventListener('click', function () {
+			if (btn.disabled) return;
+			onToggle(!btn._checked);
+		});
+	}
+	return btn;
+}
+
+function updateToggleSwitch(btn, checked, disabled) {
+	if (!btn) return;
+	btn._checked = !!checked;
+	btn.setAttribute('aria-checked', btn._checked ? 'true' : 'false');
+	btn.disabled = !!disabled;
+	if (btn.classList) {
+		btn.classList.toggle('is-on', btn._checked);
+		btn.classList.toggle('is-disabled', !!disabled);
+	}
 }
 
 function header(title, opts) {
@@ -310,13 +389,17 @@ function capacityBar(used, total, opts) {
 	var u = Math.max(0, Number(used) || 0);
 	var t = Math.max(1, Number(total) || 1);
 	var pct = Math.max(0, Math.min(100, (u / t) * 100));
+	var frac = pct / 100;
 	var fillColor = opts.color || (opts.tone ? ('var(--rnr-' + opts.tone + ')') : 'var(--rnr-accent-fill)');
 	var bar = E('div', {
 		'class': 'rnr-bar-track', role: 'progressbar',
 		'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': pct.toFixed(1)
-	}, pct > 0 ? [
-		E('div', { 'class': 'rnr-bar-fill', style: 'width:' + pct.toFixed(2) + '%;background:' + fillColor })
-	] : []);
+	}, [
+		E('div', {
+			'class': 'rnr-bar-fill',
+			style: 'transform:scaleX(' + frac.toFixed(4) + ');background:' + fillColor
+		})
+	]);
 	if (!opts.label && !opts.rightText) return bar;
 	return E('div', { 'class': 'rnr-bar-wrap' }, [
 		E('div', { 'class': 'rnr-bar-meta' }, [
@@ -325,6 +408,23 @@ function capacityBar(used, total, opts) {
 		]),
 		bar
 	]);
+}
+
+function topologyFlow(nodes) {
+	var kids = [];
+	(nodes || []).forEach(function (n, idx) {
+		if (idx > 0)
+			kids.push(E('div', { 'class': 'rnr-topo-arrow' }, [icon('chevron-right', 16)]));
+		kids.push(E('div', { 'class': 'rnr-topo-node' + (n.active ? ' is-active' : '') }, [
+			E('div', { 'class': 'rnr-between', style: 'gap:6px' }, [
+				E('span', { style: 'font-size:12px;font-weight:600;color:var(--rnr-text)' }, [String(n.title || '')]),
+				n.tone ? dot(n.tone) : ''
+			]),
+			n.value ? E('div', { 'class': 'rnr-mono rnr-num', style: 'font-size:12px;color:var(--rnr-accent);font-weight:500' }, [String(n.value)]) : '',
+			n.sub ? E('div', { style: 'font-size:11px;color:var(--rnr-text-3)' }, [String(n.sub)]) : ''
+		]));
+	});
+	return E('div', { 'class': 'rnr-topo' }, kids);
 }
 
 function stackedBar(segments, total, opts) {
@@ -405,6 +505,79 @@ function sparkline(values, opts) {
 			E('span', { 'class': 'rnr-sparkline-dot', style: 'left:' + ((last[0] / w) * 100).toFixed(3) + '%;top:' + ((last[1] / h) * 100).toFixed(3) + '%;border-color:' + strokeColor })
 		])
 	]);
+}
+
+/* Reusable in-place SVG sparkline (updates <polyline>/<polygon> points with zero DOM churn) */
+function createSparkline(opts) {
+	opts = opts || {};
+	var w = 1000;
+	var h = Math.max(16, Number(opts.height) || 36);
+	var padY = Math.min(6, Math.max(4, Math.round(h * 0.12)));
+	var gradId = 'rnr-g-' + (++svgIdSeq);
+	var curColor = opts.color || 'var(--rnr-accent)';
+
+	var stop0 = svgEl('stop', { offset: '0%', 'stop-color': curColor, 'stop-opacity': '0.18' });
+	var stop1 = svgEl('stop', { offset: '100%', 'stop-color': curColor, 'stop-opacity': '0' });
+	var areaPoly = svgEl('polygon', { points: '0,' + (h - 1) + ' ' + w + ',' + (h - 1), fill: 'url(#' + gradId + ')' });
+	var linePoly = svgEl('polyline', {
+		points: '0,' + (h - padY) + ' ' + w + ',' + (h - padY),
+		fill: 'none', stroke: curColor, 'stroke-width': '1.75',
+		'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+		'vector-effect': 'non-scaling-stroke'
+	});
+	var svg = svgEl('svg', {
+		'class': 'rnr-sparkline',
+		viewBox: '0 0 ' + w + ' ' + h,
+		preserveAspectRatio: 'none',
+		'aria-hidden': 'true'
+	}, [
+		svgEl('defs', {}, [svgEl('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' }, [stop0, stop1])]),
+		areaPoly,
+		linePoly
+	]);
+	var guideEl = E('span', {
+		'class': 'rnr-sparkline-guide',
+		style: 'left:100%;top:' + ((padY / h) * 100).toFixed(2) + '%;border-left-color:' + curColor
+	});
+	var dotEl = E('span', {
+		'class': 'rnr-sparkline-dot',
+		style: 'left:100%;top:' + (((h - padY) / h) * 100).toFixed(2) + '%;border-color:' + curColor
+	});
+	var el = E('div', { 'class': 'rnr-sparkline-wrap', style: 'height:' + h + 'px', 'aria-hidden': 'true' }, [
+		E('div', { 'class': 'rnr-sparkline-stage' }, [svg, guideEl, dotEl])
+	]);
+
+	function update(values, nextColor) {
+		var pts = Array.isArray(values) ? values.filter(function (v) { return isFinite(Number(v)); }).map(Number) : [];
+		if (pts.length < 2) pts = pts.length === 1 ? [pts[0], pts[0]] : [0, 0];
+		var minV = opts.min != null ? opts.min : Math.min.apply(null, pts);
+		var maxV = opts.max != null ? opts.max : Math.max.apply(null, pts);
+		if (maxV <= minV) maxV = minV + 1;
+		var span = h - padY * 2;
+		var denom = pts.length - 1;
+		var pairs = [];
+		var lastY = h - padY;
+		for (var i = 0; i < pts.length; i++) {
+			var x = (i / denom) * w;
+			var y = padY + (1 - Math.max(0, Math.min(1, (pts[i] - minV) / (maxV - minV)))) * span;
+			pairs.push(x.toFixed(1) + ',' + y.toFixed(1));
+			lastY = y;
+		}
+		var ptsStr = pairs.join(' ');
+		linePoly.setAttribute('points', ptsStr);
+		areaPoly.setAttribute('points', ptsStr + ' ' + w + ',' + (h - 1) + ' 0,' + (h - 1));
+		dotEl.style.top = ((lastY / h) * 100).toFixed(2) + '%';
+		if (nextColor && nextColor !== curColor) {
+			curColor = nextColor;
+			stop0.setAttribute('stop-color', curColor);
+			stop1.setAttribute('stop-color', curColor);
+			linePoly.setAttribute('stroke', curColor);
+			guideEl.style.borderLeftColor = curColor;
+			dotEl.style.borderColor = curColor;
+		}
+	}
+
+	return { el: el, update: update };
 }
 
 function kvList(rows) {
@@ -565,6 +738,8 @@ return baseclass.extend({
 	loadCss: loadCss,
 	cacheGet: cacheGet,
 	cacheSet: cacheSet,
+	cacheSetThrottled: cacheSetThrottled,
+	flushPendingCaches: flushPendingCaches,
 	callSafe: callSafe,
 	isSet: isSet,
 	toNum: toNum,
@@ -572,22 +747,28 @@ return baseclass.extend({
 	fmtNum: fmtNum,
 	fmtBytes: fmtBytes,
 	fmtHex: fmtHex,
+	fmtCompactHex: fmtCompactHex,
 	fmtProto: fmtProto,
 	fmtNatRewrite: fmtNatRewrite,
 	popcount8: popcount8,
+	popcount16: popcount16,
 	tempTone: tempTone,
 	icon: icon,
 	dot: dot,
 	pill: pill,
+	updatePill: updatePill,
 	button: button,
 	toggleSwitch: toggleSwitch,
+	updateToggleSwitch: updateToggleSwitch,
 	header: header,
 	card: card,
 	kpiCard: kpiCard,
 	kpiGrid: kpiGrid,
 	capacityBar: capacityBar,
 	stackedBar: stackedBar,
+	topologyFlow: topologyFlow,
 	sparkline: sparkline,
+	createSparkline: createSparkline,
 	kvList: kvList,
 	table: table,
 	notice: notice,

@@ -314,7 +314,48 @@ function ensureMenuFresh() {
 	}).catch(function() {});
 }
 
-var MW_CSS_VER = '20261226b';
+var MW_CSS_VER = '20261227a';
+
+var MW_VIEW_CACHE_KEYS = [
+	'bcm685xx_mwan_cockpit_v2',
+	'bcm685xx_mwan_policy_v1',
+	'bcm685xx_mwan_services_v1',
+	'bcm685xx_mwan_settings_v1'
+];
+
+function readViewCache(key, maxAgeMs) {
+	try {
+		if (!key || !window.sessionStorage)
+			return null;
+		var raw = window.sessionStorage.getItem(key);
+		if (!raw)
+			return null;
+		var obj = JSON.parse(raw);
+		if (!obj || obj.d === undefined || obj.d === null || (Date.now() - (obj.ts || 0)) > (maxAgeMs || 300000))
+			return null;
+		return obj.d;
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeViewCache(key, data) {
+	try {
+		if (!key || data === undefined || data === null || !window.sessionStorage)
+			return;
+		window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), d: data }));
+	} catch (e) {}
+}
+
+function clearViewCaches() {
+	try {
+		if (!window.sessionStorage)
+			return;
+		MW_VIEW_CACHE_KEYS.forEach(function(k) {
+			window.sessionStorage.removeItem(k);
+		});
+	} catch (e) {}
+}
 
 function ensureCss() {
 	if (ui && typeof ui.loadCss === 'function')
@@ -463,7 +504,7 @@ function healthBadge(health) {
 	case 'online':
 		return badge(_('Online'), 'good');
 	case 'standby':
-		return badge(_('Standby'), 'info');
+		return badge(_('Standby', 'bcm685xx-multiwan'), 'info');
 	case 'degraded':
 		return badge(_('Degraded'), 'warn');
 	case 'offline':
@@ -655,7 +696,7 @@ function openExportModal(defaultScope, defaultFmt) {
 				_('Even when Auto-Pilot is turned off, all persisted trial classifications remain exportable here. Edit targets, domains, or failover behavior freely and re-import as explicit rules.')),
 			E('div', { 'class': 'mw-form-grid', 'style': 'margin-bottom:8px' }, [
 				E('div', { 'class': 'mw-field' }, [ E('label', {}, _('Export Scope')), fScope ]),
-				E('div', { 'class': 'mw-field' }, [ E('label', {}, _('Format')), fFmt ])
+				E('div', { 'class': 'mw-field' }, [ E('label', {}, _('Format', 'bcm685xx-multiwan')), fFmt ])
 			]),
 			metaBar,
 			fOut,
@@ -904,7 +945,7 @@ function buildAutopilotCard(apData, st, opts) {
 						E('div', { 'class': 'mw-ap-bar-fill' + (isWin ? ' is-win' : ''), 'style': 'width:' + pct + '%' })
 					]),
 					E('span', { 'class': 'mw-mono', 'style': 'text-align:right;color:' + (isWin ? 'var(--mw-good)' : 'var(--mw-muted)') },
-						w.rtt_ema != null ? (w.rtt_ema + 'ms') : _('Fail'))
+						w.rtt_ema != null ? (w.rtt_ema + 'ms') : _('Fail', 'bcm685xx-multiwan'))
 				]);
 			}) : [ E('span', { 'class': 'mw-kpi-sub', 'style': 'margin:0' }, _('Awaiting multi-WAN TCP RTT samples...')) ];
 
@@ -972,7 +1013,7 @@ function buildAutopilotCard(apData, st, opts) {
 						(it.domains || []).slice(0, 3).join(', ') + ' · ' + (it.sample_ip || '-') + ':' + (it.sample_port || 443))
 				]),
 				E('td', {}, statusPill(it.status)),
-				E('td', {}, wanCells.length ? E('div', {}, wanCells) : E('span', { 'class': 'mw-mono', 'style': 'color:var(--mw-muted)' }, _('Pending'))),
+				E('td', {}, wanCells.length ? E('div', {}, wanCells) : E('span', { 'class': 'mw-mono', 'style': 'color:var(--mw-muted)' }, _('Pending', 'bcm685xx-multiwan'))),
 				E('td', {}, it.recommended_wan
 					? E('div', {}, [
 						badge(svcNameMap[it.recommended_wan] || it.recommended_wan, 'good'),
@@ -1135,7 +1176,7 @@ function buildBitmaskBar(st) {
 				]),
 				E('div', { 'class': 'mw-bitseg-name' }, 'Multi-WAN Policy'),
 				E('div', { 'class': 'mw-bitseg-desc' },
-					_('Tables 120–149') + ' · ' + (g.enabled ? _('Active') : _('Standby')))
+					_('Tables 120–149') + ' · ' + (g.enabled ? _('Active') : _('Standby', 'bcm685xx-multiwan')))
 			]),
 			E('div', { 'class': 'mw-bitseg is-proxy' }, [
 				E('div', { 'class': 'mw-bitseg-bits' }, [
@@ -1198,6 +1239,9 @@ return baseclass.extend({
 	callProInspect: callProInspect,
 	isRouteMode: isRouteMode,
 	ensureCss: ensureCss,
+	readViewCache: readViewCache,
+	writeViewCache: writeViewCache,
+	clearViewCaches: clearViewCaches,
 	getUiMode: getUiMode,
 	buildModeToggle: buildModeToggle,
 	scenePresetLabel: scenePresetLabel,

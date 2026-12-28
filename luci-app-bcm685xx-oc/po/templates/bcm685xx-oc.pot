@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 msgid ""
 msgstr "Content-Type: text/plain; charset=UTF-8"
 
@@ -25,10 +26,10 @@ msgstr ""
 msgid "1.0D Vcore (mV, Left)"
 msgstr ""
 
-msgid "1.0D Voltage Policy (Cap 1035 mV)"
+msgid "1.0D Voltage Policy (Cap 1034 mV)"
 msgstr ""
 
-msgid "1035 mV (Spec Ceiling)"
+msgid "1034 mV (Spec Ceiling)"
 msgstr ""
 
 msgid "128 MiB Bit-Exact"
@@ -247,7 +248,7 @@ msgstr ""
 msgid "Hard Cap"
 msgstr ""
 
-msgid "Hard Caps: 1700 MHz / 1035 mV · Isolated: Runner 1400 MHz & 50 MHz timer"
+msgid "Hard Caps: 1700 MHz / 1034 mV · Isolated: Runner 1400 MHz & 50 MHz timer"
 msgstr ""
 
 msgid "Hardware V/F & Efficiency Table (12 OPPs)"

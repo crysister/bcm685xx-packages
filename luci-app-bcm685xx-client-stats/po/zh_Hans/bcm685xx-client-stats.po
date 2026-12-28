@@ -12,10 +12,10 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "Active Clients"
+msgid "Active LAN Clients"
 msgstr "在线客户端"
 
-msgid "Active Flows"
+msgid "Client Flows"
 msgstr "活跃流数"
 
 msgid "Aggregate Download"
@@ -111,8 +111,14 @@ msgstr "排序：累计流量"
 msgid "Sort: Upload Speed"
 msgstr "排序：上传速率"
 
-msgid "Standby"
+msgid "NATC Standby"
 msgstr "待机"
+
+msgid "Showing top %d of %d active clients"
+msgstr "仅显示前 %d / %d 台活跃客户端"
+
+msgid "View All Clients ↗"
+msgstr "查看全部客户端 ↗"
 
 msgid "Total"
 msgstr "总计"

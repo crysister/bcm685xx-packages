@@ -15,9 +15,11 @@ export const PLAYLIST_MCAST_PATH = STATE_DIR + '/playlist-mcast.m3u';
 export const PLAYLIST_MAX_BYTES  = 2 * 1024 * 1024;
 
 export const SYS_RNR             = '/sys/kernel/bcm6856_rnr';
+export const DBG_RNR             = '/sys/kernel/debug/bcm6856_rnr';
 export const SYS_XRDP            = '/sys/kernel/bcm6856_xrdp';
 export const SYS_PLAT            = '/sys/kernel/bcm6856_sys';
 export const SYS_PON             = '/sys/kernel/bcm6856_pon';
+export const OMCI_STATUS_PATH    = '/var/run/bcm6856-pon-omci.json';
 
 export const VALID_MODES         = ['off', 'routed', 'bridge', 'single_wire'];
 export const VALID_ENGINES       = ['bcm685xx-iptv-msd', 'rtp2httpd', 'msd_lite', 'udpxy'];
@@ -43,7 +45,8 @@ export const PORT_TO_IFACE = {
 	'0': 'eth3',
 	'1': 'eth2',
 	'2': 'eth1',
-	'5': 'eth0'
+	'5': 'eth0',
+	'6': 'pon0'
 };
 
 export function clamp_int(v, lo, hi, def) {
@@ -330,7 +333,7 @@ export function parse_natc_status_raw(raw) {
 	let kv = parse_kv(raw);
 	let mask = parse_num(kv.ft_bound_mask ?? '0x0');
 	let bound_ifaces = [];
-	for (let p in [5, 2, 1, 0]) {
+	for (let p in [6, 5, 2, 1, 0]) {
 		if (mask & (1 << p))
 			push(bound_ifaces, PORT_TO_IFACE['' + p]);
 	}
@@ -350,6 +353,112 @@ export function parse_natc_status_raw(raw) {
 		deleted: int(kv.deleted ?? 0),
 		errors: int(kv.errors ?? 0),
 		bypassed_proxy: int(kv.bypassed_proxy ?? 0)
+	};
+}
+
+/**
+ * Parse /sys/kernel/debug/bcm6856_rnr/natc_ctrs directly (zero fork).
+ */
+export function parse_natc_ctrs_raw(raw) {
+	let out = { tbl0_hits: 0, tbl0_miss: 0, tbl1_hits: 0 };
+	if (!raw || raw == '')
+		return out;
+	for (let line in split(raw, '\n')) {
+		let cols = split(trim(line), /[ \t]+/);
+		if (length(cols) < 3 || !match(cols[0], /^[0-9]+$/))
+			continue;
+		let tbl = int(cols[0]);
+		if (tbl == 0) {
+			out.tbl0_hits = int(cols[1]);
+			out.tbl0_miss = int(cols[2]);
+		} else if (tbl == 1) {
+			out.tbl1_hits = int(cols[1]);
+		}
+	}
+	return out;
+}
+
+/**
+ * Parse /sys/kernel/bcm6856_xrdp/fastpath_stats directly (zero fork).
+ */
+export function parse_fastpath_stats_raw(raw, avail) {
+	let is_avail = avail != null ? !!avail : (raw != null && trim(raw) != '');
+	let kv = parse_kv(raw);
+	return {
+		available: is_avail,
+		hits: int(kv.hits ?? 0),
+		v6_hits: int(kv.v6_hits ?? 0),
+		vlan: int(kv.vlan ?? 0),
+		pppoe: int(kv.pppoe ?? 0)
+	};
+}
+
+/**
+ * Parse header line of /sys/kernel/bcm6856_rnr/fdb_table directly (zero row parsing/sorting).
+ */
+export function parse_fdb_header_raw(raw) {
+	if (!raw || raw == '')
+		return { ok: true, active: false };
+	let nl = index(raw, '\n');
+	let first = nl >= 0 ? substr(raw, 0, nl) : raw;
+	let hdr = parse_kv(first);
+	if (int(hdr.active ?? 0) != 1)
+		return { ok: true, active: false };
+	return {
+		ok: true,
+		active: true,
+		hits: int(hdr.hits ?? 0),
+		learned: int(hdr.learned ?? 0),
+		moves: int(hdr.moves ?? 0),
+		cam_used: int(hdr.cam_used ?? 0)
+	};
+}
+
+/**
+ * Parse /sys/kernel/bcm6856_pon/{status,optical,active_mode} + omci JSON directly (zero fork).
+ */
+export function parse_pon_hints_raw(status_raw, optical_raw, active_mode_raw, omci_raw, drv_loaded) {
+	let st_kv = parse_kv(status_raw);
+	let opt_kv = parse_kv(optical_raw);
+	let am = active_mode_raw != null ? trim('' + active_mode_raw) : '';
+	let active_mode = (am != '' && am != 'none') ? am : ('' + (st_kv.active_mode || 'none'));
+	let onu_state = '' + (st_kv.onu_state || st_kv.state || (drv_loaded ? 'O1' : 'unknown'));
+	let los = st_kv.los != null ? (int(st_kv.los) == 1)
+		: (opt_kv.los != null ? (int(opt_kv.los) == 1) : (opt_kv.rx_los != null ? (int(opt_kv.rx_los) == 1) : true));
+	let o7 = st_kv.o7_emergency_stop != null ? (int(st_kv.o7_emergency_stop) == 1) : (uc(onu_state) == 'O7');
+	let link_up = st_kv.link_up != null
+		? (int(st_kv.link_up) == 1 || st_kv.link_up == 'true')
+		: (!los && !o7 && (onu_state == 'O5' || onu_state == 'E3'));
+
+	let rx_dbm = null;
+	if (opt_kv.rx_power_mdbm != null) {
+		let s = trim('' + opt_kv.rx_power_mdbm);
+		if (match(s, /^-?[0-9]+$/)) {
+			let mdbm = int(s);
+			if (mdbm > -99000) {
+				let sign = mdbm < 0 ? -1.0 : 1.0;
+				let a = mdbm < 0 ? -mdbm : mdbm;
+				rx_dbm = sign * int(a / 10.0 + 0.5) / 100.0;
+			}
+		}
+	}
+
+	let mcast_vlans = [];
+	if (omci_raw && trim(omci_raw) != '') {
+		try {
+			let omci = json(omci_raw);
+			if (type(omci) == 'object' && type(omci.mcast_vlans) == 'array')
+				mcast_vlans = omci.mcast_vlans;
+		} catch (e) {}
+	}
+
+	return {
+		available: !!drv_loaded,
+		link_up: !!drv_loaded && link_up,
+		onu_state: drv_loaded ? onu_state : 'unknown',
+		active_mode: drv_loaded ? active_mode : 'none',
+		rx_power_dbm: drv_loaded ? rx_dbm : null,
+		mcast_vlans: mcast_vlans
 	};
 }
 

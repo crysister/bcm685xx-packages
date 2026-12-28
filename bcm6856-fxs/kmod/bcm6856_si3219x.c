@@ -1059,42 +1059,13 @@ void si3219x_power_down(struct bcm6856_fxs *fxs)
  * Runtime Control APIs & Hook / Ring Cadence Polling
  * ========================================================================= */
 
-int si3219x_set_state(struct bcm6856_fxs *fxs, u32 state)
-{
-	int ret;
-
-	if (state >= FXS_STATE_MAX)
-		return -EINVAL;
-
-	mutex_lock(&fxs->slic_lock);
-	if (state == FXS_STATE_RING && READ_ONCE(fxs->hook)) {
-		mutex_unlock(&fxs->slic_lock);
-		return -EBUSY;
-	}
-	if (state != FXS_STATE_RING) {
-		fxs->ring_mode = FXS_RING_OFF;
-		fxs->ring_cad_active = false;
-		bcm6856_pcm_cancel_cid(fxs);
-	}
-	ret = si3219x_set_linefeed_raw(fxs, si3219x_state_to_lf(state));
-	if (!ret) {
-		fxs->state = state;
-		if (state == FXS_STATE_RING && fxs->ring_mode == FXS_RING_OFF) {
-			fxs->ring_mode = FXS_RING_CONT;
-			fxs->ring_cad_active = true;
-			fxs->ring_cad_start_ns = ktime_get_boottime_ns();
-		}
-		bcm6856_fxs_update_led(fxs);
-	}
-	mutex_unlock(&fxs->slic_lock);
-	return ret;
-}
-
 static int si3219x_set_ring_locked(struct bcm6856_fxs *fxs, u32 ring_mode,
 				   const struct fxs_cid *cid)
 {
 	unsigned long flags;
 	int ret = 0;
+
+	lockdep_assert_held(&fxs->slic_lock);
 
 	bcm6856_pcm_cancel_cid(fxs);
 
@@ -1137,6 +1108,35 @@ static int si3219x_set_ring_locked(struct bcm6856_fxs *fxs, u32 ring_mode,
 	return ret;
 }
 
+int si3219x_set_state(struct bcm6856_fxs *fxs, u32 state)
+{
+	int ret;
+
+	if (state >= FXS_STATE_MAX)
+		return -EINVAL;
+
+	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
+	if (state == FXS_STATE_RING) {
+		ret = si3219x_set_ring_locked(fxs, FXS_RING_CONT, NULL);
+		mutex_unlock(&fxs->slic_lock);
+		return ret;
+	}
+	fxs->ring_mode = FXS_RING_OFF;
+	fxs->ring_cad_active = false;
+	bcm6856_pcm_cancel_cid(fxs);
+	ret = si3219x_set_linefeed_raw(fxs, si3219x_state_to_lf(state));
+	if (!ret) {
+		fxs->state = state;
+		bcm6856_fxs_update_led(fxs);
+	}
+	mutex_unlock(&fxs->slic_lock);
+	return ret;
+}
+
 int si3219x_set_ring(struct bcm6856_fxs *fxs, u32 ring_mode)
 {
 	int ret;
@@ -1145,6 +1145,10 @@ int si3219x_set_ring(struct bcm6856_fxs *fxs, u32 ring_mode)
 		return -EINVAL;
 
 	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
 	ret = si3219x_set_ring_locked(fxs, ring_mode, NULL);
 	mutex_unlock(&fxs->slic_lock);
 	return ret;
@@ -1158,6 +1162,10 @@ int si3219x_set_ring_cid(struct bcm6856_fxs *fxs, const struct fxs_cid *cid)
 		return -EINVAL;
 
 	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
 	ret = si3219x_set_ring_locked(fxs, FXS_RING_CADENCE, cid);
 	mutex_unlock(&fxs->slic_lock);
 	return ret;
@@ -1171,6 +1179,10 @@ int si3219x_set_ring_preset(struct bcm6856_fxs *fxs, u32 preset)
 		return -EINVAL;
 
 	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
 	ret = si3219x_apply_ring_preset_locked(fxs, preset);
 	mutex_unlock(&fxs->slic_lock);
 	return ret;
@@ -1184,6 +1196,10 @@ int si3219x_set_ac_profile(struct bcm6856_fxs *fxs, u32 profile)
 		return -EINVAL;
 
 	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
 	ret = si3219x_apply_ac_profile_locked(fxs, profile);
 	mutex_unlock(&fxs->slic_lock);
 	return ret;
@@ -1193,6 +1209,8 @@ int si3219x_set_gains_locked(struct bcm6856_fxs *fxs, s32 tx_db, s32 rx_db)
 {
 	lockdep_assert_held(&fxs->slic_lock);
 
+	if (READ_ONCE(fxs->shutting_down))
+		return -ENODEV;
 	if (tx_db < SI3219X_GAIN_DB_MIN || tx_db > SI3219X_GAIN_DB_MAX ||
 	    rx_db < SI3219X_GAIN_DB_MIN || rx_db > SI3219X_GAIN_DB_MAX)
 		return -EINVAL;
@@ -1208,6 +1226,10 @@ int si3219x_set_highpass(struct bcm6856_fxs *fxs, bool enable)
 	int ret;
 
 	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
 	ret = si3219x_read_reg(fxs, SI3219X_REG_DIGCON, &digcon);
 	if (!ret) {
 		if (enable)
@@ -1228,6 +1250,10 @@ int si3219x_set_loopback(struct bcm6856_fxs *fxs, bool enable)
 	int ret;
 
 	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
 	ret = si3219x_read_reg(fxs, SI3219X_REG_LOOPBACK, &lb);
 	if (!ret) {
 		if (enable)
@@ -1248,6 +1274,10 @@ int si3219x_read_vbat_mv(struct bcm6856_fxs *fxs, s32 *vbat_mv)
 	int ret;
 
 	mutex_lock(&fxs->slic_lock);
+	if (READ_ONCE(fxs->shutting_down)) {
+		mutex_unlock(&fxs->slic_lock);
+		return -ENODEV;
+	}
 	ret = si3219x_read_ram(fxs, SI3219X_RAM_MADC_VBAT, &raw);
 	if (!ret) {
 		*vbat_mv = si3219x_vbat_raw_to_mv(raw);

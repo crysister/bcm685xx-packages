@@ -38,6 +38,9 @@
 .equ RX_RING_ENTRY_SIZE,  0x0010
 .equ HOST_TX_RING_BASE,   0x0c00  /* 64 entries x 16 B (0x0c00..0x0fff) */
 .equ HOST_TX_RING_MASK,   0x03f0
+.equ WAN_TX_SEQ_CTR_OFF,  0x1a00  /* BBH_TX_WAN HW completion seq [0..39] */
+.equ WAN_HOST_TX_CNT_OFF, 0x1a80  /* per-T-CONT host TX seq [0..39] */
+.equ WAN_FP_TX_CNT_OFF,   0x1ab0  /* per-T-CONT fastpath TX seq [0..39] */
 
 /* -------------------------------------------------------------------------
  * Vector Table (words 0x000..0x005, 2 architectural delay slots each)
@@ -157,13 +160,26 @@ rx_entry:
 	addi	r14, r20, 0x0400
 	movi	r22, 0				/* AGU delay 1 */
 	movi	r23, 0				/* AGU delay 2 */
-	ld.b	r20, [r14]			/* byte[7:3] = src_port (0..5) */
+	ld.b	r20, [r14]			/* byte[7:3] = src_port (0..6), bit1 = exception */
 
 	/* Build 16-byte BE RX ring descriptor (W0=r8, W1=r13, W2=r22, W3=r23) */
 	movi	r8, 0				/* SRAM load-use delay for r20 */
 	movi	r13, 0
+	/* WAN PLOAM (W1[21]==1) or RX_FLOW exception (OMCI, bit1==1): force src_port=6 */
+	bset.0	r15, 21, rx_wan_port6
+	bclr.0	r20, 1,  rx_port_ok
+rx_wan_port6:
+	movi	r12, 6
+	ins	r20, r12, 5, 0, 3		/* r20[7:3] = 6 (pon0), preserve r20[1] */
+rx_port_ok:
 	ins	r22, r4, 1, 0, 31		/* W2[31]    = valid */
 	ins	r22, r20, 5, 3, 25		/* W2[29:25] = src_port (from byte[7:3]) */
+	bset.0	r18, 26, rx_lan_w3		/* LAN (W2[26]==1) -> W3 = 0 */
+	ins	r23, r4,  1, 0,  31		/* W3[31]    = 1 (is_wan_meta) */
+	ins	r23, r15, 1, 21, 27		/* W3[27]    = W1[21] (ploam) */
+	ins	r23, r18, 8, 18, 18		/* W3[25:18] = wan_flow (0..255) */
+	ins	r23, r20, 1, 1,  0		/* W3[0]     = exception (OMCI) */
+rx_lan_w3:
 	ins	r8, r19, 18, 0, 14		/* W0[31:14] = first_bn */
 	ins	r13, r15, 14, 0, 2		/* W1[15:2]  = packet_len */
 
@@ -264,9 +280,12 @@ tx_ring_loop:
 	ld.w	r15, [r18 + 0]			/* W1 (non-zero = ready) */
 	nop					/* 1-cycle SRAM load-use */
 	cbz.0	r15, tx_ring_sleep
-	ld.w	r10, [r18 + 4]			/* egress dest: 0x20 + (port << 6) */
+	ld.w	r10, [r18 + 4]			/* egress: 0x20|(port<<6) or 0x2e|(tcont_q<<6) */
 	nop
-	ext	r19, r10, 3, 6, 0		/* r19 = port_id (0..5) */
+	ext	r20, r10, 6, 0, 0		/* bb_id (0x20 LAN / 0x2e WAN PON) */
+	cmpi	r20, 0x2e
+	beq.0	tx_ring_wan_start
+	ext	r19, r10, 3, 6, 0		/* r19 = LAN port_id (0..5) */
 	movi	r24, 0x8000			/* bounded wait if link drops (~650 us) */
 
 tx_ring_pace:
@@ -285,6 +304,8 @@ tx_ring_pace:
 	add	r14, r23, r22
 	sub	r14, r14, r20
 	andi	r14, r14, 0xff
+	nop					/* 1-cycle ALU->bset hazard */
+	bset.0	r14, 7, tx_ring_resync
 	cmpi	r14, 6
 	blo.0	tx_ring_send
 
@@ -294,6 +315,42 @@ tx_ring_pace:
 	nop
 	nop
 	jmp.0	tx_ring_pace
+
+tx_ring_wan_start:
+	ext	r19, r10, 6, 6, 0		/* r19 = tcont_q (0..39) */
+	movi	r24, 0x8000
+
+tx_ring_wan_pace:
+	movi	r20, WAN_TX_SEQ_CTR_OFF
+	movi	r21, WAN_HOST_TX_CNT_OFF
+	movi	r22, WAN_FP_TX_CNT_OFF
+	add	r20, r20, r19
+	add	r21, r21, r19
+	add	r22, r22, r19
+	nop
+	nop
+	ld.b	r20, [r20]			/* wan hw_seq */
+	ld.b	r23, [r21]			/* wan host_cnt (r21 keeps ptr) */
+	ld.b	r22, [r22]			/* wan fp_cnt */
+	nop
+	add	r14, r23, r22
+	sub	r14, r14, r20
+	andi	r14, r14, 0xff
+	nop					/* 1-cycle ALU->bset hazard */
+	bset.0	r14, 7, tx_ring_resync
+	cmpi	r14, 6
+	blo.0	tx_ring_send
+
+	cbz.0	r24, tx_ring_sleep
+	subi	r24, r24, 1
+	call	tx_pace_yield
+	nop
+	nop
+	jmp.0	tx_ring_wan_pace
+
+tx_ring_resync:
+	sub	r23, r20, r22
+	andi	r23, r23, 0xff
 
 tx_ring_send:
 	addi	r23, r23, 1

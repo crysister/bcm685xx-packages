@@ -1144,7 +1144,8 @@ export function validate_import_json(raw_text, mode, existing_cfg) {
 		let raw_sip = trim('' + (r.src_ip ?? ''));
 		let clean_sip = '';
 		if (raw_sip != '') {
-			clean_sip = (fam == 'ipv6') ? topo.valid_ipv6_cidr(raw_sip) : topo.valid_ipv4_cidr(raw_sip);
+			clean_sip = (fam == 'ipv6') ? topo.valid_ipv6_cidr(raw_sip)
+				: (fam == 'both' ? (topo.valid_ipv4_cidr(raw_sip) || topo.valid_ipv6_cidr(raw_sip)) : topo.valid_ipv4_cidr(raw_sip));
 			if (!clean_sip) {
 				push(errors, sprintf('Rule %s has invalid src_ip: %s', rid, raw_sip));
 				continue;
@@ -1154,7 +1155,8 @@ export function validate_import_json(raw_text, mode, existing_cfg) {
 		let raw_dip = trim('' + (r.dst_ip ?? ''));
 		let clean_dip = '';
 		if (raw_dip != '') {
-			clean_dip = (fam == 'ipv6') ? topo.valid_ipv6_cidr(raw_dip) : topo.valid_ipv4_cidr(raw_dip);
+			clean_dip = (fam == 'ipv6') ? topo.valid_ipv6_cidr(raw_dip)
+				: (fam == 'both' ? (topo.valid_ipv4_cidr(raw_dip) || topo.valid_ipv6_cidr(raw_dip)) : topo.valid_ipv4_cidr(raw_dip));
 			if (!clean_dip) {
 				push(errors, sprintf('Rule %s has invalid dst_ip: %s', rid, raw_dip));
 				continue;

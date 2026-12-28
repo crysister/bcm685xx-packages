@@ -19,7 +19,7 @@ LUCI_DESCRIPTION:=Adds an Active Clients card (41_bcm685xx_client_stats) to the 
   addresses, active flow counts, live upload/download rates, session totals, \
   and BCM6856 NATC hardware-offload badges backed by nf_conntrack + \
   bcm6856_natc CACHE_FLUSH counters and /sys/kernel/debug/bcm6856_rnr/flows.
-LUCI_DEPENDS:=@TARGET_bcmbca +luci-base +luci-mod-status +luci-lib-bcm685xx-ui +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-ubus
+LUCI_DEPENDS:=@TARGET_bcmbca +luci-base +luci-mod-status +luci-lib-bcm685xx-ui +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-rtnl
 LUCI_PKGARCH:=all
 LUCI_MAINTAINER:=BCM685xx Open Source Enablement
 # CSSTidy 1.3 predates CSS custom properties and responsive grid rules.

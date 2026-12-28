@@ -9,7 +9,8 @@
 'require bcm6856-rnr.ui as rui';
 
 var POLL_SECONDS = 3;
-var CACHE_KEY = 'bcm6856_accel_offload_v1';
+var CACHE_KEY = 'bcm6856_accel_offload_v2';
+var FLOWS_PER_PAGE = 50;
 
 var FEATURE_I18N = {
 	natc_l3:       { name: _('NATC L3 IPv4'),      desc: _('Routed/NAT IPv4 5-tuple hardware cache & DDR Table 0 (16B)') },
@@ -18,7 +19,7 @@ var FEATURE_I18N = {
 	vlan_rewrite:  { name: _('Hardware VLAN'),     desc: _('Zero-copy 802.1Q VLAN push/pop via BBH_TX SOP shift') },
 	pppoe_offload: { name: _('PPPoE Encap'),       desc: _('Zero-copy PPPoE 8B session encap/decap for FTTH WAN acceleration') },
 	hw_counters:   { name: _('HW Flow Counters'),  desc: _('CACHE_FLUSH readback of 28b pkt / 36b byte counters') },
-	fakeip_guard:  { name: _('Fake-IP & DNS Lock'), desc: _('Blocks 198.18.0.0/15 & port 53 from polluting NATC flow tables') }
+	fakeip_guard:  { name: _('Fake-IP & DNS Lock'), desc: _('Blocks 198.18.0.0/15, fc00::/18 & port 53 from polluting NATC flow tables') }
 };
 
 return view.extend({
@@ -30,20 +31,20 @@ return view.extend({
 	render: function () {
 		rui.loadCss();
 
-		var headerSlot = E('div');
 		var alertSlot = E('div');
 		var msgSlot = E('div');
 		var hostKpiSlot = E('div');
-		var proxySlot = E('div');
-		var featSlot = E('div');
 		var selftestSlot = E('div');
 		var flowCountSlot = E('span');
 		var flowTableSlot = E('div');
+		var flowPagerSlot = E('div');
 
 		var lastRes = null;
 		var lastFlows = [];
 		var flowProto = 'all';
 		var flowQuery = '';
+		var flowPage = 0;
+		var searchTimer = null;
 		var busy = false;
 		var natcTestBusy = false;
 		var natcTestOutcome = null;
@@ -57,6 +58,7 @@ return view.extend({
 		function setGlobalEnabled(en) {
 			if (busy) return;
 			busy = true;
+			syncInteractiveDisabled();
 			flashMsg(en ? _('Enabling NATC hardware fastpath…') : _('Disabling NATC flow engine…'), '');
 			rui.callSafe(function () { return rui.callSetEnabled(!!en); }).then(function (r) {
 				busy = false;
@@ -72,6 +74,7 @@ return view.extend({
 		function toggleFeature(id, nextOn) {
 			if (busy) return;
 			busy = true;
+			syncInteractiveDisabled();
 			rui.callSafe(function () { return rui.callSetFeature(id, !!nextOn); }).then(function (r) {
 				busy = false;
 				if (!r || r.__rpcError || r.ok === false) {
@@ -86,6 +89,7 @@ return view.extend({
 		function togglePolicy(flag, nextOn) {
 			if (busy) return;
 			busy = true;
+			syncInteractiveDisabled();
 			rui.callSafe(function () { return rui.callSetFpPolicy(flag, !!nextOn); }).then(function (r) {
 				busy = false;
 				if (!r || r.__rpcError || r.ok === false) {
@@ -105,6 +109,7 @@ return view.extend({
 			).then(function (ok) {
 				if (!ok || busy) return;
 				busy = true;
+				syncInteractiveDisabled();
 				rui.callSafe(rui.callFlush).then(function (r) {
 					busy = false;
 					flashMsg((r && r.ok) ? _('NATC table 0 flushed') : _('Flush failed'), (r && r.ok) ? 'ok' : 'err');
@@ -119,40 +124,131 @@ return view.extend({
 			if (lastRes) renderSelftest(lastRes);
 			rui.callSafe(rui.callSelftest).then(function (r) {
 				natcTestBusy = false;
-				if (r && r.passed) {
+				if (r && r.passed)
 					natcTestOutcome = { label: _('PASS'), tone: 'ok', detail: r.output || 'PASS' };
-				} else if (r && r.skipped) {
+				else if (r && r.skipped)
 					natcTestOutcome = { label: _('SKIP'), tone: 'warn', detail: r.output || 'SKIP' };
-				} else {
+				else
 					natcTestOutcome = { label: _('FAIL'), tone: 'err', detail: (r && (r.output || r.__rpcError)) || 'FAIL' };
-				}
 				if (lastRes) renderSelftest(lastRes);
 			});
 		}
 
-		function renderHeader(res) {
+		/* Persistent Header (keeps HW Offload switch & Flush button intact across 3s polls) */
+		var hdrPillMode = rui.pill(_('Disabled'), 'warn');
+		var hdrPillTx = rui.pill(_('SBPM TX'), '');
+		var hdrPillIrq = rui.pill(_('hrtimer Poll'), 'warn');
+		var globalSwitch = rui.toggleSwitch(false, setGlobalEnabled, { disabled: true, label: _('HW Offload') });
+		var flushBtn = rui.button(_('Flush Flows'), { small: true, icon: 'trash', kind: 'danger', disabled: true, onClick: doFlush });
+		var headerEl = rui.header(_('Forwarding & Host Offload'), {
+			icon: 'zap',
+			subtitle: _('BCM68560_B1 NATC hardware flow offload & Phase A zero-PSRAM host datapath (32 MiB FPM DDR TX + GIC_SPI 128 IRQ)'),
+			badges: [hdrPillMode, hdrPillTx, hdrPillIrq],
+			actions: [
+				E('div', { 'class': 'rnr-row', style: 'gap:8px;padding:0 6px' }, [
+					E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [_('HW Offload')]),
+					globalSwitch
+				]),
+				flushBtn,
+				rui.button(_('Refresh'), { small: true, icon: 'refresh', onClick: refresh })
+			]
+		});
+
+		/* Persistent Proxy Policy Card (switches stay intact across 3s polls) */
+		var pxRatioPill = rui.pill(_('Fake-IP 198.18.0.0/15'), 'accent');
+		var swFakeip = rui.toggleSwitch(false, function (v) { togglePolicy('fakeip_bypass', v); }, { disabled: true, label: _('Fake-IP & DNS HW Bypass') });
+		var swQuic = rui.toggleSwitch(false, function (v) { togglePolicy('drop_quic', v); }, { disabled: true, label: _('Fake-IP QUIC HW Dropper') });
+		var swV6 = rui.toggleSwitch(false, function (v) { togglePolicy('ipv6_fastpath', v); }, { disabled: true, label: _('IPv6 Dual-Stack Fastpath') });
+		var pillFakeipPkts = rui.pill(_('Bypassed 0 pkts'), '');
+		var pillGuardedFlows = rui.pill(_('Guarded 0 flows'), '', { dot: false });
+		var pillQuic = rui.pill(_('Off (QUIC Allowed)'), '');
+		var pillV6 = rui.pill(_('v6 Hits 0 · Miss 0'), '');
+		var pillAes = rui.pill(_('SW Crypto'), 'warn');
+		var pillTproxy = rui.pill(_('nft TPROXY Missing'), 'warn');
+		var pillCc = rui.pill('TCP CUBIC', '');
+		var pillAff = rui.pill(_('RX IRQ Affinity: CPU 0-1'), '');
+		var pillVlanPpp = rui.pill(_('VLAN 0 · PPPoE 0'), 'ok');
+		var pillPolHex = rui.pill(_('Policy 0x5'), '', { dot: false });
+
+		var proxyCard = rui.card(_('mihomo Transparent Proxy & Dual-Stack Fastpath'), [
+			E('div', { 'class': 'rnr-grid rnr-grid-3' }, [
+				E('div', { 'class': 'rnr-feat-card' }, [
+					E('div', { 'class': 'rnr-between' }, [
+						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [_('Fake-IP & DNS HW Bypass')]),
+						swFakeip
+					]),
+					E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [
+						_('Core 0 skips NATC for 198.18.0.0/15, fc00::/18 & port 53 so mihomo Fake-IP traffic escalates cleanly to TPROXY without cache pollution')
+					]),
+					E('div', { 'class': 'rnr-row' }, [pillFakeipPkts, pillGuardedFlows])
+				]),
+				E('div', { 'class': 'rnr-feat-card' }, [
+					E('div', { 'class': 'rnr-between' }, [
+						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [_('Fake-IP QUIC HW Dropper')]),
+						swQuic
+					]),
+					E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [
+						_('Wire-speed drops UDP/443 destined to 198.18.0.0/15 & fc00::/18 on Core 0 (0% CPU) to force TCP/443 HTTP/2 + GRO + XTLS-Vision')
+					]),
+					E('div', { 'class': 'rnr-row' }, [pillQuic])
+				]),
+				E('div', { 'class': 'rnr-feat-card' }, [
+					E('div', { 'class': 'rnr-between' }, [
+						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [_('IPv6 Dual-Stack Fastpath')]),
+						swV6
+					]),
+					E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [
+						_('Native IPv6 TCP/UDP L3 routing offloaded via NATC Table 1 (32-byte key, 8,192 flows, zero checksum recompute)')
+					]),
+					E('div', { 'class': 'rnr-row' }, [pillV6])
+				])
+			]),
+			E('div', { 'class': 'rnr-row', style: 'gap:8px;flex-wrap:wrap;padding-top:4px' }, [
+				pillAes, pillTproxy, pillCc, pillAff, pillVlanPpp, pillPolHex
+			])
+		], {
+			compact: true,
+			icon: 'shield',
+			badge: pxRatioPill,
+			subtitle: _('Phase B heterogenous split: direct IPv4/IPv6 at 2.5G wire-speed in Runner NATC, Fake-IP proxy traffic to Brahma-B53 ARMv8 AES-CE')
+		});
+
+		/* Persistent Hardware Feature Switches (built once per feature list, updated in-place) */
+		var featMaskPill = rui.pill(_('Mask 0x0'), 'accent', { dot: false });
+		var featGrid = E('div', { 'class': 'rnr-feat-grid' });
+		var featMap = {};
+		var featSig = '';
+		var featCard = rui.card(_('Hardware Offload Capabilities'), [featGrid], {
+			compact: true,
+			icon: 'sliders',
+			badge: featMaskPill,
+			subtitle: _('Toggle transparent Linux TC_SETUP_FT flow offload features backed by NATC DDR table 0')
+		});
+
+		function syncInteractiveDisabled() {
+			var driverLoaded = !!(lastRes && lastRes.driver_loaded);
+			var dis = !driverLoaded || busy;
+			rui.updateToggleSwitch(globalSwitch, globalSwitch._checked, dis);
+			flushBtn.disabled = dis;
+			rui.updateToggleSwitch(swFakeip, swFakeip._checked, dis);
+			rui.updateToggleSwitch(swQuic, swQuic._checked, dis);
+			rui.updateToggleSwitch(swV6, swV6._checked, dis);
+			Object.keys(featMap).forEach(function (id) {
+				var it = featMap[id];
+				rui.updateToggleSwitch(it.sw, it.sw._checked, dis);
+			});
+		}
+
+		function updateHeader(res) {
 			var en = !!(res && res.enabled);
 			var fp = (res && res.fastpath) || {};
 			var hp = (res && res.host_path) || {};
 			var driverLoaded = !!(res && res.driver_loaded);
-
-			dom.content(headerSlot, rui.header(_('Forwarding & Host Offload'), {
-				icon: 'zap',
-				subtitle: _('BCM68560_B1 NATC hardware flow offload & Phase A zero-PSRAM host datapath (32 MiB FPM DDR TX + GIC_SPI 128 IRQ)'),
-				badges: [
-					rui.pill(fp.enabled ? _('NATC Fastpath') : (en ? _('Host Bridge') : _('Disabled')), fp.enabled ? 'ok' : 'warn'),
-					rui.pill(hp.fpm_tx_ready ? _('FPM 32 MiB DDR TX') : _('SBPM TX'), hp.fpm_tx_ready ? 'accent' : ''),
-					rui.pill(hp.use_rx_irq ? _('IRQ %d NAPI').format(hp.rx_irq || 18) : _('hrtimer Poll'), hp.use_rx_irq ? 'ok' : 'warn')
-				],
-				actions: [
-					E('div', { 'class': 'rnr-row', style: 'gap:8px;padding:0 6px' }, [
-						E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [_('HW Offload')]),
-						rui.toggleSwitch(en, setGlobalEnabled, { disabled: !driverLoaded || busy, label: _('HW Offload') })
-					]),
-					rui.button(_('Flush Flows'), { small: true, icon: 'trash', kind: 'danger', disabled: !driverLoaded || busy, onClick: doFlush }),
-					rui.button(_('Refresh'), { small: true, icon: 'refresh', onClick: refresh })
-				]
-			}));
+			rui.updatePill(hdrPillMode, fp.enabled ? _('NATC Fastpath') : (en ? _('Host Bridge') : _('Disabled')), fp.enabled ? 'ok' : 'warn');
+			rui.updatePill(hdrPillTx, hp.fpm_tx_ready ? _('FPM 32 MiB DDR TX') : _('SBPM TX'), hp.fpm_tx_ready ? 'accent' : '');
+			rui.updatePill(hdrPillIrq, hp.use_rx_irq ? _('IRQ %d NAPI').format(hp.rx_irq || 18) : _('hrtimer Poll'), hp.use_rx_irq ? 'ok' : 'warn');
+			rui.updateToggleSwitch(globalSwitch, en, !driverLoaded || busy);
+			flushBtn.disabled = !driverLoaded || busy;
 		}
 
 		function renderHostKpis(res) {
@@ -215,104 +311,59 @@ return view.extend({
 			], 4));
 		}
 
-		function renderProxy(res) {
+		function updateProxy(res) {
 			var fp = (res && res.fastpath) || {};
 			var px = (res && res.proxy) || {};
-			var driverLoaded = !!(res && res.driver_loaded);
+			var dis = !(res && res.driver_loaded) || busy;
 
-			var policyCards = E('div', { 'class': 'rnr-grid rnr-grid-3' }, [
-				E('div', { 'class': 'rnr-feat-card' }, [
-					E('div', { 'class': 'rnr-between' }, [
-						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [_('Fake-IP & DNS HW Bypass')]),
-						rui.toggleSwitch(!!px.fakeip_bypass, function (v) { togglePolicy('fakeip_bypass', v); }, {
-							disabled: !driverLoaded || busy, label: _('Fake-IP & DNS HW Bypass')
-						})
-					]),
-					E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [
-						_('Core 0 skips NATC for 198.18.0.0/15 & port 53 so mihomo Fake-IP traffic escalates cleanly to TPROXY without cache pollution')
-					]),
-					E('div', { 'class': 'rnr-row' }, [
-						rui.pill(_('Bypassed %s pkts').format(rui.fmtNum(px.fakeip_pkts || 0)), px.fakeip_bypass ? 'ok' : ''),
-						rui.pill(_('Guarded %s flows').format(rui.fmtNum(px.bypassed_flows || 0)), '', { dot: false })
-					])
-				]),
-				E('div', { 'class': 'rnr-feat-card' }, [
-					E('div', { 'class': 'rnr-between' }, [
-						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [_('Fake-IP QUIC HW Dropper')]),
-						rui.toggleSwitch(!!px.drop_quic, function (v) { togglePolicy('drop_quic', v); }, {
-							disabled: !driverLoaded || busy, label: _('Fake-IP QUIC HW Dropper')
-						})
-					]),
-					E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [
-						_('Wire-speed drops UDP/443 destined to 198.18.0.0/15 on Core 0 (0% CPU) to force TCP/443 HTTP/2 + GRO + XTLS-Vision')
-					]),
-					E('div', { 'class': 'rnr-row' }, [
-						rui.pill(px.drop_quic ? _('Active · %s dropped').format(rui.fmtNum(px.quic_dropped || 0)) : _('Off (QUIC Allowed)'), px.drop_quic ? 'accent' : '')
-					])
-				]),
-				E('div', { 'class': 'rnr-feat-card' }, [
-					E('div', { 'class': 'rnr-between' }, [
-						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [_('IPv6 Dual-Stack Fastpath')]),
-						rui.toggleSwitch(!!px.ipv6_fastpath, function (v) { togglePolicy('ipv6_fastpath', v); }, {
-							disabled: !driverLoaded || busy, label: _('IPv6 Dual-Stack Fastpath')
-						})
-					]),
-					E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [
-						_('Native IPv6 TCP/UDP L3 routing offloaded via NATC Table 1 (32-byte key, 8,192 flows, zero checksum recompute)')
-					]),
-					E('div', { 'class': 'rnr-row' }, [
-						rui.pill(_('v6 Hits %s · Miss %s').format(rui.fmtNum(fp.v6_hits || 0), rui.fmtNum(fp.v6_miss || 0)), px.ipv6_fastpath ? 'ok' : '')
-					])
-				])
-			]);
-
-			var readyStrip = E('div', { 'class': 'rnr-row', style: 'gap:8px;flex-wrap:wrap;padding-top:4px' }, [
-				rui.pill(px.arm_aes_ce ? _('Brahma-B53 ARMv8 AES-CE · 6.5 Gbps') : _('SW Crypto'), px.arm_aes_ce ? 'ok' : 'warn'),
-				rui.pill(px.tproxy_kmod ? _('nft TPROXY Ready') : _('nft TPROXY Missing'), px.tproxy_kmod ? 'ok' : 'warn'),
-				rui.pill('TCP ' + String(px.tcp_cc || 'cubic').toUpperCase(), px.tcp_cc === 'bbr' ? 'ok' : ''),
-				rui.pill(_('RX IRQ Affinity: CPU %s').format(px.rx_irq_affinity || '0-1'), px.rx_irq_affinity === '0' ? 'accent' : ''),
-				rui.pill(_('VLAN %s · PPPoE %s').format(rui.fmtNum(fp.vlan || 0), rui.fmtNum(fp.pppoe || 0)), 'ok'),
-				rui.pill(_('Policy %s').format(fp.policy_hex || '0x5'), '', { dot: false })
-			]);
-
-			dom.content(proxySlot, rui.card(_('mihomo Transparent Proxy & Dual-Stack Fastpath'), [
-				policyCards,
-				readyStrip
-			], {
-				compact: true,
-				icon: 'shield',
-				badge: rui.pill(px.direct_ratio_pct != null ? _('Direct HW Offload %s%%').format(px.direct_ratio_pct.toFixed(1)) : _('Fake-IP 198.18.0.0/15'), 'accent'),
-				subtitle: _('Phase B heterogenous split: direct IPv4/IPv6 at 2.5G wire-speed in Runner NATC, Fake-IP proxy traffic to Brahma-B53 ARMv8 AES-CE')
-			}));
+			rui.updatePill(pxRatioPill, px.direct_ratio_pct != null ? _('Direct HW Offload %s%%').format(px.direct_ratio_pct.toFixed(1)) : _('Fake-IP 198.18.0.0/15'), 'accent');
+			rui.updateToggleSwitch(swFakeip, !!px.fakeip_bypass, dis);
+			rui.updateToggleSwitch(swQuic, !!px.drop_quic, dis);
+			rui.updateToggleSwitch(swV6, !!px.ipv6_fastpath, dis);
+			rui.updatePill(pillFakeipPkts, _('Bypassed %s pkts').format(rui.fmtNum(px.fakeip_pkts || 0)), px.fakeip_bypass ? 'ok' : '');
+			rui.updatePill(pillGuardedFlows, _('Guarded %s flows').format(rui.fmtNum(px.bypassed_flows || 0)), '');
+			rui.updatePill(pillQuic, px.drop_quic ? _('Active · %s dropped').format(rui.fmtNum(px.quic_dropped || 0)) : _('Off (QUIC Allowed)'), px.drop_quic ? 'accent' : '');
+			rui.updatePill(pillV6, _('v6 Hits %s · Miss %s').format(rui.fmtNum(fp.v6_hits || 0), rui.fmtNum(fp.v6_miss || 0)), px.ipv6_fastpath ? 'ok' : '');
+			rui.updatePill(pillAes, px.arm_aes_ce ? _('Brahma-B53 ARMv8 AES-CE · 6.5 Gbps') : _('SW Crypto'), px.arm_aes_ce ? 'ok' : 'warn');
+			rui.updatePill(pillTproxy, px.tproxy_kmod ? _('nft TPROXY Ready') : _('nft TPROXY Missing'), px.tproxy_kmod ? 'ok' : 'warn');
+			rui.updatePill(pillCc, 'TCP ' + String(px.tcp_cc || 'cubic').toUpperCase(), px.tcp_cc === 'bbr' ? 'ok' : '');
+			rui.updatePill(pillAff, _('RX IRQ Affinity: CPU %s').format(px.rx_irq_affinity || '0-1'), px.rx_irq_affinity === '0' ? 'accent' : '');
+			rui.updatePill(pillVlanPpp, _('VLAN %s · PPPoE %s').format(rui.fmtNum(fp.vlan || 0), rui.fmtNum(fp.pppoe || 0)), 'ok');
+			rui.updatePill(pillPolHex, _('Policy %s').format(fp.policy_hex || '0x5'), '');
 		}
 
-		function renderFeatures(res) {
+		function updateFeatures(res) {
 			var feats = (res && res.features) || [];
-			var driverLoaded = !!(res && res.driver_loaded);
-			var cards = feats.map(function (f) {
-				var meta = FEATURE_I18N[f.id] || { name: f.name || f.id, desc: f.desc || '' };
-				return E('div', { 'class': 'rnr-feat-card' }, [
-					E('div', { 'class': 'rnr-between' }, [
-						E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [meta.name]),
-						rui.toggleSwitch(!!f.enabled, function (v) { toggleFeature(f.id, v); }, {
-							disabled: !driverLoaded || busy, label: meta.name
-						})
-					]),
-					E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [meta.desc]),
-					E('div', { 'class': 'rnr-row' }, [
-						rui.pill(f.enabled ? _('Enabled') : _('Disabled'), f.enabled ? 'ok' : '', { dot: true }),
-						rui.pill(_('Bit %s').format(f.bit), '', { dot: false })
-					])
-				]);
-			});
-			dom.content(featSlot, rui.card(_('Hardware Offload Capabilities'), [
-				E('div', { 'class': 'rnr-feat-grid' }, cards)
-			], {
-				compact: true,
-				icon: 'sliders',
-				badge: rui.pill(_('Mask %s').format((res && res.feature_mask) || '0x0'), 'accent', { dot: false }),
-				subtitle: _('Toggle transparent Linux TC_SETUP_FT flow offload features backed by NATC DDR table 0')
-			}));
+			var dis = !(res && res.driver_loaded) || busy;
+			rui.updatePill(featMaskPill, _('Mask %s').format((res && res.feature_mask) || '0x0'), 'accent');
+
+			var sig = feats.map(function (f) { return f.id; }).join(',');
+			if (sig !== featSig) {
+				featSig = sig;
+				featMap = {};
+				var nodes = feats.map(function (f) {
+					var meta = FEATURE_I18N[f.id] || { name: f.name || f.id, desc: f.desc || '' };
+					var sw = rui.toggleSwitch(!!f.enabled, function (v) { toggleFeature(f.id, v); }, { disabled: dis, label: meta.name });
+					var stPill = rui.pill(f.enabled ? _('Enabled') : _('Disabled'), f.enabled ? 'ok' : '', { dot: true });
+					featMap[f.id] = { sw: sw, pill: stPill };
+					return E('div', { 'class': 'rnr-feat-card' }, [
+						E('div', { 'class': 'rnr-between' }, [
+							E('span', { style: 'font-size:13px;font-weight:600;color:var(--rnr-text)' }, [meta.name]),
+							sw
+						]),
+						E('span', { style: 'font-size:12px;color:var(--rnr-text-3);line-height:1.4' }, [meta.desc]),
+						E('div', { 'class': 'rnr-row' }, [stPill, rui.pill(_('Bit %s').format(f.bit), '', { dot: false })])
+					]);
+				});
+				dom.content(featGrid, nodes);
+			} else {
+				feats.forEach(function (f) {
+					var it = featMap[f.id];
+					if (!it) return;
+					rui.updateToggleSwitch(it.sw, !!f.enabled, dis);
+					rui.updatePill(it.pill, f.enabled ? _('Enabled') : _('Disabled'), f.enabled ? 'ok' : '');
+				});
+			}
 		}
 
 		function renderSelftest(res) {
@@ -353,6 +404,7 @@ return view.extend({
 				'class': t.id === flowProto ? 'rnr-tab is-active' : 'rnr-tab',
 				click: function () {
 					flowProto = t.id;
+					flowPage = 0;
 					Object.keys(protoBtns).forEach(function (k) {
 						var act = k === flowProto;
 						protoBtns[k].setAttribute('aria-selected', act ? 'true' : 'false');
@@ -369,7 +421,16 @@ return view.extend({
 			type: 'search',
 			placeholder: _('Filter IP / port / iface…'),
 			style: 'width:220px;max-width:100%',
-			input: function (ev) { flowQuery = ev.target.value || ''; renderFlowTable(); }
+			input: function (ev) {
+				var val = ev.target.value || '';
+				if (searchTimer) clearTimeout(searchTimer);
+				searchTimer = setTimeout(function () {
+					searchTimer = null;
+					flowQuery = val;
+					flowPage = 0;
+					renderFlowTable();
+				}, 150);
+			}
 		});
 
 		function renderFlowTable() {
@@ -384,8 +445,13 @@ return view.extend({
 				}
 				return true;
 			});
+			var totalPages = Math.max(1, Math.ceil(filtered.length / FLOWS_PER_PAGE));
+			if (flowPage >= totalPages) flowPage = totalPages - 1;
+			var start = flowPage * FLOWS_PER_PAGE;
+			var slice = filtered.slice(start, start + FLOWS_PER_PAGE);
+
 			dom.content(flowCountSlot, rui.pill(_('%d / %d Flows').format(filtered.length, lastFlows.length), filtered.length > 0 ? 'accent' : ''));
-			var rows = filtered.map(function (f) {
+			var rows = slice.map(function (f) {
 				var eg = f.egress_iface ? (f.egress_iface + ' (p' + f.port + ')') : _('Port %s').format(f.port != null ? f.port : '—');
 				return [
 					rui.pill(rui.fmtProto(f.proto), 'accent', { dot: false }),
@@ -408,6 +474,21 @@ return view.extend({
 					? _('No active NATC hardware flows match the current filter.')
 					: _('No active hardware-offloaded flows in NATC table 0. Flows appear automatically via nftables TC_SETUP_FT.')
 			}));
+
+			if (filtered.length > FLOWS_PER_PAGE) {
+				dom.content(flowPagerSlot, E('div', { 'class': 'rnr-pager' }, [
+					E('span', { 'class': 'rnr-num' }, [
+						_('Showing %d–%d of %d').format(start + 1, Math.min(filtered.length, start + FLOWS_PER_PAGE), filtered.length)
+					]),
+					E('div', { 'class': 'rnr-row', style: 'gap:6px' }, [
+						rui.button(_('Prev'), { small: true, disabled: flowPage <= 0, onClick: function () { flowPage--; renderFlowTable(); } }),
+						E('span', { 'class': 'rnr-mono rnr-num', style: 'padding:0 6px' }, [(flowPage + 1) + ' / ' + totalPages]),
+						rui.button(_('Next'), { small: true, disabled: flowPage >= totalPages - 1, onClick: function () { flowPage++; renderFlowTable(); } })
+					])
+				]));
+			} else {
+				dom.content(flowPagerSlot, '');
+			}
 		}
 
 		var flowsCard = rui.card(_('Active NATC Hardware Flows'), [
@@ -416,6 +497,7 @@ return view.extend({
 				flowCountSlot
 			]),
 			flowTableSlot,
+			flowPagerSlot,
 			selftestSlot
 		], {
 			compact: true,
@@ -425,40 +507,41 @@ return view.extend({
 
 		function apply(res) {
 			if (!res || res.__rpcError) {
-				renderHeader({});
+				updateHeader({});
 				dom.content(alertSlot, rui.notice(_('Unable to query luci.bcm6856-rnr RPC backend'), 'err'));
 				return;
 			}
 			lastRes = res;
 			lastFlows = Array.isArray(res.flows_parsed) ? res.flows_parsed : [];
 			dom.content(alertSlot, res.driver_loaded ? '' : rui.notice(_('bcm6856_natc kernel module is not loaded.'), 'warn'));
-			renderHeader(res);
+			updateHeader(res);
 			renderHostKpis(res);
-			renderProxy(res);
-			renderFeatures(res);
+			updateProxy(res);
+			updateFeatures(res);
 			renderSelftest(res);
 			renderFlowTable();
 		}
 
 		function refresh() {
 			if (refreshInFlight) return refreshInFlight;
-			refreshInFlight = rui.callSafe(rui.callStatus).then(function (res) {
-				if (res && !res.__rpcError) rui.cacheSet(CACHE_KEY, res);
+			refreshInFlight = rui.callSafe(function () { return rui.callStatus('offload'); }).then(function (res) {
+				if (res && !res.__rpcError) rui.cacheSetThrottled(CACHE_KEY, res, 15000);
 				apply(res);
 			}).finally(function () { refreshInFlight = null; });
 			return refreshInFlight;
 		}
 
 		var pageRoot = E('div', { 'class': 'bcm-rnr-page' }, [
-			headerSlot, alertSlot, msgSlot, hostKpiSlot, proxySlot, featSlot, flowsCard
+			headerEl, alertSlot, msgSlot, hostKpiSlot, proxyCard, featCard, flowsCard
 		]);
 
-		renderHeader({});
+		updateHeader({});
 		var cached = rui.cacheGet(CACHE_KEY, 300000);
 		if (cached) { try { apply(cached); } catch (e) {} }
 		refresh();
 
 		function stopPoll() {
+			if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
 			if (pollFn) { try { poll.remove(pollFn); } catch (e) {} pollFn = null; }
 			if (typeof window !== 'undefined' && window.removeEventListener)
 				window.removeEventListener('pagehide', stopPoll);

@@ -2384,9 +2384,87 @@ export const BCM6856_UNIMAC_PORTS = [
 	{ port: 1, ifname: 'eth2', label: 'LAN2 (EGPHY 1G)', role: 'lan' },
 	{ port: 2, ifname: 'eth1', label: 'LAN3 (EGPHY 1G)', role: 'lan' },
 	{ port: 3, ifname: 'port3', label: 'UNIMAC Port 3', role: 'internal' },
-	{ port: 4, ifname: 'port4', label: 'PON / Optical', role: 'pon' },
-	{ port: 5, ifname: 'eth0', label: 'WAN / 2.5G YT8821C', role: 'wan' }
+	{ port: 4, ifname: 'port4', label: 'UNIMAC Port 4', role: 'internal' },
+	{ port: 5, ifname: 'eth0', label: 'WAN / 2.5G YT8821C', role: 'wan' },
+	{ port: 6, ifname: 'pon0', label: 'PON / Optical (WAN)', role: 'pon' }
 ];
+
+function is_uint_fast(s) {
+	let len = length(s);
+	if (len == 0)
+		return false;
+	for (let i = 0; i < len; i++) {
+		let c = ord(s, i);
+		if (c < 48 || c > 57)
+			return false;
+	}
+	return true;
+}
+
+function is_int_fast(s) {
+	let len = length(s);
+	if (len == 0)
+		return false;
+	let i = (ord(s, 0) == 45) ? 1 : 0; /* '-' */
+	if (i >= len)
+		return false;
+	for (; i < len; i++) {
+		let c = ord(s, i);
+		if (c < 48 || c > 57)
+			return false;
+	}
+	return true;
+}
+
+export function parse_natc_ctrs(text) {
+	let out = {
+		available: false,
+		hits: 0,
+		misses: 0,
+		cache_hit: 0,
+		cache_miss: 0,
+		ddr_req: 0,
+		ddr_evict: 0,
+		ddr_block: 0,
+		tables: [],
+		tbl0: null,
+		tbl1: null
+	};
+	if (text == null || trim('' + text) == '')
+		return out;
+	for (let raw in split('' + text, '\n')) {
+		let s = trim(raw);
+		if (s == '')
+			continue;
+		let cols = [];
+		for (let tok in split(s, ' ')) {
+			if (tok != '')
+				push(cols, tok);
+		}
+		if (length(cols) < 6 || !is_uint_fast(cols[0]))
+			continue;
+		let row = {
+			tbl: +cols[0],
+			cache_hit: +cols[1],
+			cache_miss: +cols[2],
+			ddr_req: +cols[3],
+			ddr_evict: +cols[4],
+			ddr_block: +cols[5]
+		};
+		out.available = true;
+		out.cache_hit += row.cache_hit;
+		out.cache_miss += row.cache_miss;
+		out.ddr_req += row.ddr_req;
+		out.ddr_evict += row.ddr_evict;
+		out.ddr_block += row.ddr_block;
+		push(out.tables, row);
+		if (row.tbl == 0) out.tbl0 = row;
+		else if (row.tbl == 1) out.tbl1 = row;
+	}
+	out.hits = out.cache_hit;
+	out.misses = out.cache_miss;
+	return out;
+};
 
 export function parse_rnr_qos_policer(text) {
 	let out = {
@@ -2410,7 +2488,8 @@ export function parse_rnr_qos_policer(text) {
 		if (s == '') continue;
 		if (substr(s, 0, 6) == 'ready=') {
 			out.available = true;
-			for (let tok in split(s, /\s+/)) {
+			for (let tok in split(s, ' ')) {
+				if (tok == '') continue;
 				let eq = index(tok, '=');
 				if (eq <= 0) continue;
 				let k = substr(tok, 0, eq);
@@ -2425,10 +2504,13 @@ export function parse_rnr_qos_policer(text) {
 			}
 			continue;
 		}
-		let pm = match(s, /^port([0-9]+)\s+(.*)$/);
-		if (pm != null) {
+		if (substr(s, 0, 4) == 'port') {
+			let sp = index(s, ' ');
+			if (sp <= 4) continue;
+			let pidx_s = substr(s, 4, sp - 4);
+			if (!is_uint_fast(pidx_s)) continue;
 			out.available = true;
-			let pidx = +pm[1];
+			let pidx = +pidx_s;
 			let rec = {
 				port: pidx,
 				ifname: 'port' + pidx,
@@ -2444,7 +2526,8 @@ export function parse_rnr_qos_policer(text) {
 				yellow: 0,
 				red: 0
 			};
-			for (let tok in split(trim(pm[2]), /\s+/)) {
+			for (let tok in split(substr(s, sp + 1), ' ')) {
+				if (tok == '') continue;
 				let eq = index(tok, '=');
 				if (eq <= 0) continue;
 				let k = substr(tok, 0, eq);
@@ -2496,10 +2579,16 @@ export function parse_rnr_cores_detail(text) {
 
 	for (let raw in split('' + text, '\n')) {
 		let s = trim(raw);
-		let cm = match(s, /^core([0-7])\s+(.*)$/);
-		if (cm == null) continue;
+		if (length(s) < 7 || substr(s, 0, 4) != 'core')
+			continue;
+		let cid_c = ord(s, 4);
+		if (cid_c < 48 || cid_c > 55) /* '0'..'7' */
+			continue;
+		let sp_c = ord(s, 5);
+		if (sp_c != 32 && sp_c != 9)
+			continue;
 		out.available = true;
-		let cid = +cm[1];
+		let cid = cid_c - 48;
 		let rec = {
 			id: cid,
 			role: roles[cid] || ('core' + cid),
@@ -2512,24 +2601,36 @@ export function parse_rnr_cores_detail(text) {
 			quanta: null,
 			sp_mask: null
 		};
-		for (let tok in split(trim(cm[2]), /\s+/)) {
+		for (let tok in split(substr(s, 6), ' ')) {
+			if (tok == '') continue;
 			let eq = index(tok, '=');
 			if (eq <= 0) continue;
 			let k = substr(tok, 0, eq);
 			let v = substr(tok, eq + 1);
+			let klen = length(k);
+			if (klen == 2) {
+				let c0 = ord(k, 0);
+				let c1 = ord(k, 1);
+				if (c0 == 115 && c1 >= 48 && c1 <= 56) { /* 's0'..'s8' */
+					rec.s[c1 - 48] = (+v) || 0;
+					continue;
+				}
+				if (c0 == 113 && c1 >= 48 && c1 <= 55) { /* 'q0'..'q7' */
+					if (rec.q == null) rec.q = [0, 0, 0, 0, 0, 0, 0, 0];
+					rec.q[c1 - 48] = (+v) || 0;
+					continue;
+				}
+				if (k == 'en') {
+					rec.active = (v == '1');
+					continue;
+				}
+			}
 			if (k == 'role' && v != '') rec.role = v;
 			else if (k == 'powered') rec.powered = (v == '1');
-			else if (k == 'en' || k == 'active') rec.active = (v == '1');
+			else if (k == 'active') rec.active = (v == '1');
 			else if (k == 'pkts') rec.pkts = (+v) || 0;
 			else if (k == 'faults' || k == 'drops') rec.drops = (+v) || 0;
-			else if (match(k, /^s([0-8])$/) != null) {
-				let si = +substr(k, 1);
-				rec.s[si] = (+v) || 0;
-			} else if (match(k, /^q([0-7])$/) != null) {
-				let qi = +substr(k, 1);
-				if (rec.q == null) rec.q = [0, 0, 0, 0, 0, 0, 0, 0];
-				rec.q[qi] = (+v) || 0;
-			} else if (k == 'quanta') {
+			else if (k == 'quanta') {
 				let parts = split(v, ',');
 				if (length(parts) == 8) {
 					rec.quanta = [];
@@ -2540,9 +2641,9 @@ export function parse_rnr_cores_detail(text) {
 					}
 				}
 			} else if (k == 'sp_mask') {
-				if (match(v, /^0[xX][0-9a-fA-F]+$/))
+				if (length(v) > 2 && ord(v, 0) == 48 && (ord(v, 1) == 120 || ord(v, 1) == 88))
 					rec.sp_mask = hex(v);
-				else if (match(v, /^[0-9]+$/))
+				else if (is_uint_fast(v))
 					rec.sp_mask = +v;
 				else
 					rec.sp_mask = 0;
@@ -2908,7 +3009,7 @@ export function parse_rnr_tcam_rules(text) {
 	return out;
 };
 
-const NATC_PORT_IFACE = { '0': 'eth3', '1': 'eth2', '2': 'eth1', '5': 'eth0' };
+const NATC_PORT_IFACE = { '0': 'eth3', '1': 'eth2', '2': 'eth1', '5': 'eth0', '6': 'pon0' };
 
 export function parse_rnr_natc_flows(text) {
 	let out = { available: text != null, total: 0, v4: 0, v6: 0, items: [], by_tuple: {} };
@@ -2919,7 +3020,8 @@ export function parse_rnr_natc_flows(text) {
 		if (s == '') continue;
 		let kv = {};
 		let tuple = '';
-		for (let tok in split(s, /\s+/)) {
+		for (let tok in split(s, ' ')) {
+			if (tok == '') continue;
 			let eq = index(tok, '=');
 			if (eq > 0)
 				kv[substr(tok, 0, eq)] = substr(tok, eq + 1);
@@ -2936,7 +3038,7 @@ export function parse_rnr_natc_flows(text) {
 			let ip = substr(ep, 0, col);
 			if (substr(ip, 0, 1) == '[' && substr(ip, length(ip) - 1) == ']')
 				ip = substr(ip, 1, length(ip) - 2);
-			return { ip: canon_ip(ip), port: +(substr(ep, col + 1) || 0) };
+			return { ip: index(ip, ':') >= 0 ? canon_ip(ip) : ip, port: +(substr(ep, col + 1) || 0) };
 		};
 		let a = split_ep(lhs);
 		let b = split_ep(rhs);
@@ -2974,10 +3076,12 @@ export function parse_bcm6856_crypto(proc_crypto_text, proc_cpuinfo_text, rng_cu
 	let features = { aes: false, pmull: false, sha1: false, sha2: false, crc32: false, asimd: false };
 	if (proc_cpuinfo_text != null) {
 		for (let raw in split('' + proc_cpuinfo_text, '\n')) {
-			let fm = match(trim(raw), /^Features\s*:\s*(.*)$/);
-			if (fm == null) continue;
-			for (let tok in split(lc(fm[1]), /\s+/)) {
-				if (exists(features, tok))
+			if (substr(raw, 0, 8) != 'Features')
+				continue;
+			let col = index(raw, ':');
+			if (col < 0) continue;
+			for (let tok in split(lc(trim(substr(raw, col + 1))), ' ')) {
+				if (tok != '' && exists(features, tok))
 					features[tok] = true;
 			}
 			break;
@@ -3014,14 +3118,16 @@ export function parse_bcm6856_crypto(proc_crypto_text, proc_cpuinfo_text, rng_cu
 				cur = null;
 				continue;
 			}
-			let m = match(s, /^([a-z0-9_]+)\s*:\s*(.*)$/);
-			if (m == null) continue;
+			let col = index(s, ':');
+			if (col <= 0) continue;
+			let k = trim(substr(s, 0, col));
+			let v = trim(substr(s, col + 1));
 			if (cur == null) cur = {};
-			if (m[1] == 'name') cur.name = trim(m[2]);
-			else if (m[1] == 'driver') cur.driver = trim(m[2]);
-			else if (m[1] == 'type') cur.type = trim(m[2]);
-			else if (m[1] == 'priority') cur.priority = +(trim(m[2]) || 0);
-			else if (m[1] == 'selftest') cur.selftest = trim(m[2]);
+			if (k == 'name') cur.name = v;
+			else if (k == 'driver') cur.driver = v;
+			else if (k == 'type') cur.type = v;
+			else if (k == 'priority') cur.priority = +(v || 0);
+			else if (k == 'selftest') cur.selftest = v;
 		}
 		push_cur();
 	}
@@ -3036,16 +3142,22 @@ export function parse_bcm6856_crypto(proc_crypto_text, proc_cpuinfo_text, rng_cu
 			let l = lc(raw);
 			if (index(l, 'rng') < 0 && index(l, 'crypto') < 0)
 				continue;
-			let parts = split(trim(raw), /\s+/);
+			let s = trim(raw);
+			let parts = [];
+			for (let tok in split(s, ' ')) {
+				if (tok != '') push(parts, tok);
+			}
 			if (length(parts) < 2) continue;
-			let irq_id = replace(parts[0], /:$/, '');
+			let irq_id = parts[0];
+			if (length(irq_id) > 0 && substr(irq_id, length(irq_id) - 1) == ':')
+				irq_id = substr(irq_id, 0, length(irq_id) - 1);
 			let sum = 0;
 			for (let i = 1; i < length(parts); i++) {
-				if (match(parts[i], /^[0-9]+$/) != null) sum += +parts[i];
+				if (is_uint_fast(parts[i])) sum += +parts[i];
 				else break;
 			}
 			irq_total += sum;
-			push(irqs, { irq: irq_id, count: sum, line: trim(raw) });
+			push(irqs, { irq: irq_id, count: sum, line: s });
 		}
 	}
 
@@ -3225,7 +3337,7 @@ export function normalize_mirror_config(global_sec) {
 	let raw_dir = lc(trim('' + (global_sec.mirror_dir ?? 'both')));
 	let dir = (raw_dir == 'ingress' || raw_dir == 'egress' || raw_dir == 'both') ? raw_dir : 'both';
 	let raw_port = lc(trim('' + (global_sec.mirror_port ?? '')));
-	let monitor_port = match(raw_port, /^(eth[0-3]|lan[1-4])$/) ? raw_port : '';
+	let monitor_port = match(raw_port, /^eth[0-3]$/) ? raw_port : '';
 	let raw_src = global_sec.mirror_src;
 	let toks = (type(raw_src) == 'array')
 		? raw_src
@@ -3234,7 +3346,7 @@ export function normalize_mirror_config(global_sec) {
 	let sources = [];
 	for (let t in toks) {
 		let d = lc(trim('' + (t ?? '')));
-		if (!match(d, /^(eth[0-3]|lan[1-4])$/) || d == monitor_port || exists(seen, d))
+		if (!match(d, /^eth[0-3]$/) || d == monitor_port || exists(seen, d))
 			continue;
 		seen[d] = true;
 		push(sources, d);
@@ -3311,7 +3423,7 @@ export function parse_port_mirror(devs, read_cmd_fn) {
 	let sources = [];
 	let monitor_port = '';
 	for (let dev in (devs || [])) {
-		if (!match('' + dev, /^(eth[0-3]|lan[1-4])$/))
+		if (!match('' + dev, /^eth[0-3]$/))
 			continue;
 		let ing = read_cmd_fn ? read_cmd_fn(dev, 'ingress') : '';
 		let egr = read_cmd_fn ? read_cmd_fn(dev, 'egress') : '';

@@ -31,6 +31,34 @@ let host_totals = {};
 let natc_host_totals = {};
 let prev_totals = {};
 let host_last_seen = {};
+let _rtnl_checked = false;
+let _rtnl_mod = null;
+
+function get_rtnl() {
+	if (_rtnl_checked)
+		return _rtnl_mod;
+	_rtnl_checked = true;
+	try {
+		const loader = loadstring("import * as m from 'rtnl'; return m;");
+		if (type(loader) == 'function')
+			_rtnl_mod = loader();
+	} catch (e) {
+		_rtnl_mod = null;
+	}
+	return _rtnl_mod;
+}
+
+function is_uint_str(s) {
+	const len = length(s);
+	if (len == 0)
+		return false;
+	for (let i = 0; i < len; i++) {
+		const c = ord(s, i);
+		if (c < 48 || c > 57)
+			return false;
+	}
+	return true;
+}
 
 function canon_ip(ip) {
 	if (ip == null)
@@ -127,27 +155,64 @@ function build_ip_mac_map() {
 		}
 	}
 
-	/* 3. IPv6 neighbor discovery table (ip -6 neigh show) */
+	/* 3. IPv6 neighbor discovery table via native netlink RTM_GETNEIGH (0 forks), fallback to ip -6 neigh */
 	if (!SKIP_IP_NEIGH) {
-		const ip_bin = access('/sbin/ip', 'x') ? '/sbin/ip' : (access('/usr/sbin/ip', 'x') ? '/usr/sbin/ip' : null);
-		if (ip_bin) {
-			const fd = popen([ip_bin, '-6', 'neigh', 'show'], 'r');
-			if (fd) {
-				const raw = fd.read('all') || '';
-				fd.close();
-				for (let line in split(raw, '\n')) {
-					const m = match(line, /^([0-9a-fA-F:]+)[ \t]+dev[ \t]+([^ \t]+)[ \t]+lladdr[ \t]+([0-9a-fA-F:]{17})/);
-					if (m && is_valid_mac(m[3])) {
-						const ip6 = canon_ip(m[1]);
-						const dev = trim(m[2]);
-						const mac = lc(m[3]);
+		const rtnl = get_rtnl();
+		let used_rtnl = false;
+		if (rtnl && type(rtnl.request) == 'function' && type(rtnl.const) == 'object') {
+			try {
+				const entries = rtnl.request(rtnl.const.RTM_GETNEIGH, rtnl.const.NLM_F_DUMP, { family: 10 });
+				if (type(entries) == 'array') {
+					used_rtnl = true;
+					for (let i = 0; i < length(entries); i++) {
+						const e = entries[i];
+						if (type(e) != 'object' || !e.dst || !e.lladdr)
+							continue;
+						const st = +(e.state || 0);
+						/* Skip NUD_INCOMPLETE (0x01) and NUD_FAILED (0x20) */
+						if ((st & 0x21) != 0)
+							continue;
+						const mac = lc(trim('' + e.lladdr));
+						if (!is_valid_mac(mac))
+							continue;
+						const ip6 = canon_ip(e.dst);
+						const dev = trim('' + (e.dev ?? ''));
 						ip2mac[ip6] = mac;
 						macs[mac] = true;
 						const info = ensure_mac_meta(meta, mac);
 						if (index(info.ip6s, ip6) < 0)
 							push(info.ip6s, ip6);
-						if (info.dev == '')
+						if (info.dev == '' && dev != '')
 							info.dev = dev;
+					}
+				} else if (entries === null) {
+					used_rtnl = true;
+				}
+			} catch (e) {
+				used_rtnl = false;
+			}
+		}
+		if (!used_rtnl) {
+			const ip_bin = access('/sbin/ip', 'x') ? '/sbin/ip' : (access('/usr/sbin/ip', 'x') ? '/usr/sbin/ip' : null);
+			if (ip_bin) {
+				const fd = popen([ip_bin, '-6', 'neigh', 'show'], 'r');
+				if (fd) {
+					const raw = fd.read('all') || '';
+					fd.close();
+					for (let line in split(raw, '\n')) {
+						const m = match(line, /^([0-9a-fA-F:]+)[ \t]+dev[ \t]+([^ \t]+)[ \t]+lladdr[ \t]+([0-9a-fA-F:]{17})/);
+						if (m && is_valid_mac(m[3])) {
+							const ip6 = canon_ip(m[1]);
+							const dev = trim(m[2]);
+							const mac = lc(m[3]);
+							ip2mac[ip6] = mac;
+							macs[mac] = true;
+							const info = ensure_mac_meta(meta, mac);
+							if (index(info.ip6s, ip6) < 0)
+								push(info.ip6s, ip6);
+							if (info.dev == '')
+								info.dev = dev;
+						}
 					}
 				}
 			}
@@ -314,49 +379,74 @@ function read_natc_flows(nmap) {
 }
 
 function parse_conntrack_line(line) {
-	const trimmed = trim('' + (line ?? ''));
-	if (trimmed == '')
+	if (line == null)
+		return null;
+	const trimmed = trim('' + line);
+	if (length(trimmed) < 20)
 		return null;
 
-	const toks = split(trimmed, /[ \t]+/);
+	const fam_pfx = substr(trimmed, 0, 5);
+	const is_v6 = (fam_pfx == 'ipv6 ');
+	if (!is_v6 && fam_pfx != 'ipv4 ')
+		return null;
+
+	const toks = split(trimmed, ' ');
 	const n = length(toks);
-	if (n < 8 || (toks[0] != 'ipv4' && toks[0] != 'ipv6'))
-		return null;
-
-	const proto = toks[2];
+	let tok_i = 0;
+	let proto = '';
 	let tuple = 0;
 	let s1 = null, d1 = null, sp1 = '', dp1 = '', b1 = null;
 	let s2 = null, d2 = null, b2 = null;
 	let hw_off = false;
 
-	for (let i = 4; i < n; i++) {
+	for (let i = 0; i < n; i++) {
 		const tok = toks[i];
-		if (tok == '[HW_OFFLOAD]' || tok == '[OFFLOAD]') {
-			hw_off = true;
-		} else if (substr(tok, 0, 4) == 'src=') {
-			tuple++;
-			if (tuple == 1)
-				s1 = canon_ip(substr(tok, 4));
-			else if (tuple == 2)
-				s2 = canon_ip(substr(tok, 4));
-		} else if (substr(tok, 0, 4) == 'dst=') {
-			if (tuple == 1 && d1 == null)
-				d1 = canon_ip(substr(tok, 4));
-			else if (tuple == 2 && d2 == null)
-				d2 = canon_ip(substr(tok, 4));
-		} else if (substr(tok, 0, 6) == 'sport=') {
-			if (tuple == 1 && sp1 == '')
+		if (tok == '')
+			continue;
+		tok_i++;
+		if (tok_i == 3) {
+			proto = tok;
+			continue;
+		}
+		if (tok_i < 5)
+			continue;
+
+		const c0 = ord(tok, 0);
+		if (c0 == 91) { /* '[' */
+			if (tok == '[HW_OFFLOAD]' || tok == '[OFFLOAD]')
+				hw_off = true;
+			continue;
+		}
+		if (c0 == 115) { /* 's': src= or sport= */
+			if (substr(tok, 0, 4) == 'src=') {
+				tuple++;
+				const val = is_v6 ? canon_ip(substr(tok, 4)) : substr(tok, 4);
+				if (tuple == 1)
+					s1 = val;
+				else if (tuple == 2)
+					s2 = val;
+			} else if (tuple == 1 && sp1 == '' && substr(tok, 0, 6) == 'sport=') {
 				sp1 = substr(tok, 6);
-		} else if (substr(tok, 0, 6) == 'dport=') {
-			if (tuple == 1 && dp1 == '')
+			}
+		} else if (c0 == 100) { /* 'd': dst= or dport= */
+			if (substr(tok, 0, 4) == 'dst=') {
+				const val = is_v6 ? canon_ip(substr(tok, 4)) : substr(tok, 4);
+				if (tuple == 1 && d1 == null)
+					d1 = val;
+				else if (tuple == 2 && d2 == null)
+					d2 = val;
+			} else if (tuple == 1 && dp1 == '' && substr(tok, 0, 6) == 'dport=') {
 				dp1 = substr(tok, 6);
-		} else if (substr(tok, 0, 6) == 'bytes=') {
-			const bstr = substr(tok, 6);
-			if (match(bstr, /^[0-9]+$/)) {
-				if (tuple == 1 && b1 == null)
-					b1 = +bstr;
-				else if (tuple == 2 && b2 == null)
-					b2 = +bstr;
+			}
+		} else if (c0 == 98) { /* 'b': bytes= */
+			if (substr(tok, 0, 6) == 'bytes=') {
+				const bstr = substr(tok, 6);
+				if (is_uint_str(bstr)) {
+					if (tuple == 1 && b1 == null)
+						b1 = +bstr;
+					else if (tuple == 2 && b2 == null)
+						b2 = +bstr;
+				}
 			}
 		}
 	}

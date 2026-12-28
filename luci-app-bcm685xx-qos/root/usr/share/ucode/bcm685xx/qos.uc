@@ -134,6 +134,7 @@ export const normalize_mirror_config = hw.normalize_mirror_config;
 export const parse_tc_mirror_filters = hw.parse_tc_mirror_filters;
 export const parse_dos_nft_status = hw.parse_dos_nft_status;
 export const BCM6856_UNIMAC_PORTS = hw.BCM6856_UNIMAC_PORTS;
+export const parse_natc_ctrs = hw.parse_natc_ctrs;
 export const parse_rnr_qos_policer = hw.parse_rnr_qos_policer;
 export const parse_rnr_cores_detail = hw.parse_rnr_cores_detail;
 export const parse_rnr_dpi_audit = hw.parse_rnr_dpi_audit;
@@ -315,92 +316,121 @@ function str_to_hex(s) {
  *        <id>~<name>:[<proto>;<sport>;<dport>;<host>;<req>;<dict>;<search>;<ignore>,...]
  *        <id> <name>:[<proto>;<sport>;<dport>;<host>;<req>;<dict>,...]
  */
+let _oaf_file_cache = { key: '', text: '', custom: false, path: '', parsed: null };
+let _oaf_text_cache = { key: '', parsed: null };
+
 export function parse_oaf_config(text, default_cos) {
+	let cur_cos = parse_uint(default_cos ?? '5', 0, COS_MAX) ?? 5;
+	if (text == null)
+		return { doms: [], sigs: [], apps: [], warnings: [] };
+	let s_all = '' + text;
+	let tlen = length(s_all);
+	if (tlen == 0 || trim(s_all) == '')
+		return { doms: [], sigs: [], apps: [], warnings: [] };
+
+	let fkey = `${tlen}:${cur_cos}:${substr(s_all, 0, 96)}:${tlen > 96 ? substr(s_all, tlen - 96) : ''}`;
+	if (_oaf_text_cache.key == fkey && _oaf_text_cache.parsed != null)
+		return _oaf_text_cache.parsed;
+
 	let doms = [];
 	let sigs = [];
 	let apps = [];
 	let warnings = [];
-	let cur_cos = parse_uint(default_cos ?? '5', 0, COS_MAX) ?? 5;
 	let cur_class = 'custom';
 	let app_seen = {};
 
-	if (text == null || trim('' + text) == '')
-		return { doms, sigs, apps, warnings };
-
-	let lines = split('' + text, /\r?\n/);
+	let lines = split(s_all, '\n');
 	for (let ln = 0; ln < length(lines); ln++) {
 		let raw = trim(lines[ln]);
 		if (raw == '')
 			continue;
 
-		if (substr(raw, 0, 1) == '#') {
-			let cm = match(raw, /^#\s*class\s+(.+)$/i);
-			if (cm != null) {
-				let cname = trim(cm[1]);
-				let qm = match(cname, /@Q([0-7])\b/i);
-				if (qm != null) {
-					cur_cos = +qm[1];
-					cname = trim(replace(cname, /@Q[0-7]\b/i, ''));
-				} else {
-					let low = lc(cname);
-					if (match(low, /game|voice|meet|call|游戏|语音|会议/)) {
-						cur_cos = 6;
-					} else if (match(low, /control|dns|ssh|控制/)) {
-						cur_cos = 7;
-					} else if (match(low, /video|stream|live|media|music|视频|直播|音乐/)) {
-						cur_cos = 4;
-					} else if (match(low, /bulk|download|p2p|bt|thunder|下载|网盘/)) {
-						cur_cos = 0;
-					} else if (match(low, /shopping|website|life|employee|tools|购物|网站|生活|招聘|工具/)) {
-						cur_cos = 3;
+		if (ord(raw, 0) == 35) { /* '#' */
+			if (index(lc(raw), 'class') >= 0) {
+				let cm = match(raw, /^#\s*class\s+(.+)$/i);
+				if (cm != null) {
+					let cname = trim(cm[1]);
+					let qm = index(cname, '@') >= 0 ? match(cname, /@Q([0-7])\b/i) : null;
+					if (qm != null) {
+						cur_cos = +qm[1];
+						cname = trim(replace(cname, /@Q[0-7]\b/i, ''));
 					} else {
-						cur_cos = 5;
+						let low = lc(cname);
+						if (match(low, /game|voice|meet|call|游戏|语音|会议/)) {
+							cur_cos = 6;
+						} else if (match(low, /control|dns|ssh|控制/)) {
+							cur_cos = 7;
+						} else if (match(low, /video|stream|live|media|music|视频|直播|音乐/)) {
+							cur_cos = 4;
+						} else if (match(low, /bulk|download|p2p|bt|thunder|下载|网盘/)) {
+							cur_cos = 0;
+						} else if (match(low, /shopping|website|life|employee|tools|购物|网站|生活|招聘|工具/)) {
+							cur_cos = 3;
+						} else {
+							cur_cos = 5;
+						}
 					}
+					/* Strip OAF numeric class prefix like "game 2 游戏" -> "游戏" */
+					let oaf_cm = match(cname, /^[a-z0-9_-]+\s+[0-9]+\s+(.+)$/i);
+					if (oaf_cm != null)
+						cname = trim(oaf_cm[1]);
+					cur_class = cname != '' ? cname : 'custom';
 				}
-				/* Strip OAF numeric class prefix like "game 2 游戏" -> "游戏" */
-				let oaf_cm = match(cname, /^[a-z0-9_-]+\s+[0-9]+\s+(.+)$/i);
-				if (oaf_cm != null)
-					cname = trim(oaf_cm[1]);
-				cur_class = cname != '' ? cname : 'custom';
 			}
 			continue;
 		}
 
 		let line_cos = cur_cos;
-		let qm = match(raw, /\s*@Q([0-7])\s*$/i);
-		if (qm != null) {
-			line_cos = +qm[1];
-			raw = trim(substr(raw, 0, length(raw) - length(qm[0])));
-		} else {
-			let cm2 = match(raw, /\s*@cos=([0-7])\s*$/i);
-			if (cm2 != null) {
-				line_cos = +cm2[1];
-				raw = trim(substr(raw, 0, length(raw) - length(cm2[0])));
+		if (index(raw, '@') >= 0) {
+			let qm = match(raw, /\s*@Q([0-7])\s*$/i);
+			if (qm != null) {
+				line_cos = +qm[1];
+				raw = trim(substr(raw, 0, length(raw) - length(qm[0])));
+			} else {
+				let cm2 = match(raw, /\s*@cos=([0-7])\s*$/i);
+				if (cm2 != null) {
+					line_cos = +cm2[1];
+					raw = trim(substr(raw, 0, length(raw) - length(cm2[0])));
+				}
 			}
 		}
 
 		/* Tolerate legacy OAF trailing metadata such as "HIDE:0" or ":5:1" after ']' */
-		raw = replace(raw, /\]\s*(HIDE:[0-9]+|:[0-9:]+)\s*$/i, ']');
+		let last_rb = rindex(raw, ']');
+		if (last_rb >= 0 && last_rb < length(raw) - 1)
+			raw = replace(raw, /\]\s*(HIDE:[0-9]+|:[0-9:]+)\s*$/i, ']');
 
 		let raw_id = null, raw_name = null, rest = null;
 		let colon_br = index(raw, ':[');
 		if (colon_br > 0) {
 			let head = trim(substr(raw, 0, colon_br));
 			rest = trim(substr(raw, colon_br + 1));
-			let h_tilde = match(head, /^([^~\s]+)~(.+)$/);
-			let h_colon = h_tilde == null ? match(head, /^([^:\s]+):(.+)$/) : null;
-			let h_space = (h_tilde == null && h_colon == null) ? match(head, /^([0-9a-zA-Z._-]+)\s+(.+)$/) : null;
-			let hm = h_tilde || h_colon || h_space;
-			if (hm != null) {
-				raw_id = trim(hm[1]);
-				raw_name = trim(hm[2]);
+			let p_tilde = index(head, '~');
+			if (p_tilde > 0) {
+				raw_id = trim(substr(head, 0, p_tilde));
+				raw_name = trim(substr(head, p_tilde + 1));
+			} else {
+				let p_col = index(head, ':');
+				if (p_col > 0) {
+					raw_id = trim(substr(head, 0, p_col));
+					raw_name = trim(substr(head, p_col + 1));
+				} else {
+					let p_sp = index(head, ' ');
+					if (p_sp > 0) {
+						raw_id = trim(substr(head, 0, p_sp));
+						raw_name = trim(substr(head, p_sp + 1));
+					}
+				}
 			}
 		} else {
-			let hdr = match(raw, /^([^:\s]+):([^:]+):(.+)$/);
-			if (hdr != null) {
-				raw_id = trim(hdr[1]);
-				raw_name = trim(hdr[2]);
-				rest = trim(hdr[3]);
+			let c1 = index(raw, ':');
+			if (c1 > 0) {
+				let c2 = index(raw, ':', c1 + 1);
+				if (c2 > c1 + 1) {
+					raw_id = trim(substr(raw, 0, c1));
+					raw_name = trim(substr(raw, c1 + 1, c2 - c1 - 1));
+					rest = trim(substr(raw, c2 + 1));
+				}
 			}
 		}
 		if (!raw_id || !raw_name || !rest) {
@@ -594,7 +624,26 @@ export function parse_oaf_config(text, default_cos) {
 		}
 	}
 
-	return { doms, sigs, apps, warnings };
+	let parsed_out = { doms, sigs, apps, warnings };
+	_oaf_text_cache = { key: fkey, parsed: parsed_out };
+	return parsed_out;
+};
+
+export function load_oaf_parsed_cached(default_cos) {
+	let dcos = parse_uint(default_cos ?? '5', 0, COS_MAX) ?? 5;
+	let custom_p = oaf_custom_path();
+	let st = stat(custom_p);
+	let is_custom = (st != null && st.size > 0);
+	let target = is_custom ? custom_p : oaf_default_path();
+	if (!is_custom)
+		st = stat(target);
+	let key = st ? `${target}:${st.inode}:${st.size}:${st.mtime}:${dcos}` : `${target}:missing:${dcos}`;
+	if (_oaf_file_cache.key == key && _oaf_file_cache.parsed != null)
+		return _oaf_file_cache;
+	let txt = readfile(target) || '';
+	let parsed = parse_oaf_config(txt, dcos);
+	_oaf_file_cache = { key, text: txt, custom: is_custom, path: target, parsed };
+	return _oaf_file_cache;
 };
 
 export const AUDIT_CAT_SLOTS = {
@@ -1656,18 +1705,14 @@ function parse_conntrack_flow_line(raw_line, dpi_map, ip_to_mac) {
 	let line = trim(raw_line);
 	if (length(line) < 20)
 		return null;
+	let pfx = substr(line, 0, 5);
+	let is_v6 = (pfx == 'ipv6 ');
+	if (!is_v6 && pfx != 'ipv4 ')
+		return null;
+
 	let parts = split(line, ' ');
-	let fam_str = parts[0];
-	if (fam_str != 'ipv4' && fam_str != 'ipv6') {
-		let s = trim(line);
-		if (s == '')
-			return null;
-		parts = split(s, /\s+/);
-		if (length(parts) < 10)
-			return null;
-		fam_str = parts[0];
-	}
-	let fam = fam_str == 'ipv6' ? 6 : 4;
+	let nparts = length(parts);
+	let fam = is_v6 ? 6 : 4;
 	let proto_str = null;
 	let proto = 0;
 	let state = '';
@@ -1676,65 +1721,70 @@ function parse_conntrack_flow_line(raw_line, dpi_map, ip_to_mac) {
 	let mark = 0, offloaded = false;
 	let seen_src = 0, seen_pkts = 0, seen_bytes = 0, tok_i = 0;
 
-	for (let i = 0; i < length(parts); i++) {
+	for (let i = 0; i < nparts; i++) {
 		let tok = parts[i];
 		if (tok == '')
 			continue;
 		tok_i++;
 		if (tok_i == 3) {
-			proto_str = tok;
-			if (proto_str != 'tcp' && proto_str != 'udp')
-				break;
-			proto = proto_str == 'tcp' ? 6 : 17;
+			if (tok == 'tcp') {
+				proto_str = 'tcp';
+				proto = 6;
+			} else if (tok == 'udp') {
+				proto_str = 'udp';
+				proto = 17;
+			} else {
+				return null;
+			}
 			continue;
 		}
 		if (tok_i < 6)
 			continue;
-		let eq = index(tok, '=');
-		if (eq < 0) {
-			if (tok_i == 6 && proto == 6)
-				state = tok;
-			else if (tok == '[OFFLOAD]' || tok == '[HW_OFFLOAD]')
+
+		let c0 = ord(tok, 0);
+		if (c0 == 91) { /* '[' */
+			if (tok == '[OFFLOAD]' || tok == '[HW_OFFLOAD]')
 				offloaded = true;
 			continue;
 		}
-		let p2 = substr(tok, 0, 2);
-		if (p2 == 'sr') {
-			if (substr(tok, 0, 4) == 'src=') {
-				if (seen_src == 0) src1 = hw.canon_ip(substr(tok, 4));
-				else if (seen_src == 1) src2 = hw.canon_ip(substr(tok, 4));
+		if (c0 == 115) { /* 's': src= or sport= */
+			let c1 = ord(tok, 1);
+			if (c1 == 114 && substr(tok, 0, 4) == 'src=') {
+				let val = is_v6 ? hw.canon_ip(substr(tok, 4)) : substr(tok, 4);
+				if (seen_src == 0) src1 = val;
+				else if (seen_src == 1) src2 = val;
 				seen_src++;
-			}
-		} else if (p2 == 'ds') {
-			if (substr(tok, 0, 4) == 'dst=') {
-				if (seen_src == 1 && dst1 == null) dst1 = hw.canon_ip(substr(tok, 4));
-				else if (seen_src == 2 && dst2 == null) dst2 = hw.canon_ip(substr(tok, 4));
-			}
-		} else if (p2 == 'sp') {
-			if (substr(tok, 0, 6) == 'sport=') {
+			} else if (c1 == 112 && substr(tok, 0, 6) == 'sport=') {
 				if (seen_src == 1 && sp1 == 0) sp1 = +substr(tok, 6);
 				else if (seen_src == 2 && sp2 == 0) sp2 = +substr(tok, 6);
 			}
-		} else if (p2 == 'dp') {
-			if (substr(tok, 0, 6) == 'dport=') {
+		} else if (c0 == 100) { /* 'd': dst= or dport= */
+			let c1 = ord(tok, 1);
+			if (c1 == 115 && substr(tok, 0, 4) == 'dst=') {
+				let val = is_v6 ? hw.canon_ip(substr(tok, 4)) : substr(tok, 4);
+				if (seen_src == 1 && dst1 == null) dst1 = val;
+				else if (seen_src == 2 && dst2 == null) dst2 = val;
+			} else if (c1 == 112 && substr(tok, 0, 6) == 'dport=') {
 				if (seen_src == 1 && dp1 == 0) dp1 = +substr(tok, 6);
 				else if (seen_src == 2 && dp2 == 0) dp2 = +substr(tok, 6);
 			}
-		} else if (p2 == 'pa') {
+		} else if (c0 == 112) { /* 'p': packets= */
 			if (substr(tok, 0, 8) == 'packets=') {
 				if (seen_pkts == 0) pkts1 = +substr(tok, 8);
 				else if (seen_pkts == 1) pkts2 = +substr(tok, 8);
 				seen_pkts++;
 			}
-		} else if (p2 == 'by') {
+		} else if (c0 == 98) { /* 'b': bytes= */
 			if (substr(tok, 0, 6) == 'bytes=') {
 				if (seen_bytes == 0) bytes1 = +substr(tok, 6);
 				else if (seen_bytes == 1) bytes2 = +substr(tok, 6);
 				seen_bytes++;
 			}
-		} else if (p2 == 'ma') {
+		} else if (c0 == 109) { /* 'm': mark= */
 			if (substr(tok, 0, 5) == 'mark=')
 				mark = +substr(tok, 5);
+		} else if (tok_i == 6 && proto == 6 && index(tok, '=') < 0) {
+			state = tok;
 		}
 	}
 
@@ -1743,8 +1793,7 @@ function parse_conntrack_flow_line(raw_line, dpi_map, ip_to_mac) {
 	if (src1 == '127.0.0.1' || dst1 == '127.0.0.1' || src1 == '::1' || dst1 == '::1')
 		return null;
 
-	let k = `${fam}|${proto}|${src1}|${sp1}|${dst1}|${dp1}`;
-	let drec = dpi_map ? dpi_map[k] : null;
+	let drec = dpi_map ? dpi_map[`${fam}|${proto}|${src1}|${sp1}|${dst1}|${dp1}`] : null;
 	let cos_valid = (mark & DPI_MARK_COS_VALID) != 0;
 	let cos = cos_valid ? ((mark & DPI_MARK_COS_MASK) >> DPI_MARK_COS_SHIFT) : (drec ? drec.cos : -1);
 	let is_manual = (mark & DPI_MARK_MANUAL) != 0 || (drec != null && (drec.flags & 4) != 0);

@@ -189,15 +189,27 @@ static bool safe_id_str(const char *s, size_t max_len)
 
 static void write_status_json(struct h248_state *st)
 {
-	char tmp_path[160];
-	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", st->opt.status_path);
+	char tmp_path[192];
+	int fd = -1;
+	static uint32_t tmp_seq = 0;
 
-	int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+	for (int attempt = 0; attempt < 16; attempt++) {
+		int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u",
+				  st->opt.status_path, (long)getpid(), ++tmp_seq);
+		if (wn <= 0 || (size_t)wn >= sizeof(tmp_path))
+			return;
+		fd = open(tmp_path,
+			  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+			  0640);
+		if (fd >= 0 || errno != EEXIST)
+			break;
+	}
 	if (fd < 0)
 		return;
 	FILE *f = fdopen(fd, "w");
 	if (!f) {
 		close(fd);
+		unlink(tmp_path);
 		return;
 	}
 
@@ -256,9 +268,9 @@ static void write_status_json(struct h248_state *st)
 	fprintf(f, "  \"rtp_bad_src\": %llu,\n", (unsigned long long)rbs);
 	fprintf(f, "  \"last_mgc_rx_ago\": %ld\n", rx_ago);
 	fprintf(f, "}\n");
-	fclose(f);
-	(void)chmod(tmp_path, 0640);
-	(void)rename(tmp_path, st->opt.status_path);
+	bool ok = !ferror(f);
+	if (fclose(f) != 0 || !ok || rename(tmp_path, st->opt.status_path) != 0)
+		unlink(tmp_path);
 }
 
 static int send_mgc(struct h248_state *st, const char *msg, size_t len,
@@ -582,7 +594,7 @@ static bool validate_handoff_ip(const struct h248_state *st, const char *ip)
 }
 
 static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
-			   const struct sockaddr_in *from)
+			   const struct sockaddr_in *from, bool from_active)
 {
 	/* Retransmission dedup check */
 	const struct tx_cache_entry *cached = tx_cache_find(st, from, msg->tx_id);
@@ -725,7 +737,7 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 				}
 				apply_media_cmd(st, c, chosen);
 			} else if (c->type == MEGACO_CMD_SERVICE_CHANGE && c->has_sc) {
-				if (st->opt.allow_handoff &&
+				if (from_active && st->opt.allow_handoff &&
 				    c->sc_handoff_ip[0] &&
 				    (strcasecmp(c->sc_method, "HO") == 0 ||
 				     strcasecmp(c->sc_method, "HandOff") == 0)) {
@@ -813,21 +825,36 @@ static void handle_reply(struct h248_state *st, const struct megaco_msg *msg,
 	st->last_error = 0;
 	st->missed_reg = 0;
 
-	/* Check for Handoff address inside ServiceChange Reply */
-	for (size_t i = 0; i < msg->num_cmds; i++) {
-		const struct megaco_cmd *c = &msg->cmds[i];
-		if (st->opt.allow_handoff && c->sc_handoff_ip[0]) {
-			if (validate_handoff_ip(st, c->sc_handoff_ip)) {
-				snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
-					 "%s", c->sc_handoff_ip);
-				if (c->sc_handoff_port > 0)
-					st->active_mgc_port = c->sc_handoff_port;
-				LOGI("MGC registration redirect -> %s:%u",
-				     st->active_mgc_ip, (unsigned)st->active_mgc_port);
-			} else {
-				LOGW("Rejected invalid MGC redirect IP: %s", c->sc_handoff_ip);
+	/* Check for Handoff address inside ServiceChange Reply (active MGC only) */
+	bool redirected = false;
+	if (from_active && st->opt.allow_handoff) {
+		for (size_t i = 0; i < msg->num_cmds; i++) {
+			const struct megaco_cmd *c = &msg->cmds[i];
+			if (c->sc_handoff_ip[0]) {
+				if (validate_handoff_ip(st, c->sc_handoff_ip)) {
+					snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
+						 "%s", c->sc_handoff_ip);
+					if (c->sc_handoff_port > 0)
+						st->active_mgc_port = c->sc_handoff_port;
+					redirected = true;
+					LOGI("MGC registration redirect -> %s:%u (re-registering SC=ROOT)",
+					     st->active_mgc_ip, (unsigned)st->active_mgc_port);
+				} else {
+					LOGW("Rejected invalid MGC redirect IP: %s", c->sc_handoff_ip);
+				}
 			}
 		}
+	}
+
+	if (redirected) {
+		st->reg = REG_UNREGISTERED;
+		st->ka_pending = false;
+		st->missed_ka = 0;
+		st->missed_reg = 0;
+		st->last_reg_tx_ms = 0;
+		st->status_dirty = true;
+		send_register_root(st);
+		return;
 	}
 
 	if (from_active && st->ka_pending && msg->tx_id == st->ka_tid) {
@@ -905,7 +932,7 @@ static bool handle_udp_packet(struct h248_state *st, const char *buf, size_t len
 					st->ka_pending = false;
 					st->missed_ka = 0;
 				}
-				handle_request(st, &txs[j], from);
+				handle_request(st, &txs[j], from, from_active);
 			} else if (txs[j].tx_type == MEGACO_TX_REPLY) {
 				(void)megaco_retx_ack(&st->retx_q, txs[j].tx_id);
 				handle_reply(st, &txs[j], from_active);

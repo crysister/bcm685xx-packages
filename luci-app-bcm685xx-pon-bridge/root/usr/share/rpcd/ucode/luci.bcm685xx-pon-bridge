@@ -311,6 +311,54 @@ function read_port_info(dev, ft_devs, rnr_ft_devs) {
 }
 
 function read_pon_telemetry() {
+	/*
+	 * Fast path: read lightweight kernel sysfs nodes directly instead of
+	 * invoking full bcm6856.pon.status() (which parses 15+ files + UCI every 5s).
+	 */
+	let status_raw = readfile(pb.SYS_PON + '/status');
+	let dp_raw = readfile(pb.SYS_PON + '/datapath');
+	if (status_raw != null || dp_raw != null) {
+		let optical_raw = readfile(pb.SYS_PON + '/optical');
+		let mode_raw = readfile(pb.SYS_PON + '/active_mode');
+		let raw_state = pb.parse_pon_status_raw(status_raw, optical_raw, mode_raw);
+		let raw_dp = pb.parse_pon_datapath(dp_raw);
+
+		/* Merge OAM / multicast VLANs from lightweight omcid JSON if present */
+		let omci_raw = readfile('/var/run/bcm6856-pon-omci.json');
+		if (omci_raw) {
+			try {
+				let omci = json(omci_raw);
+				if (type(omci) == 'object' && omci != null) {
+					let seen = {};
+					for (let v in raw_dp.vlans)
+						seen['' + v] = true;
+					let add_extra = function(list, src) {
+						if (type(list) != 'array')
+							return;
+						for (let item in list) {
+							let v = pb.valid_vid(type(item) == 'object' && item != null
+								? (item.vid ?? item.vlan ?? item.pvid) : item);
+							if (v != null && !exists(seen, '' + v)) {
+								seen['' + v] = true;
+								push(raw_dp.vlans, v);
+								push(raw_dp.vlan_items, { vid: v, source: src, iface: '' });
+								raw_dp.configured = true;
+							}
+						}
+					};
+					add_extra(omci.mcast_vlans, 'omci_mcast');
+					if (type(omci.datapath) == 'object' && omci.datapath != null)
+						add_extra(omci.datapath.vlans, 'omci');
+					if (type(omci.oam) == 'object' && omci.oam != null)
+						add_extra(omci.oam.vlans, 'epon_oam');
+					sort(raw_dp.vlans, (a, b) => a - b);
+				}
+			} catch (e) {}
+		}
+		return { state: raw_state, dp: raw_dp };
+	}
+
+	/* Fallback when kernel sysfs is absent (e.g. non-PON or mock environment) */
 	let pon = get_pon_mod();
 	let st = null;
 	let dp_obj = null;
@@ -343,17 +391,14 @@ function read_pon_telemetry() {
 				rx_power_dbm: opt.rx_power_dbm ?? null,
 				tx_power_dbm: opt.tx_power_dbm ?? null
 			},
-			dp: pb.parse_pon_datapath(dp_obj || readfile(pb.SYS_PON + '/datapath'))
+			dp: pb.parse_pon_datapath(dp_obj)
 		};
 	}
 
-	let raw_state = pb.parse_pon_status_raw(
-		readfile(pb.SYS_PON + '/status'),
-		readfile(pb.SYS_PON + '/optical'),
-		readfile(pb.SYS_PON + '/active_mode')
-	);
-	let raw_dp = pb.parse_pon_datapath(readfile(pb.SYS_PON + '/datapath'));
-	return { state: raw_state, dp: raw_dp };
+	return {
+		state: pb.parse_pon_status_raw(null, null, null),
+		dp: pb.parse_pon_datapath(null)
+	};
 }
 
 function read_rnr_telemetry() {
@@ -771,10 +816,12 @@ function reconcile_uci(u, cfg, compiled) {
 function build_env(u, tel) {
 	let def_up = detect_default_uplink();
 	let net_info = pb.inspect_network(u, def_up);
+	let snap = load_snapshot();
 	return {
 		default_uplink: def_up,
 		present_ports: present_lan_ports(net_info),
 		network: net_info,
+		managed_disabled_ifaces: (snap && type(snap.disabled_ifaces) == 'object') ? snap.disabled_ifaces : {},
 		firewall: pb.inspect_firewall(u),
 		multiwan: pb.inspect_multiwan(u),
 		iptv: pb.inspect_iptv(u),

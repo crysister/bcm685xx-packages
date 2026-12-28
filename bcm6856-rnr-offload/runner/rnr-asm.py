@@ -1096,6 +1096,42 @@ def assemble(
                             f"word 0x{addr:04x}: 1-cycle ALU/BF->bset/bclr hazard on r{unpack_rb(words[addr])} "
                             f"written at 0x{prev_addr:04x}"
                         )
+            w_cur = words[addr]
+            op_cur = (w_cur >> 24) & 0xFF
+            # Warn on zero-delay jmp.0 to PC+1 (redundant fallthrough jump; observed
+            # adjacent to SBPM_NEXT write setup on BCM68560_B1).
+            if op_cur == 0x06 and ((w_cur >> 15) & 0x3F) == 0 and dslots == 0:
+                if (w_cur & 0xFFFF) == addr + 1:
+                    warnings.append(
+                        f"word 0x{addr:04x}: redundant jmp.0 to PC+1 (0x{addr + 1:04x}); let execution fall through"
+                    )
+            # Runner GEN4 silicon hazard: conditional .0 branch within 1..2 words of a
+            # blocking context-switching sync instruction (sync DMA, sync NATC/TCAM, ctx_sleep)
+            # causes the sync instruction in fetch/decode to hijack PC_RET and cancel the branch!
+            is_cond_br0 = (
+                dslots == 0
+                and (
+                    op_cur in (0x02, 0x0A)
+                    or (op_cur == 0x06 and ((w_cur >> 15) & 0x3F) != 0)
+                )
+            )
+            if is_cond_br0:
+                for ahead in (1, 2):
+                    nxt_addr = addr + ahead
+                    if nxt_addr not in words:
+                        continue
+                    nw = words[nxt_addr]
+                    nop = (nw >> 24) & 0xFF
+                    is_ctx_sync = (
+                        ((nop & 0xF8) == 0xD0 and (nw & 0x07) == 0x07)
+                        or (nop in (0x44, 0x48) and ((nw >> 13) & 0x3) == 0x3)
+                        or nop == 0x24
+                    )
+                    if is_ctx_sync:
+                        warnings.append(
+                            f"word 0x{addr:04x}: conditional .0 branch followed +{ahead} by "
+                            f"blocking ctx-switch insn at 0x{nxt_addr:04x} (hijacks taken branch!)"
+                        )
 
     return words, syms, warnings
 
@@ -1350,6 +1386,7 @@ def run_selftest(fw_path: Optional[str] = None) -> int:
         cmp r12, r12
         beq.0 skip
         bset.0 r12, 0, target
+        .nop 2
     skip:
         ctx_sleep target, 7
         .nop 2
@@ -1362,10 +1399,23 @@ def run_selftest(fw_path: Optional[str] = None) -> int:
     assert words[0] == 0x06800006 and not warns, f"Unexpected warns: {warns}"
     assert syms["target"] == 6 and words[6] == 0xB0C3FFF4
     assert words[7] == 0x84062180  # cmp r12, r12
-    assert words[8] == 0x0600800A  # beq.0 skip (word 0x0a)
+    assert words[8] == 0x0600800C  # beq.0 skip (word 0x0c)
     assert words[9] == 0x0A0603FD  # bset.0 r12, 0, -3 (9 + -3 == 6)
-    assert words[10] == 0x24000187  # ctx_sleep target (6*4=0x18), 7
+    assert words[12] == 0x24000187  # ctx_sleep target (6*4=0x18), 7
     assert words[0x55] == 0x24001546  # ctx_sleep resume=0x55*4 (0x154), 6
+
+    # 4b. Silicon hazard regression check: cond .0 branch -> sync DMA must warn!
+    bad_prog = """
+    .org 0x000
+        cmpi r25, 111
+        blo.0 done
+        dma_wr.imm r8, r26, mode=1, len=112, flags=0x17
+        .nop 2
+    done:
+        nop
+    """
+    _, _, bad_warns = assemble(bad_prog)
+    assert any("blocking ctx-switch insn" in w for w in bad_warns), f"Expected hazard warning, got {bad_warns}"
 
     # 5. Optional firmware source assembly check
     if fw_path:

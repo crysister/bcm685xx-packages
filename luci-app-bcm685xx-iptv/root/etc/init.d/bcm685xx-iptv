@@ -52,7 +52,9 @@ start_joiner_instance() {
 	[ -n "$line" ] || return 0
 
 	# shellcheck disable=SC2086
+	set -f
 	set -- $line
+	set +f
 	ifname="$1"
 	rejoin="$2"
 	shift 2

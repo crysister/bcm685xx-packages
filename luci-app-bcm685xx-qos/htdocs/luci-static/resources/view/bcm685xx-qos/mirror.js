@@ -56,7 +56,13 @@ return view.extend({
 	},
 
 	render: function() {
-		var liveMount = E('div');
+		var dynamicMount = E('div');
+		var guideEl = q.guideCard(_('How BCM6856 UNIMAC Port Mirroring Works'), [
+			_('1. Mirrors traffic from selected BCM6856 UNIMAC ports (eth0–eth3) to a dedicated monitor port using Linux tc clsact + matchall mirred rules.'),
+			_('2. The target monitor port is automatically excluded from source ports to prevent loopback storms.'),
+			_('3. Disable mirroring or click "Clear Mirror Rules" after packet capture to avoid consuming monitor port bandwidth.')
+		]);
+		var liveMount = E('div', {}, [guideEl, dynamicMount]);
 		var lastRefresh = null;
 		var canWrite = L.hasViewPermission();
 
@@ -227,12 +233,7 @@ return view.extend({
 					: (monInfo.carrier ? (monInfo.speed > 0 ? _('%d Mbps Up').format(monInfo.speed) : _('Link Up')) : _('Link Down')));
 			var monBadgeTone = !monitorPort ? '' : (!monInfo ? 'info' : (monInfo.carrier ? 'good' : 'warn'));
 
-			dom.content(liveMount, [
-				q.guideCard(_('How BCM6856 UNIMAC Port Mirroring Works'), [
-					_('1. Mirrors traffic from selected BCM6856 UNIMAC ports (eth0–eth3) to a dedicated monitor port using Linux tc clsact + matchall mirred rules.'),
-					_('2. The target monitor port is automatically excluded from source ports to prevent loopback storms.'),
-					_('3. Disable mirroring or click "Clear Mirror Rules" after packet capture to avoid consuming monitor port bandwidth.')
-				]),
+			dom.content(dynamicMount, [
 				natcNotice
 			].concat(warningNodes).concat([
 				E('div', { class: 'bcm-qos-grid' }, [

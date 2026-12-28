@@ -782,9 +782,6 @@ msgstr "生效中设备限速与拉黑"
 msgid "Active Device Rate Limits & Live Traffic"
 msgstr "正在生效的设备限速与实时流量表"
 
-msgid "Active Flows"
-msgstr "活跃连接"
-
 msgid "Active HW Egress Meters: %s"
 msgstr "活跃硬件出口速率计：%s"
 
@@ -1075,9 +1072,6 @@ msgstr "已应用特殊报文 / ARP 硬件规则。"
 
 msgid "Applies a shared hardware cap to all apps in this category without consuming any of the 14 custom app/domain slots."
 msgstr "对该大类下所有应用共享同一芯片带宽上限，不占用 14 个自定义应用/域名专属通道。"
-
-msgid "Apply"
-msgstr "套用"
 
 msgid "Apply App to QoS Queue: %s"
 msgstr "按单应用套用到硬件队列：%s"
@@ -1879,9 +1873,6 @@ msgstr "控制表 %d/%d · 头模板 %d/%d"
 
 msgid "Control / DNS / ICMP"
 msgstr "控制面 / DNS / ICMP"
-
-msgid "Core"
-msgstr "挂载核"
 
 msgid "Core 0 · NATC Fastpath"
 msgstr "Core 0 · NATC 硬件快转"
@@ -2717,9 +2708,6 @@ msgstr "FQ-CoDel 主动队列管理"
 msgid "Facility"
 msgstr "日志设施（Facility）"
 
-msgid "Fail"
-msgstr "失败"
-
 msgid "Failed / Rolled"
 msgstr "上传失败 / 滚动覆盖"
 
@@ -2852,9 +2840,6 @@ msgstr "强制开启 32K"
 msgid "Force-Enable Low-Port SYN Block (syn1024)"
 msgstr "强制开启低端口 SYN 拦截 (syn1024)"
 
-msgid "Format"
-msgstr "数据格式"
-
 msgid "Forward new audit events over UDP"
 msgstr "通过 UDP 外发新增审计事件"
 
@@ -2938,9 +2923,6 @@ msgstr "格力家电"
 
 msgid "Green / Yellow / Red"
 msgstr "绿 / 黄 / 红 标记计数"
-
-msgid "Group"
-msgstr "组号"
 
 msgid "Group #%d"
 msgstr "分组 #%d"
@@ -3046,9 +3028,6 @@ msgstr "硬件卸载"
 
 msgid "HW Offload (BCM6856 UNIMAC)"
 msgstr "硬件卸载 (BCM6856 UNIMAC)"
-
-msgid "HW Offloaded Only"
-msgstr "仅硬件卸载流"
 
 msgid "HW Police %s"
 msgstr "硬件入向限速 %s"
@@ -3680,9 +3659,6 @@ msgstr "局域网终端"
 msgid "LAN Device"
 msgstr "局域网终端"
 
-msgid "LAN Port"
-msgstr "LAN 网口"
-
 msgid "LAN Port #0 (GbE)"
 msgstr "LAN 端口 #0 (千兆)"
 
@@ -4114,9 +4090,6 @@ msgstr "镜像生效中 (%s)"
 
 msgid "Mismatch"
 msgstr "校验不一致"
-
-msgid "Missing"
-msgstr "缺失"
 
 msgid "Missing rule ID"
 msgstr "缺少规则 ID"
@@ -4757,9 +4730,6 @@ msgstr "峰值 ↓ %s"
 msgid "Peer Server"
 msgstr "对端服务器"
 
-msgid "Pending"
-msgstr "待启用"
-
 msgid "Pending Apply"
 msgstr "待应用"
 
@@ -4819,9 +4789,6 @@ msgstr "物理口已设防（丢弃动作）"
 
 msgid "Pick a preset or click \"+ Block Device (Silent Drop)\" to silently drop all packets for a LAN MAC (with optional weekly/overnight schedule) without kicking it off Wi-Fi or sending TCP RST/ICMP Reject."
 msgstr "可点击下方预设或「+ 拉黑设备（静默丢包）」，对指定局域网 MAC 执行静默全量丢包（支持按星期/跨夜定时），不断开 Wi-Fi/网线且不发送 TCP RST/ICMP 拒绝包。"
-
-msgid "Pin"
-msgstr "手动固定"
 
 msgid "Pin to Q2 (Default)"
 msgstr "实时设为 Q2（默认队列）"
@@ -5053,9 +5020,6 @@ msgstr "威联通 NAS"
 
 msgid "QUIC"
 msgstr "QUIC"
-
-msgid "QUIC (HTTP/3) (HTTP/3 UDP/443) Initial SNI"
-msgstr "QUIC (HTTP/3)（HTTP/3 UDP/443）首包 SNI 解密"
 
 msgid "QUIC (HTTP/3) SNI"
 msgstr "QUIC (HTTP/3) SNI"
@@ -5470,9 +5434,6 @@ msgstr "规则名称（可选，留空自动生成）"
 
 msgid "Rule not found"
 msgstr "未找到该限速规则"
-
-msgid "Rules"
-msgstr "特征数"
 
 msgid "Run 1K–64K Bench"
 msgstr "运行 1K–64K 测速"
@@ -6014,9 +5975,6 @@ msgstr "标准模式"
 msgid "Standard Mode"
 msgstr "标准模式"
 
-msgid "Standby"
-msgstr "待机"
-
 msgid "Starting Base Rate (kbps)"
 msgstr "初始基准速率（kbps）"
 
@@ -6332,9 +6290,6 @@ msgstr "FE 总输入队列计数"
 msgid "Total Meter"
 msgstr "总流量"
 
-msgid "Total Traffic"
-msgstr "累计总流量"
-
 msgid "Total Traffic & Drops"
 msgstr "累计流量与限速丢包"
 
@@ -6469,9 +6424,6 @@ msgstr "不限速（仅统计流量）"
 
 msgid "Unnamed Device"
 msgstr "未命名设备"
-
-msgid "Unsupported"
-msgstr "不支持"
 
 msgid "Updated %s"
 msgstr "更新于 %s"
@@ -6613,9 +6565,6 @@ msgstr "WAN 未加入流表"
 
 msgid "WRED"
 msgstr "WRED"
-
-msgid "Waiting"
-msgstr "等待流量"
 
 msgid "Waiting Apply"
 msgstr "等待生效"
@@ -8263,3 +8212,57 @@ msgstr "硬件限速"
 
 msgid "Match Pattern"
 msgstr "匹配关键词"
+
+msgid "Signature Rules"
+msgstr "特征数"
+
+msgid "Apply Rule"
+msgstr "套用规则"
+
+msgid "Scheduled · Waiting"
+msgstr "定时 · 等待窗口"
+
+msgid "Awaiting Traffic"
+msgstr "等待流量"
+
+msgid "Import Format"
+msgstr "导入格式"
+
+msgid "Engine Standby"
+msgstr "引擎待机"
+
+msgid "Active Rule Flows"
+msgstr "规则活跃流"
+
+msgid "Group Total Traffic"
+msgstr "分组累计流量"
+
+msgid "QUIC (HTTP/3 UDP/443) Initial SNI"
+msgstr "QUIC (HTTP/3 UDP/443) 首包 SNI 解密"
+
+msgid "CNPL Hardware Port Index (0..6, default 5 = eth0 WAN, 6 = pon0)"
+msgstr "CNPL 硬件端口索引（0..6，默认 5 = eth0 WAN，6 = pon0）"
+
+msgid "Showing %d–%d of %d matching flows (Page %d / %d)"
+msgstr "显示第 %d–%d 条，共 %d 条匹配连接（第 %d / %d 页）"
+
+msgid "RAM Buffer & Scheduled NAS Archiver"
+msgstr "内存缓冲与定时 NAS 归档"
+
+msgid "Syslog / SIEM Real-Time Exporter"
+msgstr "Syslog / SIEM 实时日志推送"
+
+msgid "BCM6856 Runner Core 2 Silicon DPI: "
+msgstr "BCM6856 Runner Core 2 硬件硅基 DPI："
+
+msgid "Hardware Core 2 L7 DPI (/sys/kernel/bcm6856_rnr/dpi_audit) parses TLS SNI, HTTP Host, QUIC, DNS, SSH, and P2P directly in Runner silicon (16 hardware domain watch slots). Legacy software kmod DPI parameters (Anti-BT, Elephant, PPS Guard, byte-offset OAF signatures) are hidden because they do not apply to Core 2 silicon."
+msgstr "硬件 Core 2 L7 DPI（/sys/kernel/bcm6856_rnr/dpi_audit）在 Runner 硅基引擎内直接解析 TLS SNI、HTTP Host、QUIC、DNS、SSH 与 P2P（支持 16 槽硬件域名监测）。传统软件 kmod DPI 参数（反 BT、大象流、PPS 防护、OAF 字节偏移特征）已自动隐藏，因为它们不适用于 Core 2 硬件引擎。"
+
+msgid "Runner Core 2 silicon L7 DPI (/sys/kernel/bcm6856_rnr/dpi_audit) parses TLS SNI, HTTP Host, QUIC, DNS, SSH, and P2P natively in hardware without separate legacy kmod QUIC/DNS toggle switches."
+msgstr "Runner Core 2 硅基 L7 DPI（/sys/kernel/bcm6856_rnr/dpi_audit）在硬件内原生解析 TLS SNI、HTTP Host、QUIC、DNS、SSH 与 P2P，无需单独的传统 kmod QUIC/DNS 开关。"
+
+msgid "Applied %d catalog categories (%d apps) to kernel DPI & dnsmasq/nftables."
+msgstr "已应用 %d 个分类目录（%d 个应用）至内核 DPI 与 dnsmasq/nftables。"
+
+msgid "2. Core 1 (tx_qos_engine) drives native 8-queue hardware Hybrid SP/WRR (Q7 highest → Q0 lowest) and 96 CNPL trTCM port policers across UNIMAC/PON ports 0–6 at 0% CPU. Presets & inline edits persist directly to UCI."
+msgstr "2. Core 1（tx_qos_engine）驱动原生 8 队列硬件混合 SP/WRR（Q7 最高 → Q0 最低）与 96 路 CNPL trTCM 端口限速器（覆盖 UNIMAC/PON 端口 0–6），全程 0% CPU；预设与在线修改直接持久化至 UCI。"

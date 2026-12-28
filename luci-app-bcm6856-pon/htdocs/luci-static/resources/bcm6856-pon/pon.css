@@ -93,6 +93,9 @@ html[data-vt-look-theme] .tyf-pon .tyf-page-header h2 { letter-spacing: -.02em; 
 	border: 1px solid var(--tyf-border); border-radius: var(--tyf-radius);
 	background: var(--tyf-surface); box-shadow: var(--tyf-shadow);
 }
+.tyf-pon .tyf-card, .tyf-pon .tyf-tile, .tyf-pon .tyf-link-panel {
+	contain: layout style;
+}
 
 /* Dark fallback palette for themes supporting OS auto dark */
 @media (prefers-color-scheme: dark) {
@@ -156,7 +159,8 @@ html[data-argon-mode="dark"] .tyf-modal {
 	--tyf-row-hover: rgba(255, 255, 255, .035);
 }
 
-.tyf-pon .tyf-live > div > .tyf-card { margin: 18px 0; }
+.tyf-pon .tyf-live > div > .tyf-card,
+.tyf-pon .tyf-live > .tyf-slot > .tyf-card { margin: 18px 0; }
 .tyf-pon .tyf-card-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; margin-bottom: 18px; }
 .tyf-pon .tyf-grid .tyf-card-head { flex-wrap: nowrap; }
 .tyf-pon .tyf-card-head h3 { margin: 0; padding: 0; border: 0; color: var(--tyf-text); font-size: var(--v-fs-md, 16px); font-weight: 600; min-width: 0; flex: 1 1 0%; overflow-wrap: break-word; }
@@ -246,7 +250,7 @@ html[data-vt-look-theme] .tyf-pon .tyf-fe-visual { background: var(--tyf-surface
 .tyf-pon .tyf-fe-top-row { position: relative; display: flex; flex-direction: column; align-items: center; }
 .tyf-pon .tyf-fe-cpu-svg { position: absolute; left: 0; top: 15px; bottom: 0; width: 100%; height: calc(100% - 15px); pointer-events: none; overflow: visible; }
 .tyf-pon .tyf-fe-cpu-rail { fill: none; stroke: var(--tyf-border-2); stroke-width: 1.4; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
-.tyf-pon .tyf-fe-cpu-flow { fill: none; stroke: var(--tyf-cpu); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 6 18; opacity: .9; vector-effect: non-scaling-stroke; animation: tyfDashFlow 1.6s linear infinite; }
+.tyf-pon .tyf-fe-cpu-flow { fill: none; stroke: var(--tyf-cpu); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 6 18; opacity: .9; vector-effect: non-scaling-stroke; will-change: transform, opacity; animation: tyfDashFlow 1.6s ease-in-out infinite; }
 .tyf-pon .tyf-fe-cpu-svg.is-subtle .tyf-fe-cpu-flow { stroke: var(--tyf-muted); stroke-width: 1.5; stroke-dasharray: 4 20; opacity: .55; }
 .tyf-pon .tyf-fe-cpu-anchor { position: absolute; bottom: -2.5px; width: 5px; height: 5px; border-radius: 50%; background: var(--tyf-cpu); transform: translateX(-50%); pointer-events: none; z-index: 2; }
 .tyf-pon .tyf-fe-cpu-anchor.is-rx { left: 22%; }
@@ -270,7 +274,7 @@ html[data-vt-look-theme] .tyf-pon .tyf-fe-visual { background: var(--tyf-surface
 .tyf-pon .tyf-fe-bind.is-muted .tyf-fe-bind-line { background: var(--tyf-border-2); }
 .tyf-pon .tyf-fe-bind-arrow { width: 0; height: 0; border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; border-top: 5px solid var(--tyf-up); flex-shrink: 0; }
 .tyf-pon .tyf-fe-bind.is-muted .tyf-fe-bind-arrow { border-top-color: var(--tyf-muted); }
-.tyf-pon .tyf-fe-bind-dot { position: absolute; left: 0; top: 0; width: 2.5px; height: 9px; border-radius: 99px; background: var(--tyf-up); animation: tyfDrop 2s linear infinite; }
+.tyf-pon .tyf-fe-bind-dot { position: absolute; left: 0; top: 0; width: 2.5px; height: 9px; border-radius: 99px; background: var(--tyf-up); will-change: transform; animation: tyfDrop 2s linear infinite; }
 .tyf-pon .tyf-fe-bind-txt { font-size: 10px; color: var(--tyf-up); font-weight: 600; line-height: 1; white-space: nowrap; }
 .tyf-pon .tyf-fe-bind.is-muted .tyf-fe-bind-txt { color: var(--tyf-muted); font-weight: 500; }
 
@@ -316,7 +320,7 @@ html[data-vt-look-theme] .tyf-pon .tyf-fe-visual { background: var(--tyf-surface
 .tyf-pon .tyf-fe-vtrack.is-up:not(.is-off) .tyf-fe-vrail { background: var(--tyf-accent-soft); }
 .tyf-pon .tyf-fe-vtrack.is-down:not(.is-off) .tyf-fe-vrail { background: var(--tyf-ok-soft); }
 .tyf-pon .tyf-fe-vtrack.is-off .tyf-fe-vrail { width: 1px; opacity: .45; }
-.tyf-pon .tyf-fe-vcomet { position: absolute; left: 0; top: 0; width: 100%; height: 52%; border-radius: 99px; }
+.tyf-pon .tyf-fe-vcomet { position: absolute; left: 0; top: 0; width: 100%; height: 52%; border-radius: 99px; will-change: transform; }
 .tyf-pon .tyf-fe-vtrack.is-ttb.is-up .tyf-fe-vcomet { background: linear-gradient(180deg, transparent, var(--tyf-up), #b8c7ff); background: linear-gradient(180deg, transparent, var(--tyf-up), color-mix(in srgb, var(--tyf-up) 60%, #fff)); animation: tyfVDown 1.5s linear infinite; }
 .tyf-pon .tyf-fe-vtrack.is-ttb.is-down .tyf-fe-vcomet { background: linear-gradient(180deg, transparent, var(--tyf-down), #a7f7d1); background: linear-gradient(180deg, transparent, var(--tyf-down), color-mix(in srgb, var(--tyf-down) 60%, #fff)); animation: tyfVDown 1.5s linear infinite; }
 .tyf-pon .tyf-fe-vtrack.is-btt.is-up .tyf-fe-vcomet { background: linear-gradient(0deg, transparent, var(--tyf-up), #b8c7ff); background: linear-gradient(0deg, transparent, var(--tyf-up), color-mix(in srgb, var(--tyf-up) 60%, #fff)); animation: tyfVUp 1.5s linear infinite; }
@@ -501,6 +505,8 @@ html[data-vt-look-theme] .tyf-pon .tyf-fe-cap-bar { background: var(--tyf-surfac
 .tyf-pon .tyf-flow-search { width: 196px; max-width: 100%; }
 .tyf-pon .tyf-flow-count { font-size: 12px; color: var(--tyf-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tyf-pon .tyf-flow-toolbar .cbi-button { min-height: 30px; padding: 3px 10px; font-size: 12px; }
+.tyf-pon .tyf-flow-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.tyf-pon .tyf-flow-pager .cbi-button { min-height: 28px; padding: 2px 10px; font-size: 12px; }
 
 .tyf-pon .tyf-fe-table-wrap { margin-top: 10px; max-height: 360px; overflow: auto; border: 1px solid var(--tyf-border); border-radius: var(--v-r-lg, 8px); background: var(--tyf-inset); }
 html[data-vt-look-theme] .tyf-pon .tyf-fe-table-wrap { background: var(--tyf-surface-2); }
@@ -574,7 +580,7 @@ html[data-vt-look-theme] .tyf-pon .tyf-fe-table tbody tr:hover td {
 @keyframes tyfCometL { from { transform: translateX(240%); } to { transform: translateX(-110%); } }
 @keyframes tyfVDown { from { transform: translateY(-110%); } to { transform: translateY(230%); } }
 @keyframes tyfVUp { from { transform: translateY(230%); } to { transform: translateY(-110%); } }
-@keyframes tyfDashFlow { to { stroke-dashoffset: -24; } }
+@keyframes tyfDashFlow { 0%, 100% { transform: translate3d(0, 0, 0); opacity: .35; } 50% { transform: translate3d(0, -1px, 0); opacity: .95; } }
 @keyframes tyfDrop { from { transform: translateY(-9px); } to { transform: translateY(38px); } }
 @media (prefers-reduced-motion: reduce) {
 	.tyf-pon .tyf-fe-comet, .tyf-pon .tyf-fe-vcomet, .tyf-pon .tyf-fe-cpu-flow, .tyf-pon .tyf-fe-bind-dot { animation: none !important; }

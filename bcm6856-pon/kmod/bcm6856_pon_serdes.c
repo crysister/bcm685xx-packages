@@ -1084,10 +1084,10 @@ static void serdes_park_off_locked(struct bcm6856_pon_dev *pon)
 	pon->serdes.dual_pll_mode = false;
 	pon->serdes.pll0_locked = false;
 	pon->serdes.pll1_locked = false;
-	pon->serdes.serdes_pll_lock = false;
+	WRITE_ONCE(pon->serdes.serdes_pll_lock, false);
 	pon->serdes.cdr_locked = false;
-	pon->serdes.mac_clocked = false;
-	pon->mac.mac_regs_safe = false;
+	WRITE_ONCE(pon->serdes.mac_clocked, false);
+	WRITE_ONCE(pon->mac.mac_regs_safe, false);
 }
 
 /* -------------------------------------------------------------------------
@@ -1159,9 +1159,9 @@ static void serdes_refresh_locked(struct bcm6856_pon_dev *pon)
 
 		s->pll0_locked = hw_pll0 && pmi_pll0;
 		s->pll1_locked = s->dual_pll_mode ? (hw_pll1 && pmi_pll1) : false;
-		s->serdes_pll_lock = s->dual_pll_mode ?
-				     (s->pll0_locked && s->pll1_locked) :
-				     s->pll0_locked;
+		WRITE_ONCE(s->serdes_pll_lock, s->dual_pll_mode ?
+			   (s->pll0_locked && s->pll1_locked) :
+			   s->pll0_locked);
 		s->rx_clk_valid = !!(s->serdes_status_0 &
 				     WAN_SERDES_STS_RX_CLK_VLD);
 		s->tx_clk_valid = !!(s->serdes_status_0 &
@@ -1179,10 +1179,10 @@ static void serdes_refresh_locked(struct bcm6856_pon_dev *pon)
 		 * MAC is clocked iff active mode programmed, resets up, and
 		 * required Eagle ONU10G PLL(s) are locked via BOTH PMI and HW.
 		 */
-		s->mac_clocked = mode_active && resets_up &&
-				 s->serdes_pll_lock &&
-				 !(s->misc_2 & (WAN_MISC_2_LN_TX_PWRDN |
-						WAN_MISC_2_LN_RX_PWRDN));
+		WRITE_ONCE(s->mac_clocked, mode_active && resets_up &&
+			   s->serdes_pll_lock &&
+			   !(s->misc_2 & (WAN_MISC_2_LN_TX_PWRDN |
+					  WAN_MISC_2_LN_RX_PWRDN)));
 	}
 
 	if (pon->bbh_tx_wan && pon->bbh_rx_wan) {

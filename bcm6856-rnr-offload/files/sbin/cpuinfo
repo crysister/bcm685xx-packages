@@ -6,7 +6,7 @@
 fmt_mc() {
 	local mc="$1" d
 	case "$mc" in
-	''|*[!0-9-]*) return 1 ;;
+	''|'-'|*[!0-9-]*|?*-*) return 1 ;;
 	esac
 	[ "$mc" -gt -50000 ] && [ "$mc" -lt 150000 ] || return 1
 	if [ "$mc" -ge 0 ]; then
@@ -50,7 +50,8 @@ freq_str="1.50 GHz"
 if [ -r /sys/kernel/bcm6856_sys/cpu_freq_mhz ]; then
 	read -r fmhz < /sys/kernel/bcm6856_sys/cpu_freq_mhz 2>/dev/null
 	case "$fmhz" in
-	[0-9]*)
+	''|*[!0-9]*) ;;
+	*)
 		if [ "$fmhz" -ge 100 ] && [ "$fmhz" -le 3000 ]; then
 			freq_str="$(printf '%d.%02d GHz' $((fmhz / 1000)) $(((fmhz % 1000) / 10)))"
 		fi

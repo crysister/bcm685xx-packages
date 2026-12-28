@@ -112,7 +112,7 @@ var ROUTES = {
 };
 
 var CATALOG_CACHE_KEY = 'bcm_qos_app_catalog_v1';
-var CSS_VER = '20261227f3';
+var CSS_VER = '20261227f4';
 var _catalogMemCache = null;
 
 var QUEUE_META = [
@@ -283,6 +283,10 @@ function ensureCss() {
 		href: wantHref
 	}));
 }
+
+/* Preload shared QoS styles immediately at module load to eliminate FOUC/CLS. */
+if (typeof document !== 'undefined' && document.head)
+	ensureCss();
 
 var ICON_PATHS = {
 	clock: ['<circle cx="12" cy="12" r="9"/>', '<path d="M12 7v5l3 2"/>'],
@@ -506,7 +510,7 @@ function scheduleBadge(rule) {
 		return E('span', { class: 'bcm-qos-sched-tag' }, [icon('clock', 12), summary]);
 	if (rule.schedule_active)
 		return E('span', { class: 'bcm-qos-sched-tag is-active' }, [icon('clock', 12), _('Active') + ' · ' + summary]);
-	return E('span', { class: 'bcm-qos-sched-tag is-waiting' }, [icon('pause', 12), _('Waiting') + ' · ' + summary]);
+	return E('span', { class: 'bcm-qos-sched-tag is-waiting' }, [icon('pause', 12), _('Scheduled · Waiting') + ' · ' + summary]);
 }
 
 function validateScheduleDraft(draft) {
@@ -677,6 +681,11 @@ function setupLivePage(title, subtitle, liveMount, onData, formNode, opts) {
 	function readSnapshot() {
 		if (!cacheKey)
 			return null;
+		if (ui && typeof ui.cacheGet === 'function') {
+			var hit = ui.cacheGet(cacheKey, 300000);
+			if (hit != null)
+				return hit;
+		}
 		try {
 			if (typeof window !== 'undefined' && window.sessionStorage) {
 				var raw = window.sessionStorage.getItem(cacheKey);
@@ -693,6 +702,10 @@ function setupLivePage(title, subtitle, liveMount, onData, formNode, opts) {
 	function writeSnapshot(data) {
 		if (!cacheKey || data == null)
 			return;
+		if (ui && typeof ui.cacheSetThrottled === 'function') {
+			ui.cacheSetThrottled(cacheKey, data, 15000);
+			return;
+		}
 		try {
 			if (typeof window !== 'undefined' && window.sessionStorage)
 				window.sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), data: data }));

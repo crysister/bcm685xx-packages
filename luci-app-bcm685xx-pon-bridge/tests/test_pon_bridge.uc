@@ -83,8 +83,8 @@ function mock_uci(store) {
 	check(dp_obj.unicast_paths === 1 && dp_obj.mcast_paths === 1, 'parse_pon_datapath unicast/mcast counts');
 	check(length(dp_obj.vlans) === 4 && dp_obj.vlans[0] === 41 && dp_obj.vlans[3] === 3964, 'parse_pon_datapath merges OMCI + OAM + Mcast VLANs');
 
-	let dp_txt = pb.parse_pon_datapath('tcont alloc=256\ngem id=1024 vid=43 multicast=0\nvlan vid=45\n');
-	check(dp_txt.available && dp_txt.tcont_count === 1 && length(dp_txt.vlans) === 2, 'parse_pon_datapath kernel text format');
+	let dp_txt = pb.parse_pon_datapath('tcont alloc=256\ngem id=1024 vid=43 mcast=1\nvlan vid=45\n');
+	check(dp_txt.available && dp_txt.tcont_count === 1 && dp_txt.mcast_paths === 1 && length(dp_txt.vlans) === 2, 'parse_pon_datapath kernel text format with mcast=');
 }
 
 /* 2. BCM6856 Runner Core 4 HASH L2 FDB & NATC Flows parsers */
@@ -244,6 +244,22 @@ function mock_uci(store) {
 	let r = pb.compile_plan(cfg, env);
 	check(r.ok && length(r.plan.devices) === 1 && r.plan.devices[0].ports[0] === 'pon0', 'transparent bridge uses raw pon0');
 	check(length(r.plan.disable_ifaces) === 2, 'auto-disables conflicting native wan & wan6');
+
+	/* Second-apply stability: already-disabled native wans tracked in snapshot MUST stay disabled (no oscillation) */
+	let env2 = {
+		present_ports: ['eth0', 'eth1', 'eth2', 'eth3'],
+		managed_disabled_ifaces: { wan: { prev_disabled: null }, wan6: { prev_disabled: null } },
+		network: {
+			br_lan_ports: ['eth1', 'eth2', 'eth3'],
+			bridged_ports: {}, vlan_by_key: {}, managed_bridges: {},
+			native_wans: [
+				{ iface: 'wan', proto: 'pppoe', device: 'pon0.3961', disabled: true },
+				{ iface: 'wan6', proto: 'dhcpv6', device: 'pon0', disabled: true }
+			]
+		}
+	};
+	let r2 = pb.compile_plan(cfg, env2);
+	check(r2.ok && length(r2.plan.disable_ifaces) === 2, 'second-apply keeps snapshot-disabled native wan & wan6 disabled');
 }
 
 /* 8. compile_plan: Multi-Service Quad-Play (Internet + IPTV + VoIP + TR069) */
@@ -321,6 +337,22 @@ function mock_uci(store) {
 		}
 	);
 	check(runm.ok && index(runm.plan.lan_ports, 'eth0') < 0 && index(runm.plan.lan_ports, 'eth2') >= 0, 'does not steal unmanaged Ethernet WAN eth0 into br-lan');
+
+	/* P2-4 checks: valid_id max 9 chars, canonical pon0.<vid> conflict, untagged+tagged same-port overlap */
+	check(pb.valid_id('abcdefghi') === 'abcdefghi' && pb.valid_id('abcdefghij') === null, 'valid_id enforces max 9 chars for IFNAMSIZ');
+	let u_canon = mock_uci({
+		network: [
+			{ '.name': 'cfg01', '.type': 'device', type: 'bridge', name: 'br-lan', ports: ['eth0', 'eth1'] },
+			{ '.name': 'unm_v41', '.type': 'device', type: '8021q', ifname: 'pon0', vid: '41', name: 'pon0.41' }
+		]
+	});
+	let net_canon = pb.inspect_network(u_canon, 'pon0');
+	check(net_canon.vlan_by_key['pon0:41'] === 'pon0.41', 'inspect_network records canonical pon0.41 in vlan_by_key');
+	let r_ovl = pb.compile_plan(
+		{ global: { enabled: true }, bridges: [{ id: 'b1', enabled: true, uplink_dev: 'pon0', vid: '41', untagged_ports: ['eth0'], tagged_ports: ['eth0:41'] }] },
+		{ present_ports: ['eth0', 'eth1'] }
+	);
+	check(!r_ovl.ok && has_code(r_ovl.errors, 'PORT_UNTAGGED_TAGGED_OVERLAP'), 'rejects untagged+tagged overlap on same physical port');
 }
 
 printf('bcm685xx pon_bridge tests: %d/%d passed\n', passed, total);

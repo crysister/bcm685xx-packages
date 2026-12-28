@@ -172,6 +172,28 @@ static int fxs_parse_enum(const char *buf, const char * const *names,
 }
 
 /* =========================================================================
+ * Lifetime Management (kref + cdev parent kobject)
+ * ========================================================================= */
+
+static void bcm6856_fxs_kref_release(struct kref *kref)
+{
+	struct bcm6856_fxs *fxs = container_of(kref, struct bcm6856_fxs, kref);
+
+	kfree(fxs);
+}
+
+static void bcm6856_fxs_cdev_kobj_release(struct kobject *kobj)
+{
+	struct bcm6856_fxs *fxs = container_of(kobj, struct bcm6856_fxs, cdev_kobj);
+
+	kref_put(&fxs->kref, bcm6856_fxs_kref_release);
+}
+
+static const struct kobj_type bcm6856_fxs_cdev_ktype = {
+	.release = bcm6856_fxs_cdev_kobj_release,
+};
+
+/* =========================================================================
  * /dev/fxs0 Character Device
  * ========================================================================= */
 
@@ -189,12 +211,19 @@ static int bcm6856_fxs_open(struct inode *inode, struct file *filp)
 	bool want_write = (filp->f_mode & FMODE_WRITE) != 0;
 	unsigned long flags;
 
-	if (READ_ONCE(fxs->shutting_down))
+	if (!kref_get_unless_zero(&fxs->kref))
 		return -ENODEV;
 
+	if (READ_ONCE(fxs->shutting_down)) {
+		kref_put(&fxs->kref, bcm6856_fxs_kref_release);
+		return -ENODEV;
+	}
+
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
+	if (!ctx) {
+		kref_put(&fxs->kref, bcm6856_fxs_kref_release);
 		return -ENOMEM;
+	}
 
 	if (want_write) {
 		spin_lock_irqsave(&fxs->pcm_lock, flags);
@@ -202,6 +231,7 @@ static int bcm6856_fxs_open(struct inode *inode, struct file *filp)
 		if (fxs->alsa_pb_substream) {
 			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
 			kfree(ctx);
+			kref_put(&fxs->kref, bcm6856_fxs_kref_release);
 			return -EBUSY;
 		}
 #endif
@@ -255,6 +285,7 @@ static int bcm6856_fxs_release(struct inode *inode, struct file *filp)
 		}
 		kfree(ctx);
 		filp->private_data = NULL;
+		kref_put(&fxs->kref, bcm6856_fxs_kref_release);
 	}
 	return 0;
 }
@@ -270,6 +301,8 @@ static ssize_t bcm6856_fxs_read(struct file *filp, char __user *buf,
 	u32 popped;
 	int ret;
 
+	if (READ_ONCE(fxs->shutting_down))
+		return -ENODEV;
 	if (count < sizeof(s16))
 		return -EINVAL;
 
@@ -1313,10 +1346,11 @@ static int bcm6856_fxs_probe(struct spi_device *spi)
 	size_t pcm_size, mux_size;
 	int ret;
 
-	fxs = devm_kzalloc(&spi->dev, sizeof(*fxs), GFP_KERNEL);
+	fxs = kzalloc(sizeof(*fxs), GFP_KERNEL);
 	if (!fxs)
 		return -ENOMEM;
 
+	kref_init(&fxs->kref);
 	fxs->dev = &spi->dev;
 	fxs->spi = spi;
 	spi_set_drvdata(spi, fxs);
@@ -1342,32 +1376,38 @@ static int bcm6856_fxs_probe(struct spi_device *spi)
 				   &mux_phys, &mux_size);
 
 	fxs->pcm_base = devm_ioremap(&spi->dev, pcm_phys, pcm_size);
-	if (!fxs->pcm_base)
-		return -ENOMEM;
+	if (!fxs->pcm_base) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
 
 	fxs->pcm_mux_base = devm_ioremap(&spi->dev, mux_phys, mux_size);
-	if (!fxs->pcm_mux_base)
-		return -ENOMEM;
+	if (!fxs->pcm_mux_base) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
 
 	/* Active-low Si32192 reset GPIO (GPIO 24), initially asserted */
 	fxs->reset_gpio = devm_gpiod_get_optional(&spi->dev, "reset",
 						  GPIOD_OUT_HIGH);
-	if (IS_ERR(fxs->reset_gpio))
-		return PTR_ERR(fxs->reset_gpio);
+	if (IS_ERR(fxs->reset_gpio)) {
+		ret = PTR_ERR(fxs->reset_gpio);
+		goto err_put;
+	}
 
 	/* PCM IUDMA interrupt (GIC_SPI 114); falls back to hrtimer if absent */
 	ret = of_irq_get(spi->dev.of_node, 0);
 	if (ret > 0)
 		fxs->irq = ret;
 	else if (ret == -EPROBE_DEFER)
-		return ret;
+		goto err_put;
 	else
 		fxs->irq = 0;
 
 	/* Allocate 32-bit coherent IUDMA ping-pong rings & buffers */
 	ret = bcm6856_pcm_alloc_rings(fxs);
 	if (ret)
-		return ret;
+		goto err_put;
 
 	/* Step 1: Pinmux (GPIO 45/46/47/75 -> func 1, GPIO 24 -> func 4) & HSSPI CS7 setup */
 	ret = bcm6856_isi_init_hw(fxs);
@@ -1398,9 +1438,13 @@ static int bcm6856_fxs_probe(struct spi_device *spi)
 	if (ret)
 		goto err_slic_down;
 
+	kref_get(&fxs->kref);
+	kobject_init(&fxs->cdev_kobj, &bcm6856_fxs_cdev_ktype);
 	cdev_init(&fxs->cdev, &bcm6856_fxs_fops);
 	fxs->cdev.owner = THIS_MODULE;
+	cdev_set_parent(&fxs->cdev, &fxs->cdev_kobj);
 	ret = cdev_add(&fxs->cdev, fxs->devt, 1);
+	kobject_put(&fxs->cdev_kobj);
 	if (ret)
 		goto err_unreg_chrdev;
 
@@ -1458,12 +1502,18 @@ err_reset_low:
 		gpiod_set_value_cansleep(fxs->reset_gpio, 1);
 err_free_rings:
 	bcm6856_pcm_free_rings(fxs);
+err_put:
+	spi_set_drvdata(spi, NULL);
+	kref_put(&fxs->kref, bcm6856_fxs_kref_release);
 	return ret;
 }
 
 static void bcm6856_fxs_remove(struct spi_device *spi)
 {
 	struct bcm6856_fxs *fxs = spi_get_drvdata(spi);
+
+	if (!fxs)
+		return;
 
 	WRITE_ONCE(fxs->shutting_down, true);
 	wake_up_interruptible_all(&fxs->rx_wait);
@@ -1494,6 +1544,9 @@ static void bcm6856_fxs_remove(struct spi_device *spi)
 	si3219x_power_down(fxs);
 	bcm6856_fxs_alsa_exit(fxs);
 	bcm6856_pcm_free_rings(fxs);
+
+	spi_set_drvdata(spi, NULL);
+	kref_put(&fxs->kref, bcm6856_fxs_kref_release);
 }
 
 static void bcm6856_fxs_shutdown(struct spi_device *spi)

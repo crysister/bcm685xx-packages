@@ -236,6 +236,7 @@ struct msd_ctx {
 
 	struct channel_hub hubs[MAX_HUBS];
 	struct http_client clients[MAX_CLIENTS_CAP];
+	uint8_t udp_bufs[BATCH_PKTS][MAX_UDP_PKT];
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -844,9 +845,13 @@ static int hub_start_fcc(struct channel_hub *h)
 
 static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 {
-	uint8_t bufs[BATCH_PKTS][MAX_UDP_PKT];
 	struct iovec iovs[BATCH_PKTS];
 	struct mmsghdr msgs[BATCH_PKTS];
+
+	if (!h || !h->used || !h->ctx)
+		return;
+
+	uint8_t (*bufs)[MAX_UDP_PKT] = h->ctx->udp_bufs;
 
 	for (int i = 0; i < BATCH_PKTS; i++) {
 		iovs[i].iov_base = bufs[i];
@@ -855,9 +860,6 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 		msgs[i].msg_hdr.msg_iov = &iovs[i];
 		msgs[i].msg_hdr.msg_iovlen = 1;
 	}
-
-	if (!h || !h->used)
-		return;
 
 	for (;;) {
 		int n = recvmmsg(fd, msgs, BATCH_PKTS, MSG_DONTWAIT, NULL);
@@ -1825,7 +1827,7 @@ static void flush_client_stream(struct http_client *c)
 static bool extract_query_param(const char *query, const char *key,
 				char *out, size_t out_sz)
 {
-	if (!query || !*query)
+	if (!query || !*query || !out || out_sz == 0)
 		return false;
 	size_t klen = strlen(key);
 	const char *p = query;
@@ -1835,7 +1837,7 @@ static bool extract_query_param(const char *query, const char *key,
 			const char *amp = strchr(p, '&');
 			size_t vlen = amp ? (size_t)(amp - p) : strlen(p);
 			if (vlen >= out_sz)
-				vlen = out_sz - 1U;
+				return false;
 			memcpy(out, p, vlen);
 			out[vlen] = '\0';
 			return true;
@@ -1846,6 +1848,39 @@ static bool extract_query_param(const char *query, const char *key,
 		p = amp + 1U;
 	}
 	return false;
+}
+
+static bool strip_auth_query_params(const char *query, char *out, size_t out_sz)
+{
+	size_t pos = 0;
+
+	if (!out || out_sz == 0)
+		return false;
+	out[0] = '\0';
+	if (!query || !*query)
+		return true;
+
+	const char *p = query;
+	while (*p) {
+		const char *amp = strchr(p, '&');
+		size_t seg_len = amp ? (size_t)(amp - p) : strlen(p);
+		bool is_auth = (seg_len >= 6U && strncmp(p, "token=", 6) == 0) ||
+			       (seg_len >= 10U && strncmp(p, "r2h-token=", 10) == 0);
+		if (!is_auth && seg_len > 0) {
+			size_t need = (pos > 0 ? 1U : 0U) + seg_len;
+			if (pos + need >= out_sz)
+				return false;
+			if (pos > 0)
+				out[pos++] = '&';
+			memcpy(out + pos, p, seg_len);
+			pos += seg_len;
+			out[pos] = '\0';
+		}
+		if (!amp)
+			break;
+		p = amp + 1U;
+	}
+	return true;
 }
 
 static bool parse_ip_port(const char *s, struct in_addr *ip_out, uint16_t *port_out)
@@ -2041,8 +2076,10 @@ static void handle_http_request(struct http_client *c)
 			}
 		}
 
-		if ((ntohl(m_ip.s_addr) & 0xf0000000U) != 0xe0000000U) {
-			send_http_error(c, 400, "Address is not an IPv4 multicast group\n");
+		uint32_t m_host = ntohl(m_ip.s_addr);
+		if ((m_host & 0xf0000000U) != 0xe0000000U ||
+		    (m_host & 0xffffff00U) == 0xe0000000U) {
+			send_http_error(c, 400, "Address is not a routable IPv4 multicast group\n");
 			return;
 		}
 
@@ -2087,10 +2124,15 @@ static void handle_http_request(struct http_client *c)
 
 	/* Route 2: /rtsp/<host>[:<port>]/<path>[?<query>] */
 	if (strncmp(path, "/rtsp/", 6) == 0 && c->ctx->enable_rtsp) {
+		char clean_query[1024];
+		if (!strip_auth_query_params(query, clean_query, sizeof(clean_query))) {
+			send_http_error(c, 414, "RTSP URL Too Long\n");
+			return;
+		}
 		char full_target[2048];
 		int ft_n;
-		if (query && *query)
-			ft_n = snprintf(full_target, sizeof(full_target), "%s?%s", path + 6, query);
+		if (clean_query[0])
+			ft_n = snprintf(full_target, sizeof(full_target), "%s?%s", path + 6, clean_query);
 		else
 			ft_n = snprintf(full_target, sizeof(full_target), "%s", path + 6);
 		if (ft_n <= 0 || (size_t)ft_n >= sizeof(full_target)) {
@@ -2317,20 +2359,28 @@ static void write_status_file(struct msd_ctx *ctx)
 	ensure_parent_dir(ctx->status_path);
 
 	char tmp[320];
-	int wn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld",
-			  ctx->status_path, (long)getpid());
-	if (wn > 0 && (size_t)wn < sizeof(tmp)) {
-		int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
-		if (fd >= 0) {
-			FILE *fp = fdopen(fd, "w");
-			if (fp) {
-				bool ok = (fwrite(json, 1, len, fp) == len && fclose(fp) == 0);
-				if (!ok || rename(tmp, ctx->status_path) != 0)
-					(void)unlink(tmp);
-			} else {
-				close(fd);
+	int fd = -1;
+	static uint32_t tmp_seq = 0;
+	for (int attempt = 0; attempt < 16; attempt++) {
+		int wn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u",
+				  ctx->status_path, (long)getpid(), ++tmp_seq);
+		if (wn <= 0 || (size_t)wn >= sizeof(tmp)) {
+			fd = -1;
+			break;
+		}
+		fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (fd >= 0 || errno != EEXIST)
+			break;
+	}
+	if (fd >= 0) {
+		FILE *fp = fdopen(fd, "w");
+		if (fp) {
+			bool ok = (fwrite(json, 1, len, fp) == len && !ferror(fp) && fclose(fp) == 0);
+			if (!ok || rename(tmp, ctx->status_path) != 0)
 				(void)unlink(tmp);
-			}
+		} else {
+			close(fd);
+			(void)unlink(tmp);
 		}
 	}
 	free(json);
@@ -2431,12 +2481,15 @@ static void on_timer_tick(struct msd_ctx *ctx)
 
 int main(int argc, char **argv)
 {
-	struct msd_ctx ctx;
+	struct msd_ctx *ctx_p = calloc(1, sizeof(*ctx_p));
+	if (!ctx_p)
+		return 1;
+#define ctx (*ctx_p)
 	int opt;
 	int ring_kb = 2048, precache_kb = 512, rcvbuf_kb = 1024;
 	int bind_cpu = -1;
+	int exit_rc = 0;
 
-	memset(&ctx, 0, sizeof(ctx));
 	snprintf(ctx.bind_ip, sizeof(ctx.bind_ip), "0.0.0.0");
 	ctx.bind_port = 4022;
 	ctx.max_clients = 16;
@@ -2689,5 +2742,7 @@ int main(int argc, char **argv)
 	if (ctx.ep_fd >= 0)
 		close(ctx.ep_fd);
 	closelog();
-	return 0;
+#undef ctx
+	free(ctx_p);
+	return exit_rc;
 }

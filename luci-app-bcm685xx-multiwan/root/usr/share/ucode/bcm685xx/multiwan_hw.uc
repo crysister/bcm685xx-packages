@@ -27,14 +27,16 @@ export const PORT_TO_IFACE = {
 	'0': 'eth3',
 	'1': 'eth2',
 	'2': 'eth1',
-	'5': 'eth0'
+	'5': 'eth0',
+	'6': 'pon0'
 };
 
 export const IFACE_TO_PORT = {
 	eth0: 5,
 	eth1: 2,
 	eth2: 1,
-	eth3: 0
+	eth3: 0,
+	pon0: 6
 };
 
 function read_trim(path) {
@@ -402,7 +404,7 @@ export function parse_natc_status(text) {
 	res.tables_ready = int(kv.tables_ready || 0) == 1;
 	res.ft_bindings = parse_num(kv.ft_bindings || 0);
 	res.ft_bound_mask = parse_num(kv.ft_bound_mask || '0x0');
-	for (let p in [ 5, 2, 1, 0 ]) {
+	for (let p in [ 6, 5, 2, 1, 0 ]) {
 		if (res.ft_bound_mask & (1 << p))
 			push(res.ft_interfaces, PORT_TO_IFACE['' + p]);
 	}
@@ -1003,12 +1005,79 @@ export function read_conntrack_offload_stream(path) {
 	return res;
 }
 
+/**
+ * Parse combined `nft --terse --json 'list flowtables inet; list flowtables bridge'` output
+ * into separate `{ inet, bridge }` flowtable descriptors (single subprocess fork).
+ */
+export function parse_flowtables_combined_json(raw) {
+	let mk = function() {
+		return { available: false, hw_offload: false, devices: [], flowtables: [] };
+	};
+	let ft_inet = mk();
+	let ft_br = mk();
+	if (!raw || trim(raw) == '')
+		return { inet: ft_inet, bridge: ft_br };
+	let parsed = null;
+	try {
+		parsed = json(raw);
+	} catch (e) {
+		return { inet: ft_inet, bridge: ft_br };
+	}
+	if (!parsed || type(parsed.nftables) != 'array')
+		return { inet: ft_inet, bridge: ft_br };
+	ft_inet.available = true;
+	ft_br.available = true;
+	let seen_inet = {};
+	let seen_br = {};
+	for (let item in parsed.nftables) {
+		if (!item || type(item.flowtable) != 'object')
+			continue;
+		let ft = item.flowtable;
+		let is_br = (ft.family == 'bridge');
+		let dst = is_br ? ft_br : ft_inet;
+		let seen = is_br ? seen_br : seen_inet;
+		let flags = topo.as_list(ft.flags);
+		let hw = index(flags, 'offload') >= 0;
+		if (hw)
+			dst.hw_offload = true;
+		let devs = topo.as_list(ft.dev);
+		for (let d in devs) {
+			if (!exists(seen, d)) {
+				seen[d] = true;
+				push(dst.devices, d);
+			}
+		}
+		push(dst.flowtables, {
+			table: ft.table || '',
+			name: ft.name || '',
+			family: ft.family || '',
+			hw_offload: hw,
+			devices: devs
+		});
+	}
+	return { inet: ft_inet, bridge: ft_br };
+}
+
 let _fe_tel_cache = { ts: 0, data: null };
 let _ft_cache = { ts: 0, inet: null, br: null };
 let _pon_tel_cache = { ts: 0, dev: '', data: null };
 let _proxy_cache = { ts: 0, data: null };
-let _kallsyms_macvlan = null;
+let _kver_macvlan_ok = null;
 let _kmod_macvlan_cache = null;
+
+export function has_kmod_macvlan() {
+	if (_kmod_macvlan_cache === true)
+		return true;
+	if (access('/sys/module/macvlan', 'r')) {
+		_kmod_macvlan_cache = true;
+		return true;
+	}
+	let mods = glob('/lib/modules/*/macvlan.ko*');
+	let ok = type(mods) == 'array' && length(mods) > 0;
+	if (ok)
+		_kmod_macvlan_cache = true;
+	return ok;
+}
 
 export function invalidate_hw_caches() {
 	_fe_tel_cache = { ts: 0, data: null };
@@ -1017,15 +1086,15 @@ export function invalidate_hw_caches() {
 	_proxy_cache = { ts: 0, data: null };
 }
 
-function merge_flowtable_flags(ft, fam) {
-	if (!ft.available || ft.hw_offload)
-		return;
+function parse_flowtables_text_fallback(fam) {
+	let res = { available: false, hw_offload: false, devices: [], flowtables: [] };
 	let ft_txt = run_capture(['/usr/sbin/nft', 'list', 'flowtables', fam]);
-	if (ft_txt && index(ft_txt, 'flags offload') >= 0) {
-		ft.hw_offload = true;
-		for (let f in ft.flowtables)
-			f.hw_offload = true;
-	}
+	if (ft_txt == null)
+		return res;
+	res.available = true;
+	if (index(ft_txt, 'flags offload') >= 0)
+		res.hw_offload = true;
+	return res;
 }
 
 /**
@@ -1054,10 +1123,15 @@ export function read_fe_telemetry(opts) {
 		ft_inet = _ft_cache.inet;
 		ft_br = _ft_cache.br;
 	} else {
-		ft_inet = parse_flowtables_json(run_capture(['/usr/sbin/nft', '--terse', '--json', 'list', 'flowtables', 'inet']));
-		merge_flowtable_flags(ft_inet, 'inet');
-		ft_br = parse_flowtables_json(run_capture(['/usr/sbin/nft', '--terse', '--json', 'list', 'flowtables', 'bridge']));
-		merge_flowtable_flags(ft_br, 'bridge');
+		let ft_raw = run_capture(['/usr/sbin/nft', '--terse', '--json', 'list flowtables inet; list flowtables bridge']);
+		let comb = parse_flowtables_combined_json(ft_raw);
+		ft_inet = comb.inet;
+		ft_br = comb.bridge;
+		/* Only fall back to text nft query when JSON failed completely */
+		if (!ft_inet.available && !ft_br.available) {
+			ft_inet = parse_flowtables_text_fallback('inet');
+			ft_br = parse_flowtables_text_fallback('bridge');
+		}
 		_ft_cache = { ts: now, inet: ft_inet, br: ft_br };
 	}
 
@@ -1194,8 +1268,64 @@ export function parse_pon_status(raw) {
 	}
 }
 
+function parse_signed_int(v) {
+	if (v == null)
+		return null;
+	if (type(v) == 'int' || type(v) == 'double')
+		return int(v);
+	let s = trim('' + v);
+	if (match(s, /^-?[0-9]+$/))
+		return int(s);
+	return null;
+}
+
+function mdbm_to_dbm(mdbm) {
+	if (mdbm == null || mdbm <= -99000)
+		return null;
+	let sign = mdbm < 0 ? -1.0 : 1.0;
+	let a = mdbm < 0 ? -mdbm : mdbm;
+	return sign * int(a / 10.0 + 0.5) / 100.0;
+}
+
 /**
- * Read BCM6856 PON uplink & `bcm6856-pon-ctl status --json` state (strictly read-only).
+ * Parse `/sys/kernel/bcm6856_pon/{status,optical,active_mode}` directly (zero subprocess forks).
+ */
+export function parse_pon_sysfs(status_raw, optical_raw, active_mode_raw) {
+	if ((status_raw == null || trim(status_raw) == '') && (optical_raw == null || trim(optical_raw) == ''))
+		return null;
+	let st_kv = parse_kv(status_raw);
+	let opt_kv = parse_kv(optical_raw);
+	let am = active_mode_raw != null ? trim('' + active_mode_raw) : '';
+	let mode_str = (am != '' && am != 'none') ? am : (st_kv.active_mode || st_kv.mode || null);
+	let act = '' + (st_kv.onu_state || st_kv.state || 'O1');
+	let los = st_kv.los != null ? (int(st_kv.los) == 1)
+		: (opt_kv.los != null ? (int(opt_kv.los) == 1)
+			: (opt_kv.rx_los != null ? (int(opt_kv.rx_los) == 1) : false));
+	let o7 = st_kv.o7_emergency_stop != null ? (int(st_kv.o7_emergency_stop) == 1) : (uc(act) == 'O7');
+	let link_up = st_kv.link_up != null
+		? (int(st_kv.link_up) == 1 || st_kv.link_up == 'true')
+		: (!los && !o7 && (act == 'O5' || act == 'E3'));
+	let svc_ready = st_kv.service_ready != null
+		? (int(st_kv.service_ready) == 1 || st_kv.service_ready == 'true')
+		: false;
+	let rx_dbm = mdbm_to_dbm(parse_signed_int(opt_kv.rx_power_mdbm));
+	let tx_dbm = mdbm_to_dbm(parse_signed_int(opt_kv.tx_power_mdbm));
+	let is_epon = !!(mode_str && index(lc('' + mode_str), 'epon') >= 0);
+	let reg = st_kv.registered != null ? (int(st_kv.registered) == 1 || st_kv.registered == 'true') : link_up;
+
+	return {
+		mode: mode_str,
+		onu_id: st_kv.onu_id != null ? parse_num(st_kv.onu_id) : null,
+		omci_link_up: !!(link_up || svc_ready || act == 'O5'),
+		activation: act,
+		rx_power_dbm: rx_dbm,
+		tx_power_dbm: tx_dbm,
+		mpcp_registered: is_epon ? !!(reg || link_up) : null
+	};
+}
+
+/**
+ * Read BCM6856 PON uplink & `/sys/kernel/bcm6856_pon/{status,optical}` state directly (zero forks, <0.5 ms).
  */
 export function read_pon_telemetry(uplink_dev) {
 	let dev = uplink_dev || topo.detect_default_uplink(null);
@@ -1211,9 +1341,11 @@ export function read_pon_telemetry(uplink_dev) {
 	let pon_netdev_exists = !!access('/sys/class/net/pon0', 'r');
 
 	let pon_ctrl = null;
-	if (access(PON_CTL_BIN, 'x')) {
-		let raw = run_capture([PON_CTL_BIN, 'status', '--json']);
-		pon_ctrl = parse_pon_status(raw);
+	if (access(PON_SYS_DIR, 'r')) {
+		let st_raw = readfile(PON_SYS_DIR + '/status');
+		let opt_raw = readfile(PON_SYS_DIR + '/optical');
+		let am_raw = read_trim(PON_SYS_DIR + '/active_mode');
+		pon_ctrl = parse_pon_sysfs(st_raw, opt_raw, am_raw);
 	}
 
 	let res = {
@@ -1259,6 +1391,8 @@ export function read_qos_synergy(u) {
 
 /**
  * Detect whether kernel + fw4 + BCM6856 NATC support macvlan hardware offload.
+ * Lightweight O(1) `/sys/module/macvlan` + kernel version (>= 5.13 native `ndo_fill_forward_path`) check,
+ * permanently cached (zero 1.28 MB `/proc/kallsyms` slurp!).
  */
 export function detect_macvlan_hw_offload(fe_tel, compiled) {
 	let ft = fe_tel ? fe_tel.flowtables : null;
@@ -1266,11 +1400,17 @@ export function detect_macvlan_hw_offload(fe_tel, compiled) {
 	if ((!ft || !ft.hw_offload) && !(natc && natc.enabled && natc.ft_bindings > 0))
 		return { supported: false, reason: 'hw_flowtable_inactive' };
 
-	if (_kallsyms_macvlan == null) {
-		let ksym = readfile('/proc/kallsyms');
-		_kallsyms_macvlan = !!(ksym && index(ksym, 'macvlan_dev_fill_forward_path') >= 0);
+	if (_kver_macvlan_ok == null) {
+		let rel = read_trim('/proc/sys/kernel/osrelease') || '';
+		let vm = match(rel, /^([0-9]+)\.([0-9]+)/);
+		if (vm) {
+			let maj = int(vm[1]), min = int(vm[2]);
+			_kver_macvlan_ok = (maj > 5) || (maj == 5 && min >= 13);
+		} else {
+			_kver_macvlan_ok = false;
+		}
 	}
-	if (_kallsyms_macvlan) {
+	if (_kver_macvlan_ok && (access('/sys/module/macvlan', 'r') || (natc && natc.enabled && has_kmod_macvlan()))) {
 		return {
 			supported: true,
 			reason: (natc && natc.enabled) ? 'bcm6856_natc_macvlan_full' : 'kernel_symbol_present'
@@ -1756,20 +1896,6 @@ export function detect_transparent_proxies() {
 	};
 	_proxy_cache = { ts: now, data: out };
 	return out;
-}
-
-export function has_kmod_macvlan() {
-	if (_kmod_macvlan_cache === true)
-		return true;
-	if (access('/sys/module/macvlan', 'r')) {
-		_kmod_macvlan_cache = true;
-		return true;
-	}
-	let mods = glob('/lib/modules/*/macvlan.ko*');
-	let ok = type(mods) == 'array' && length(mods) > 0;
-	if (ok)
-		_kmod_macvlan_cache = true;
-	return ok;
 }
 
 /**

@@ -45,7 +45,9 @@ function get_rnr_module() {
 		return _rnr_mod;
 	_rnr_mod_checked = true;
 	try {
-		_rnr_mod = require('bcm6856.rnr');
+		const loader = loadstring("import * as m from 'bcm6856.rnr'; return m;");
+		if (type(loader) == 'function')
+			_rnr_mod = loader();
 	}
 	catch (e) {
 		_rnr_mod = null;

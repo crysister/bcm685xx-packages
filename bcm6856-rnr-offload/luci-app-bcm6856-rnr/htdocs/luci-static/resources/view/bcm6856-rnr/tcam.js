@@ -10,9 +10,10 @@
 'require bcm6856-rnr.ui as rui';
 
 var POLL_SECONDS = 3;
-var CACHE_KEY = 'bcm6856_accel_tcam_v1';
+var CACHE_KEY = 'bcm6856_accel_tcam_v2';
 
 var PORT_LABELS = {
+	'6': 'pon0 (PON)',
 	'5': 'eth0 (2.5G)',
 	'2': 'eth1 (1G)',
 	'1': 'eth2 (1G)',
@@ -123,8 +124,9 @@ function fmtActionCell(r) {
 	var meta = ACTION_META[r.action] || { label: String(r.action || '—'), tone: '' };
 	var kids = [rui.pill(meta.label, meta.tone, { dot: false })];
 	var rName = String(r.name || '');
+	var qEnabled = (r.q_en === true || r.q_en === 1 || r.q_en === '1');
 	var showQueue = (r.action === 'qos_classify') ||
-		(r.action === 'proxy_bypass' && r.q_en !== 0 && r.q_en !== '0' && r.q_en !== false &&
+		(r.action === 'proxy_bypass' && qEnabled &&
 			!rName.startsWith('qos_lim_') && !rName.startsWith('mwan_'));
 	if (showQueue) {
 		var rawQ = rui.toNum(r.q);
@@ -168,7 +170,7 @@ return view.extend({
 		}
 
 		/* Persistent form inputs (built ONCE so 3s live poll never loses focus) */
-		var fSlot = E('input', { type: 'number', min: '0', max: '63', placeholder: _('Auto (0–63)'), style: 'width:100%' });
+		var fSlot = E('input', { type: 'number', min: '0', max: '23', placeholder: _('Auto (0–23)'), style: 'width:100%' });
 		var fName = E('input', { type: 'text', maxlength: '30', placeholder: _('e.g. game_q6 / block_iot'), style: 'width:100%' });
 		var fAction = E('select', { style: 'width:100%' }, [
 			E('option', { value: 'qos_classify' }, [_('QoS Classify & DSCP Remark')]),
@@ -176,7 +178,9 @@ return view.extend({
 			E('option', { value: 'proxy_bypass' }, [_('Force Proxy Bypass (mihomo TPROXY)')]),
 			E('option', { value: 'direct_fastpath' }, [_('Force Direct NATC Fastpath')])
 		]);
+		var fQueueNoneOpt = E('option', { value: '-1' }, [_('No Queue Override')]);
 		var fQueue = E('select', { style: 'width:100%' }, [
+			fQueueNoneOpt,
 			E('option', { value: '7' }, [_('Q7 · Control / DNS / ICMP (Highest)')]),
 			E('option', { value: '6', selected: 'selected' }, [_('Q6 · Games / Voice / ACK')]),
 			E('option', { value: '5' }, [_('Q5 · Interactive / Remote')]),
@@ -200,6 +204,7 @@ return view.extend({
 
 		var fPort = E('select', { style: 'width:100%' }, [
 			E('option', { value: '' }, [_('Any Ingress Port')]),
+			E('option', { value: '6' }, ['pon0 (PON · Port 6)']),
 			E('option', { value: '5' }, ['eth0 (2.5G · Port 5)']),
 			E('option', { value: '2' }, ['eth1 (1G · Port 2)']),
 			E('option', { value: '1' }, ['eth2 (1G · Port 1)']),
@@ -229,6 +234,9 @@ return view.extend({
 
 		function syncActionFields() {
 			var act = fAction.value;
+			fQueueNoneOpt.disabled = (act === 'qos_classify');
+			if (act === 'qos_classify' && fQueue.value === '-1')
+				fQueue.value = '6';
 			fQueue.disabled = (act !== 'qos_classify' && act !== 'proxy_bypass');
 			fDscpRmk.disabled = (act !== 'qos_classify');
 		}
@@ -290,17 +298,23 @@ return view.extend({
 			var slotVal = -1;
 			if (rawSlot !== '') {
 				if (!/^[0-9]+$/.test(rawSlot)) {
-					flashMsg(_('Priority slot must be a number between 0 and 63 (or blank for Auto).'), 'warn');
+					flashMsg(_('Priority slot must be a number between 0 and 23 (slots 24–63 are reserved for Multi-WAN & Smart QoS).'), 'warn');
 					return;
 				}
 				slotVal = parseInt(rawSlot, 10);
-				if (isNaN(slotVal) || slotVal < 0 || slotVal > 63) {
-					flashMsg(_('Priority slot must be a number between 0 and 63 (or blank for Auto).'), 'warn');
+				if (isNaN(slotVal) || slotVal < 0 || slotVal > 23) {
+					flashMsg(_('Priority slot must be a number between 0 and 23 (slots 24–63 are reserved for Multi-WAN & Smart QoS).'), 'warn');
 					return;
 				}
 			}
-			var parsedQ = parseInt(fQueue.value, 10);
-			var qVal = isNaN(parsedQ) ? (fAction.value === 'qos_classify' ? 6 : 2) : Math.max(0, Math.min(7, parsedQ));
+			var qVal = -1;
+			if (fAction.value === 'qos_classify') {
+				var parsedQ = parseInt(fQueue.value, 10);
+				qVal = (isNaN(parsedQ) || parsedQ < 0) ? 6 : Math.max(0, Math.min(7, parsedQ));
+			} else if (fAction.value === 'proxy_bypass') {
+				var parsedPq = parseInt(fQueue.value, 10);
+				qVal = (!isNaN(parsedPq) && parsedPq >= 0 && parsedPq <= 7) ? parsedPq : -1;
+			}
 			var parsedDscp = parseInt(fDscpRmk.value, 10);
 			var dscpRmkVal = (fAction.value === 'qos_classify' && !isNaN(parsedDscp)) ? parsedDscp : -1;
 
@@ -475,6 +489,26 @@ return view.extend({
 			subtitle: _('Packs Port + VLAN + EtherType + IPv4 CIDR + Proto + DSCP + L4 Ports + SMAC/DMAC into one 32-byte TCAM lookup')
 		});
 
+		var hdrPillArmed = rui.pill(_('Offline'), 'warn');
+		var hdrPillBanks = rui.pill(_('0/8 HW Banks'), '');
+		var masterSwitch = rui.toggleSwitch(false, toggleMaster, { disabled: true, label: _('TCAM Engine') });
+		var clearHitsBtn = rui.button(_('Clear Hits'), { small: true, disabled: true, onClick: clearHits });
+		var flushAllBtn = rui.button(_('Flush All'), { small: true, kind: 'danger', icon: 'trash', disabled: true, onClick: flushAll });
+		dom.content(headerSlot, rui.header(_('Hardware Classifier (TCAM)'), {
+			icon: 'shield',
+			subtitle: _('BCM68560_B1 512 × 256-bit On-Chip Ternary Classifier (0x82e00000) · Shared BBUS Accelerator (0 Extra Runner Cores)'),
+			badges: [hdrPillArmed, hdrPillBanks, rui.pill('0x82e00000 · Op 0x44', '', { dot: false })],
+			actions: [
+				E('div', { 'class': 'rnr-row', style: 'gap:8px;padding:0 6px' }, [
+					E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [_('TCAM Engine')]),
+					masterSwitch
+				]),
+				clearHitsBtn,
+				flushAllBtn,
+				rui.button(_('Refresh'), { small: true, icon: 'refresh', onClick: refresh })
+			]
+		}));
+
 		function renderHeader(res) {
 			var ready = !!(res && res.ready);
 			var en = !!(res && res.enabled);
@@ -482,26 +516,14 @@ return view.extend({
 			var bankMask = rui.toNum(res && res.bank_en);
 			var banks = bankMask !== null ? rui.popcount8(bankMask) : 0;
 			var armed = ready && en && active > 0;
+			var dis = !canWrite || !ready || busy;
 
-			dom.content(headerSlot, rui.header(_('Hardware Classifier (TCAM)'), {
-				icon: 'shield',
-				subtitle: _('BCM68560_B1 512 × 256-bit On-Chip Ternary Classifier (0x82e00000) · Shared BBUS Accelerator (0 Extra Runner Cores)'),
-				badges: [
-					rui.pill(armed ? _('Active (%d Rules)').format(active) : (ready ? _('Bypass (0 ns)') : _('Offline')),
-						armed ? 'ok' : (ready ? 'accent' : 'warn')),
-					rui.pill(_('%d/8 HW Banks').format(banks), banks === 8 ? 'ok' : ''),
-					rui.pill('0x82e00000 · Op 0x44', '', { dot: false })
-				],
-				actions: [
-					E('div', { 'class': 'rnr-row', style: 'gap:8px;padding:0 6px' }, [
-						E('span', { style: 'font-size:12px;color:var(--rnr-text-2)' }, [_('TCAM Engine')]),
-						rui.toggleSwitch(en, toggleMaster, { disabled: !canWrite || !ready || busy, label: _('TCAM Engine') })
-					]),
-					rui.button(_('Clear Hits'), { small: true, disabled: !canWrite || !ready || busy, onClick: clearHits }),
-					rui.button(_('Flush All'), { small: true, kind: 'danger', icon: 'trash', disabled: !canWrite || !ready || busy, onClick: flushAll }),
-					rui.button(_('Refresh'), { small: true, icon: 'refresh', onClick: refresh })
-				]
-			}));
+			rui.updatePill(hdrPillArmed, armed ? _('Active (%d Rules)').format(active) : (ready ? _('Bypass (0 ns)') : _('Offline')),
+				armed ? 'ok' : (ready ? 'accent' : 'warn'));
+			rui.updatePill(hdrPillBanks, _('%d/8 HW Banks').format(banks), banks === 8 ? 'ok' : '');
+			rui.updateToggleSwitch(masterSwitch, en, dis);
+			clearHitsBtn.disabled = dis;
+			flushAllBtn.disabled = dis;
 		}
 
 		function renderKpis(res) {
@@ -552,27 +574,34 @@ return view.extend({
 				var slotNum = Number(r.slot);
 				var isQosManaged = rName.startsWith('qos_') || (slotNum >= 32 && slotNum <= 63);
 				var isMwanManaged = !isQosManaged && (rName.startsWith('mwan_') || (slotNum >= 24 && slotNum <= 31));
+				var isManaged = isQosManaged || isMwanManaged;
 				var nameKids = [E('span', { style: 'font-weight:500;color:var(--rnr-text)' }, [r.name || _('Rule #%d').format(r.slot)])];
 				if (isQosManaged)
 					nameKids.push(rui.pill(_('QoS Managed'), 'accent', { dot: false }));
 				else if (isMwanManaged)
 					nameKids.push(rui.pill(_('Multi-WAN'), 'ok', { dot: false }));
-				var sw = rui.toggleSwitch(!!r.enabled, function (nextOn) {
-					toggleRule(r.slot, nextOn);
-				}, { disabled: !canWrite || busy });
-				var delBtn = rui.button(_('Delete'), {
-					small: true,
-					kind: 'danger',
-					disabled: !canWrite || busy,
-					onClick: function () { deleteRule(r.slot, r.name); }
-				});
+				var ctrlCell;
+				if (isManaged) {
+					ctrlCell = rui.pill(_('Managed'), '', { dot: false, icon: 'lock', title: _('Slots #24–#63 are managed automatically by Multi-WAN & Smart QoS') });
+				} else {
+					var sw = rui.toggleSwitch(!!r.enabled, function (nextOn) {
+						toggleRule(r.slot, nextOn);
+					}, { disabled: !canWrite || busy });
+					var delBtn = rui.button(_('Delete'), {
+						small: true,
+						kind: 'danger',
+						disabled: !canWrite || busy,
+						onClick: function () { deleteRule(r.slot, r.name); }
+					});
+					ctrlCell = E('div', { 'class': 'rnr-row', style: 'gap:8px;flex-wrap:nowrap' }, [sw, delBtn]);
+				}
 				return [
 					E('span', { 'class': 'rnr-mono', style: 'font-weight:600' }, ['#' + r.slot]),
 					E('div', { 'class': 'rnr-row', style: 'gap:6px;flex-wrap:wrap' }, nameKids),
 					fmtMatchSummary(r),
 					fmtActionCell(r),
 					E('span', { 'class': 'rnr-num rnr-mono', style: 'font-weight:600' }, [rui.fmtNum(r.hits || 0)]),
-					E('div', { 'class': 'rnr-row', style: 'gap:8px;flex-wrap:nowrap' }, [sw, delBtn])
+					ctrlCell
 				];
 			});
 
@@ -658,7 +687,7 @@ return view.extend({
 		function refresh() {
 			if (refreshInFlight) return refreshInFlight;
 			refreshInFlight = rui.callSafe(rui.callTcamStatus).then(function (res) {
-				if (res && !res.__rpcError) rui.cacheSet(CACHE_KEY, res);
+				if (res && !res.__rpcError) rui.cacheSetThrottled(CACHE_KEY, res, 15000);
 				apply(res);
 			}).finally(function () {
 				refreshInFlight = null;

@@ -604,8 +604,9 @@ const IFNAME_TO_CNPL_PORT = {
 	eth2: 1, lan2: 1,
 	eth1: 2, lan3: 2,
 	port3: 3,
-	port4: 4, pon0: 4,
-	eth0: 5, wan: 5, 'pppoe-wan': 5
+	port4: 4,
+	eth0: 5, wan: 5, 'pppoe-wan': 5,
+	pon0: 6, port6: 6
 };
 
 function apply_cnpl_policers(enabled, port_sections) {
@@ -619,7 +620,7 @@ function apply_cnpl_policers(enabled, port_sections) {
 			if (!qos.is_truthy(sec.enabled ?? '0') || !qos.is_truthy(sec.cnpl_enable ?? '0'))
 				continue;
 			let dev = trim('' + (sec.device ?? ''));
-			let pnum = qos.parse_uint(sec.cnpl_port ?? '', 0, 5);
+			let pnum = qos.parse_uint(sec.cnpl_port ?? '', 0, 6);
 			if (pnum == null && exists(IFNAME_TO_CNPL_PORT, dev))
 				pnum = IFNAME_TO_CNPL_PORT[dev];
 			if (pnum == null) continue;
@@ -632,7 +633,7 @@ function apply_cnpl_policers(enabled, port_sections) {
 			if (!r.ok) errors++;
 		}
 		/* Clear hardware policers on ports whose cnpl_enable was turned off */
-		for (let p = 0; p < 6; p++) {
+		for (let p = 0; p < 7; p++) {
 			if (!exists(configured_ports, '' + p))
 				write_sysfs(RNR_QOS_PATH, `${p} 0 0 0\n`);
 		}
