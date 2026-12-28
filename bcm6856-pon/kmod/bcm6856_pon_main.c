@@ -23,6 +23,7 @@
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/etherdevice.h>
+#include <linux/hex.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>

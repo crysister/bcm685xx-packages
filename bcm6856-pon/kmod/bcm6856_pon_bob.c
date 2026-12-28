@@ -13,6 +13,7 @@
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/hex.h>
 #include <linux/i2c.h>
 #include <linux/jiffies.h>
 #include <linux/log2.h>

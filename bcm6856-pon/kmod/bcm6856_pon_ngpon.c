@@ -26,6 +26,7 @@
  *     PON_LASER_INH_LOOPBACK.
  */
 
+#include <linux/version.h>
 #include <crypto/aes.h>
 #include <linux/bcm6856_xrdp_offload.h>
 #include <linux/bitops.h>
@@ -554,12 +555,20 @@ static void cmac_gf128_dbl(u8 out[16], const u8 in[16])
  */
 static int ngpon_compute_cmac_k2(const u8 key[16], u8 k2[16])
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	struct aes_enckey ctx;
+#else
 	struct crypto_aes_ctx ctx;
+#endif
 	u8 zero[16] = { 0 };
 	u8 l[16], k1[16];
 	int ret;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	ret = aes_prepareenckey(&ctx, key, AES_KEYSIZE_128);
+#else
 	ret = aes_expandkey(&ctx, key, AES_KEYSIZE_128);
+#endif
 	if (ret)
 		return ret;
 
@@ -577,14 +586,22 @@ static int ngpon_compute_cmac_k2(const u8 key[16], u8 k2[16])
 static int ngpon_aes_cmac128(const u8 key[16], const u8 *msg, size_t len,
 			     u8 mac_out[16])
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	struct aes_enckey ctx;
+#else
 	struct crypto_aes_ctx ctx;
+#endif
 	u8 zero[16] = { 0 };
 	u8 l[16], k1[16], k2[16], block[16], x[16] = { 0 };
 	size_t n_blocks, i, j, rem;
 	bool complete;
 	int ret;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	ret = aes_prepareenckey(&ctx, key, AES_KEYSIZE_128);
+#else
 	ret = aes_expandkey(&ctx, key, AES_KEYSIZE_128);
+#endif
 	if (ret)
 		return ret;
 
@@ -2159,8 +2176,13 @@ static void ngpon_handle_key_control(struct bcm6856_pon_dev *pon,
 	report[7] = 0U;
 
 	if (ctrl_flag == 0U) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+		struct aes_enckey aes_ctx;
+#else
 		struct crypto_aes_ctx aes_ctx;
+#endif
 		u8 enc_key[16];
+		int aes_ret;
 
 		/* Generate new AES-128 key and load DS (+ US if enabled) */
 		get_random_bytes(g_xgpon_data_key[slot], 16);
@@ -2172,7 +2194,14 @@ static void ngpon_handle_key_control(struct bcm6856_pon_dev *pon,
 			bcm6856_pon_ngpon_set_aes_key(pon, true, key_idx,
 						      g_xgpon_data_key[slot]);
 
-		if (!aes_expandkey(&aes_ctx, pon->mac.kek, AES_KEYSIZE_128)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+		aes_ret = aes_prepareenckey(&aes_ctx, pon->mac.kek,
+					    AES_KEYSIZE_128);
+#else
+		aes_ret = aes_expandkey(&aes_ctx, pon->mac.kek,
+					AES_KEYSIZE_128);
+#endif
+		if (!aes_ret) {
 			aes_encrypt(&aes_ctx, enc_key, g_xgpon_data_key[slot]);
 			memzero_explicit(&aes_ctx, sizeof(aes_ctx));
 			memcpy(report + 8, enc_key, 16);
