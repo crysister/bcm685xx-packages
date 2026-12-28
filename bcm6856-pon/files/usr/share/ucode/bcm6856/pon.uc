@@ -17,6 +17,7 @@ export const EVENT_LOG_PATH = '/var/run/bcm6856-pon-events.log';
 export const EVENT_LOCK_PATH = '/var/lock/bcm6856-pon-events.lock';
 export const LED_PON_PATH = '/sys/class/leds/green:pon';
 export const LED_LOS_PATH = '/sys/class/leds/red:los';
+export const LED_WAN_PATH = '/sys/class/leds/green:wan';
 export const OMCID_BIN = '/usr/sbin/bcm6856-omcid';
 export const RUN_DIR = '/var/run/bcm6856-pon';
 export const SUPPORT_BUNDLE_PATH = RUN_DIR + '/bcm6856-pon-support.json';
@@ -1174,21 +1175,30 @@ export function status() {
 function apply_led_pattern(led_path, mode) {
 	if (!is_dir(led_path))
 		return false;
+	/* BCM63138-style PWM LEDs use brightness 1..9 (max 9); brightness 1
+	 * is dim enough to look off.  Always light at max_brightness. */
+	let max_b = parse_num(read_str(led_path + '/max_brightness')) || 1;
 	if (mode == 'off') {
 		write_str(led_path + '/trigger', 'none');
 		write_str(led_path + '/brightness', '0');
 	} else if (mode == 'on') {
 		write_str(led_path + '/trigger', 'none');
-		write_str(led_path + '/brightness', '1');
+		write_str(led_path + '/brightness', '' + max_b);
 	} else if (mode == 'blink_500') {
+		write_str(led_path + '/trigger', 'none');
+		write_str(led_path + '/brightness', '' + max_b);
 		write_str(led_path + '/trigger', 'timer');
 		write_str(led_path + '/delay_on', '500');
 		write_str(led_path + '/delay_off', '500');
 	} else if (mode == 'blink_250') {
+		write_str(led_path + '/trigger', 'none');
+		write_str(led_path + '/brightness', '' + max_b);
 		write_str(led_path + '/trigger', 'timer');
 		write_str(led_path + '/delay_on', '250');
 		write_str(led_path + '/delay_off', '250');
 	} else if (mode == 'blink_125') {
+		write_str(led_path + '/trigger', 'none');
+		write_str(led_path + '/brightness', '' + max_b);
 		write_str(led_path + '/trigger', 'timer');
 		write_str(led_path + '/delay_on', '125');
 		write_str(led_path + '/delay_off', '125');
@@ -1204,31 +1214,59 @@ export function compute_led_patterns(st) {
 			critical = true;
 	}
 	if (!st.enabled)
-		return { pon: 'off', los: 'off', reason: 'disabled' };
-	if (st.o7_emergency_stop || st.rogue_alarm || st.tx_fault || critical)
-		return { pon: 'off', los: 'on', reason: st.o7_emergency_stop ? 'o7_emergency_stop' : 'fault_or_rogue' };
+		return { pon: 'off', los: 'off', wan: 'off', reason: 'disabled' };
+	/* Optical LOS (no downstream signal) blinks LOS red; hard safety faults
+	 * (O7/rogue/TX fault) hold LOS solid on.  DDM A/D thresholds from an
+	 * uncalibrated BOSA are advisory only and must not mask optical LOS. */
+	if (st.o7_emergency_stop || st.rogue_alarm || st.tx_fault)
+		return { pon: 'off', los: 'on', wan: 'off',
+			 reason: st.o7_emergency_stop ? 'o7_emergency_stop' : 'fault_or_rogue' };
 	if (st.los)
-		return { pon: 'off', los: 'blink_500', reason: 'dark_fiber' };
+		return { pon: 'off', los: 'blink_500', wan: 'off', reason: 'dark_fiber' };
+	if (critical)
+		return { pon: 'off', los: 'on', wan: 'off', reason: 'optical_alarm' };
 	let s = uc('' + (st.onu_state || ''));
 	if (st.link_up || st.registered || s == 'O5' || s == 'E3')
-		return { pon: 'on', los: 'off', reason: 'registered' };
+		return { pon: 'on', los: 'off', wan: 'on', reason: 'registered' };
 	if (match(s, /^(O[2346]|O23|E[12]|RANGING|DISCOVERY)$/))
-		return { pon: 'blink_250', los: 'off', reason: 'ranging' };
-	return { pon: 'off', los: 'off', reason: 'standby' };
+		return { pon: 'blink_250', los: 'off', wan: 'off', reason: 'ranging' };
+	return { pon: 'off', los: 'off', wan: 'off', reason: 'standby' };
 };
+
+function led_pattern_matches(led_path, mode) {
+	if (!is_dir(led_path))
+		return true;
+	let trig = read_str(led_path + '/trigger');
+	let bright = read_str(led_path + '/brightness');
+	if (trig == null || bright == null)
+		return true;
+	trig = trim(trig);
+	bright = trim(bright);
+	if (mode == 'off')
+		return trig == 'none' && bright == '0';
+	if (mode == 'on')
+		return trig == 'none' && int(bright) > 0;
+	/* blink_*: must be in timer mode and non-zero brightness */
+	return index(trig, '[timer]') >= 0 && int(bright) > 0;
+}
 
 export function sync_leds(cache) {
 	let st = status();
 	let want = compute_led_patterns(st);
-	if (!cache || cache.pon != want.pon)
+	/* Also verify against live sysfs state so later re-init by /etc/init.d/led
+	 * (or manual changes) cannot leave PON/LOS stuck dark. */
+	if (!cache || cache.pon != want.pon || !led_pattern_matches(LED_PON_PATH, want.pon))
 		apply_led_pattern(LED_PON_PATH, want.pon);
-	if (!cache || cache.los != want.los)
+	if (!cache || cache.los != want.los || !led_pattern_matches(LED_LOS_PATH, want.los))
 		apply_led_pattern(LED_LOS_PATH, want.los);
+	if (!cache || cache.wan != want.wan || !led_pattern_matches(LED_WAN_PATH, want.wan))
+		apply_led_pattern(LED_WAN_PATH, want.wan);
 	if (cache) {
 		cache.pon = want.pon;
 		cache.los = want.los;
+		cache.wan = want.wan;
 	}
-	return { ok: true, pon: want.pon, los: want.los, reason: want.reason };
+	return { ok: true, pon: want.pon, los: want.los, wan: want.wan, reason: want.reason };
 };
 
 function reload_omcid() {
