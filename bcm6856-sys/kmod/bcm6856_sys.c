@@ -43,6 +43,7 @@
 #include <linux/spinlock.h>
 #include <linux/stop_machine.h>
 #include <linux/sysfs.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 #ifdef CONFIG_THERMAL
 #include <linux/thermal.h>
@@ -2053,6 +2054,23 @@ static struct cpufreq_frequency_table bcm6856_cpufreq_table[] = {
 	{ .frequency = CPUFREQ_TABLE_END },
 };
 
+static u32 bcm6856_policy_user_max_khz(struct cpufreq_policy *policy)
+{
+	s32 prio;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+	if (!freq_qos_request_active(&policy->max_freq_req))
+		return policy->cpuinfo.max_freq;
+	prio = policy->max_freq_req.pnode.prio;
+#else
+	if (!policy->max_freq_req)
+		return policy->cpuinfo.max_freq;
+	prio = policy->max_freq_req->pnode.prio;
+#endif
+	return (prio == FREQ_QOS_MAX_DEFAULT_VALUE || prio <= 0) ?
+	       policy->cpuinfo.max_freq : (u32)prio;
+}
+
 static void bcm6856_turbo_work_fn(struct work_struct *work)
 {
 	struct bcm6856_sys_priv *priv = container_of(to_delayed_work(work),
@@ -2103,14 +2121,7 @@ static void bcm6856_turbo_work_fn(struct work_struct *work)
 		is_dyn_gov = policy->governor &&
 			     (policy->governor->flags & CPUFREQ_GOV_DYNAMIC_SWITCHING);
 		boost_on = cpufreq_boost_enabled() && policy->boost_enabled;
-		if (policy->max_freq_req) {
-			s32 prio = policy->max_freq_req->pnode.prio;
-
-			user_max_khz = (prio == FREQ_QOS_MAX_DEFAULT_VALUE || prio <= 0) ?
-				       policy->cpuinfo.max_freq : (u32)prio;
-		} else {
-			user_max_khz = policy->cpuinfo.max_freq;
-		}
+		user_max_khz = bcm6856_policy_user_max_khz(policy);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
@@ -2466,14 +2477,7 @@ static ssize_t turbo_ctrl_show(struct kobject *kobj,
 		boost_on = cpufreq_boost_enabled() && policy->boost_enabled;
 		smin_mhz = policy->min / 1000U;
 		smax_mhz = policy->max / 1000U;
-		if (policy->max_freq_req) {
-			s32 prio = policy->max_freq_req->pnode.prio;
-
-			umax_mhz = (prio == FREQ_QOS_MAX_DEFAULT_VALUE || prio <= 0) ?
-				   (policy->cpuinfo.max_freq / 1000U) : ((u32)prio / 1000U);
-		} else {
-			umax_mhz = policy->cpuinfo.max_freq / 1000U;
-		}
+		umax_mhz = bcm6856_policy_user_max_khz(policy) / 1000U;
 		if (umax_mhz > policy->cpuinfo.max_freq / 1000U)
 			umax_mhz = policy->cpuinfo.max_freq / 1000U;
 		up_read(&policy->rwsem);
