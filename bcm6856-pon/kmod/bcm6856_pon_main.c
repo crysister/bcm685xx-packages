@@ -4688,7 +4688,11 @@ static ssize_t mac_status_show(struct kobject *kobj,
 		u32 brx_en  = pon->bbh_rx_wan ? readl(pon->bbh_rx_wan + 0x03cU) : 0;
 		u32 brx_mm  = pon->bbh_rx_wan ? readl(pon->bbh_rx_wan + 0x060U) : 0;
 		u32 brx_viq = pon->bbh_rx_wan ? readl(pon->bbh_rx_wan + 0x004U) : 0;
-		u32 brx_in  = pon->bbh_rx_wan ? readl(pon->bbh_rx_wan + 0x100U) : 0;
+		u32 brx_in = 0;
+
+		/* INPKT is clear-on-read. Only the XRDP backend owns the counter. */
+		if (pon->bbh_rx_wan)
+			(void)bcm6856_xrdp_pon_get_stats(&brx_in, NULL, NULL, NULL);
 
 		n += sysfs_emit_at(buf, n,
 				   "epon_top_rst=0x%08x ctl=0x%08x int=0x%08x\n"

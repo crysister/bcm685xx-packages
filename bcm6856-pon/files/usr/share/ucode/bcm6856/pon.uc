@@ -1427,6 +1427,26 @@ function write_sysfs_if_present(name, val) {
 	return write_str(p, val);
 }
 
+function wait_for_tdma_ready() {
+	let stable = 0;
+
+	for (let attempt = 0; attempt < 50; attempt++) {
+		let st = status();
+
+		if (st.los || st.tx_fault || st.rogue_alarm || st.o7_emergency_stop)
+			return false;
+		if (st.tdma_ready) {
+			stable++;
+			if (stable >= 3)
+				return true;
+		} else {
+			stable = 0;
+		}
+		sleep(100);
+	}
+	return false;
+}
+
 function find_ethtool() {
 	for (let p in [ '/usr/sbin/ethtool', '/sbin/ethtool', '/usr/bin/ethtool' ]) {
 		if (fs.access(p, 'x'))
@@ -1530,6 +1550,7 @@ export function apply_config(opts) {
 	let warnings = [];
 	let en = to_bool(cfg.enabled) ? '1' : '0';
 	let allow_path = SYS_PON + '/laser_tx_allow';
+	let current_mode = drv ? trim(read_str(SYS_PON + '/mode') || '') : '';
 
 	/* Step 1: Force laser_tx_allow = 0 BEFORE changing identity/credentials/mode */
 	if (drv && fs.stat(allow_path)) {
@@ -1553,7 +1574,10 @@ export function apply_config(opts) {
 				target_mode, fac_caps.optical_wavelength || 'unknown'));
 			target_mode = 'auto';
 		}
-		if (write_sysfs_if_present('mode', target_mode) === true)
+		if (current_mode == target_mode) {
+			applied.mode = target_mode;
+			applied.mode_unchanged = true;
+		} else if (write_sysfs_if_present('mode', target_mode) === true)
 			applied.mode = target_mode;
 		else if (fs.access(SYS_PON + '/mode', 'w'))
 			push(warnings, 'Failed to apply PON mode to kernel sysfs: ' + target_mode);
@@ -1566,7 +1590,10 @@ export function apply_config(opts) {
 				  'loid', 'loid_password', 'omcc_version',
 				  'vendor_id', 'equipment_id', 'oam_model', 'llid_count' ]) {
 			let val = cfg[opt];
-			let wr = write_sysfs_if_present(opt, val);
+			/* The factory SN can be valid for this board but not writable as GPON hex. */
+			let sn_unchanged = opt == 'serial_number' && val != '' &&
+				val === read_str(SYS_PON + '/serial_number');
+			let wr = sn_unchanged ? true : write_sysfs_if_present(opt, val);
 			if (wr === false && opt == 'omcc_version' && val == '')
 				wr = write_sysfs_if_present(opt, BOARD_DEFAULTS.omcc_version);
 			if (wr === true) {
@@ -1592,13 +1619,16 @@ export function apply_config(opts) {
 
 	/* Step 3: Reload bcm6856-omcid (SIGHUP) so daemon has fresh credentials/profile BEFORE laser turns on */
 	let omci_reloaded = reload_omcid();
-	if (omci_reloaded && !no_laser && cfg.laser_tx_enable == '1' && en == '1')
-		sleep(50);
+	let tdma_ready = true;
+	if (!no_laser && cfg.laser_tx_enable == '1' && en == '1')
+		tdma_ready = wait_for_tdma_ready();
 
 	/* Step 4: Only AFTER daemon reload, permit laser_tx_allow=1 if explicitly armed in UCI */
 	if (drv && fs.stat(allow_path)) {
 		if (!no_laser && cfg.laser_tx_enable == '1' && en == '1') {
-			let wr = write_str(allow_path, '1');
+			let wr = false;
+			if (tdma_ready)
+				wr = write_str(allow_path, '1');
 			let st = status();
 			if (!wr || !st.laser_tx_allow) {
 				/* Do NOT overwrite UCI laser_tx_enable='0' on boot LOS/TDMA defer */

@@ -1239,6 +1239,20 @@ static size_t handle_ctc_set(struct oam_state *st, const uint8_t oui[3],
 
 /* ==================== CTC 0x09 Churning & 0x0A DBA ==================== */
 
+static bool tewa_1108v(void)
+{
+	char name[64] = "";
+	FILE *file = fopen("/tmp/sysinfo/board_name", "r");
+
+	if (!file)
+		return false;
+	if (!fgets(name, sizeof(name), file))
+		name[0] = 0;
+	fclose(file);
+	name[strcspn(name, "\r\n")] = 0;
+	return strcmp(name, "tianyi,tewa-1108v") == 0;
+}
+
 static size_t handle_ctc_churning(struct oam_state *st, const uint8_t oui[3],
 				  const uint8_t *body, size_t body_len,
 				  uint8_t *tx, size_t tx_cap)
@@ -1246,7 +1260,8 @@ static size_t handle_ctc_churning(struct oam_state *st, const uint8_t oui[3],
 	uint8_t pdu[80];
 	size_t pos = 0, i;
 	bool is_aes128, is_10g_churn;
-	uint8_t reply_code;
+	bool ctc_request;
+	uint8_t reply_code, reply_slot;
 
 	if (body_len < 2u || (body[0] != 0x00u && body[0] != 0x02u))
 		return 0;
@@ -1257,14 +1272,21 @@ static size_t handle_ctc_churning(struct oam_state *st, const uint8_t oui[3],
 	 *   - 10G-EPON CTC 3.0 Triple Churning in epon-d10g (0x00 -> 0x01, 9B = 3x3B key)
 	 *   - CTC 3.0 / 10G-EPON AES-128 (0x02 -> 0x03 or aes128_mode / explicit 16B -> 16B key)
 	 */
-	is_aes128 = (body[0] == 0x02u) || st->aes128_mode ||
+	/* On TEWA, the stock CTC 3.0 0x00 request carries the active slot.
+	 * Use its own wire format, not the generic C7/000a attribute. Explicit
+	 * AES (0x02 or 16 bytes) retains the existing processing. */
+	ctc_request = st->aes128_mode && body[0] == 0x00u && body[1] <= 1u &&
+		(body_len == 2u || body[2] == 0u || body[2] == 9u) &&
+		st->ctc_version == 0x30u && oam_detect_10g_mode(st) && tewa_1108v();
+	is_aes128 = (body[0] == 0x02u) || (!ctc_request && st->aes128_mode) ||
 		    (body_len >= 3u && body[2] == 16u);
 	is_10g_churn = !is_aes128 &&
 		       (oam_detect_10g_mode(st) ||
 			(body_len >= 3u && body[2] == 9u));
 	reply_code = (body[0] == 0x02u) ? 0x03u : 0x01u;
 
-	st->last_churn_key_idx = body[1] & 0x01u;
+	reply_slot = ctc_request ? (body[1] ^ 1u) : body[1];
+	st->last_churn_key_idx = reply_slot & 0x01u;
 	memset(st->last_enc_key, 0, sizeof(st->last_enc_key));
 	if (is_aes128) {
 		pon_random_bytes(st->last_enc_key, 16u);
@@ -1301,7 +1323,7 @@ static size_t handle_ctc_churning(struct oam_state *st, const uint8_t oui[3],
 	memcpy(&pdu[pos], oui, 3); pos += 3;
 	pdu[pos++] = CTC_OP_CHURNING;
 	pdu[pos++] = reply_code;
-	pdu[pos++] = body[1];
+	pdu[pos++] = reply_slot;
 	memcpy(&pdu[pos], st->last_enc_key, st->enc_key_len);
 	pos += st->enc_key_len;
 	return finalize_oam_tx(st, pdu, pos, OAM_MIN_FRAME_LEN, tx, tx_cap);
@@ -1661,6 +1683,28 @@ bool oam_selftest_10g_churning(void)
 	    kidx != 0u || mode != 1u || klen != 16u ||
 	    memcmp(&tx[24], key, 16u) != 0)
 		return false;
+
+	if (tewa_1108v()) {
+		oam.ctc_version = 0x30u;
+		oam.aes128_mode = true;
+		for (i = 0; i < 2; i++) {
+			uint8_t req[sizeof(req_churn_0)];
+			memcpy(req, req_churn_0, sizeof(req));
+			req[23] = (uint8_t)i;
+			if (!oam_process_frame(&oam, req, sizeof(req), 4000ULL + i,
+					       tx, sizeof(tx), &tx_len) || tx_len < OAM_MIN_FRAME_LEN ||
+			    tx[22] != 1u || tx[23] != (i ^ 1u) ||
+			    !oam_consume_enc_key(&oam, &llid, &kidx, &mode, key, &klen) ||
+			    kidx != tx[23] || mode != 3u || klen != 9u ||
+			    memcmp(&tx[24], key, 9u))
+				return false;
+		}
+		if (!oam_process_frame(&oam, req_aes128, sizeof(req_aes128), 5000ULL,
+				       tx, sizeof(tx), &tx_len) || tx[22] != 3u ||
+		    !oam_consume_enc_key(&oam, &llid, &kidx, &mode, key, &klen) ||
+		    mode != 1u || klen != 16u || memcmp(&tx[24], key, 16u))
+			return false;
+	}
 
 	return true;
 }
